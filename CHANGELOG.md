@@ -1,0 +1,10 @@
+# Changelog
+
+## Unreleased — Stage 1
+
+- Pin official PyTorch 2.9.1, maturin, pytest and NumPy for reproducible development.
+- Add 98 official PyTorch differential cases, a documented API inventory generator, and matched CPU benchmark harness.
+- Correct zero-sized contiguous strides, reject overflowing tensor sizes, validate metadata, and implement right-aligned tensor broadcasting.
+- Separate backend-owned storage and numerical dispatch from tensor metadata and optional PyO3 binding. Expose CPU device metadata; retain the multi-backend roadmap.
+- Use native `TensorError` and fallible Rust constructors; native host access is now `cpu_data()`. The Python constructor, factories, methods, operators and metadata remain available.
+- Preserve the three original native test assertions and add native regressions and a doctest.

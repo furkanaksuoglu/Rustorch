@@ -1,0 +1,43 @@
+# Rustorch multi-backend architecture
+
+Rustorch is a device-independent, Rust-native deep learning framework under development. The first implemented backend is dense contiguous CPU float32. Python bindings adapt the native API; official PyTorch is a development oracle.
+
+## Stage 1 implementation
+
+| Layer | Responsibility |
+| --- | --- |
+| `src/lib.rs` | Tensor metadata, checked shape and stride arithmetic, broadcasting, public tensor API and error propagation |
+| `src/backend.rs` | Public device identity, backend-owned private storage, allocation and dispatch of arithmetic kernels |
+| `src/python.rs` | Optional PyO3 adapter, exception conversion, Python properties and operator bindings |
+| `tests/test_pytorch_parity.py` | Deterministic official PyTorch comparisons and structured per-case evidence |
+
+`Tensor` owns backend-specific `Storage`, shape and strides. Device identity comes from the storage. CPU uses an owned `Vec<f32>`; backend dispatch selects contiguous or broadcast execution. Native Rust exposes `Device::Cpu`, `Tensor::device()` and a fallible host-only borrow through `cpu_data()` (an `Option<&[f32]>`). The Python adapter exposes `device == "cpu"` and copies CPU data into Python lists. Native Rust has zero runtime dependencies with the default features. PyO3 is opt-in through the `python` feature.
+
+Metadata is logically device-independent. Stage 1 retains public shape/stride fields for native callers and validates them before execution. Storage is private so future device allocations cannot be mistaken for mutable host memory. Device allocation and transfer APIs will be fallible; a future storage variant must own the corresponding backend buffer and resource lifetime.
+
+## Backend plan
+
+| Backend | Initial target | PyTorch reference device | Current state |
+| --- | --- | --- | --- |
+| Native CPU | macOS Apple Silicon, then Linux x86-64/AArch64 | `cpu` | PARTIAL, CPU float32 contiguous cases verified locally |
+| Apple Metal/MPS | Supported Apple Silicon macOS systems | `mps` | NOT_STARTED |
+| NVIDIA CUDA | Supported NVIDIA GPUs and Linux CUDA runtime | `cuda:N` | NOT_STARTED |
+| AMD ROCm/HIP | Supported AMD GPUs and Linux ROCm runtime | `cuda:N` in a ROCm PyTorch build | NOT_STARTED |
+
+ROCm uses a separate native backend identity and HIP runtime. Its Python-facing device mapping must follow the official PyTorch HIP semantics. [PyTorch HIP semantics](https://docs.pytorch.org/docs/2.9/notes/hip.html)
+
+Planned extensions:
+
+1. Define device ordinal, capabilities, logical dtype/layout, allocator and explicit host/device transfer contracts. Preserve storage ownership and checked size computations.
+2. Introduce runtime-specific device storage, dispatch availability and typed errors for unavailable operations, unsupported combinations and mismatched devices. Allocate results on the operand's device according to PyTorch semantics. Direct host borrowing is available only for CPU storage. Explicit transfer and synchronization are required for device memory access.
+3. Implement native Metal buffer and command queue execution first on supported Apple hardware, followed by CUDA device buffers and streams, and HIP/ROCm allocations and streams. Keep runtime dependencies feature-gated. Introduce backend traits when multiple real storage variants justify their shared interface.
+4. Implement dtype and capability dispatch, explicit stream/event dependencies, execution and allocation failure propagation, synchronization, deterministic settings and asynchronous lifetime handling.
+5. Extend shared tensor operations, views and broadcasting, then reductions, linear algebra, autograd and training to each backend. Record capability and fallback policy per operation. A diagnostic or explicit transfer must never silently execute a claimed GPU operation on the CPU.
+
+## GPU acceptance contract
+
+Each new device/API/dtype/shape variant requires native Rust tests and an independent Python differential run on the corresponding supported hardware. Reference execution must use the actual device in the pinned official PyTorch build. Record GPU model, OS, driver/runtime, reference build, backend version, memory and synchronization settings. Validate values, shape, dtype, layout, stride, device, mutation/aliasing, errors and gradients where applicable. Exercise supported and unsupported combinations, device transfers, streams, events, deterministic behavior, and relevant performance with explicit synchronization. Use operation- and dtype-specific tolerances with NaN/Inf rules.
+
+Run Metal/MPS cases on an approved Mac with PyTorch MPS available. CUDA cases require an approved NVIDIA GPU and matching official CUDA PyTorch build. ROCm cases require an approved AMD GPU and matching official ROCm PyTorch build. Missing hardware, unavailable kernels or skipped cases remain unverified. The current Rustorch implementation has no implemented GPU backend.
+
+Official versioned references: [MPS](https://docs.pytorch.org/docs/2.9/notes/mps.html), [CUDA](https://docs.pytorch.org/docs/2.9/notes/cuda.html), [HIP/ROCm](https://docs.pytorch.org/docs/2.9/notes/hip.html), [broadcasting](https://docs.pytorch.org/docs/2.9/notes/broadcasting.html).

@@ -1,91 +1,150 @@
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+//! A native tensor foundation with backend-owned storage and dispatch.
+//!
+//! ```
+//! use rustorch::{Tensor, TensorError};
+//!
+//! fn main() -> Result<(), TensorError> {
+//!     let a = Tensor::new(vec![1.0, 2.0], vec![2, 1])?;
+//!     let b = Tensor::ones(vec![3])?;
+//!     let sum = a.add(&b)?;
+//!     assert_eq!(sum.shape, vec![2, 3]);
+//!     assert_eq!(sum.cpu_data().unwrap(), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]);
+//!     Ok(())
+//! }
+//! ```
 
-fn compute_strides(shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1] * shape[i + 1];
+use std::fmt;
+
+mod backend;
+pub use backend::Device;
+use backend::{BinaryOp, BroadcastLayout, Storage};
+
+#[cfg(feature = "python")]
+mod python;
+
+/// An invalid shape, incompatible tensor, or failed storage allocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TensorError(String);
+
+impl fmt::Display for TensorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
     }
-    strides
+}
+
+impl std::error::Error for TensorError {}
+
+fn compute_strides(shape: &[usize]) -> Result<Vec<usize>, TensorError> {
+    let mut strides = vec![1; shape.len()];
+    let mut stride = 1usize;
+    for (index, &dimension) in shape.iter().enumerate().rev() {
+        strides[index] = stride;
+        // A zero-sized dimension contributes a factor of one to contiguous
+        // strides, consistent with PyTorch's metadata for empty tensors.
+        stride = stride
+            .checked_mul(dimension.max(1))
+            .filter(|&value| value <= isize::MAX as usize)
+            .ok_or_else(|| TensorError("Tensor shape or strides overflow".into()))?;
+    }
+    Ok(strides)
+}
+
+fn layout(shape: &[usize]) -> Result<(usize, Vec<usize>), TensorError> {
+    let strides = compute_strides(shape)?;
+    let numel = if shape.contains(&0) {
+        0
+    } else {
+        // compute_strides already checked the nonzero shape product.
+        shape.iter().product::<usize>()
+    };
+    if numel > isize::MAX as usize / std::mem::size_of::<f32>() {
+        return Err(TensorError("Tensor storage size overflows".into()));
+    }
+    Ok((numel, strides))
 }
 
 fn check_same_shape(a: &[usize], b: &[usize]) -> Result<(), String> {
     if a != b {
-        return Err(format!(
-            "Shape uyusmazligi: {:?} ve {:?}",
-            a, b
-        ));
+        return Err(format!("Shape mismatch: {a:?} and {b:?}"));
     }
     Ok(())
 }
 
-fn ew_add(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b.iter()).map(|(x, y)| x + y).collect()
+fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, TensorError> {
+    let rank = a.len().max(b.len());
+    let mut shape = vec![1; rank];
+    for (index, dimension) in shape.iter_mut().rev().enumerate() {
+        let left = a.iter().rev().nth(index).copied().unwrap_or(1);
+        let right = b.iter().rev().nth(index).copied().unwrap_or(1);
+        *dimension = if left == right || right == 1 {
+            left
+        } else if left == 1 {
+            right
+        } else {
+            return Err(TensorError(format!(
+                "Shapes {a:?} and {b:?} cannot broadcast"
+            )));
+        };
+    }
+    Ok(shape)
 }
 
-fn ew_sub(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b.iter()).map(|(x, y)| x - y).collect()
-}
-
-fn ew_mul(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).collect()
-}
-
-#[pyclass]
+/// Dense tensor metadata and backend-owned storage.
+///
+/// The currently implemented backend is contiguous CPU float32.
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch"))]
 #[derive(Clone, Debug)]
 pub struct Tensor {
-    #[pyo3(get)]
-    pub data: Vec<f32>,
-    #[pyo3(get)]
+    storage: Storage,
     pub shape: Vec<usize>,
-    #[pyo3(get)]
     pub strides: Vec<usize>,
 }
 
-#[pymethods]
 impl Tensor {
-    #[new]
-    pub fn new(data: Vec<f32>, shape: Vec<usize>) -> PyResult<Self> {
-        let expected_len: usize = shape.iter().product();
+    pub fn new(data: Vec<f32>, shape: Vec<usize>) -> Result<Self, TensorError> {
+        let (expected_len, strides) = layout(&shape)?;
         if data.len() != expected_len {
-            return Err(PyValueError::new_err(format!(
-                "Veri uzunlugu ({}) ile shape carpimi ({}) uyusmuyor",
-                data.len(),
-                expected_len
+            return Err(TensorError(format!(
+                "Data length ({}) does not match shape element count ({expected_len})",
+                data.len()
             )));
         }
-        let strides = compute_strides(&shape);
-        Ok(Tensor {
-            data,
+        Ok(Self {
+            storage: Storage::from_host(data, Device::Cpu),
             shape,
             strides,
         })
     }
 
-    #[staticmethod]
-    pub fn zeros(shape: Vec<usize>) -> Self {
-        let len: usize = shape.iter().product();
-        let strides = compute_strides(&shape);
-        Tensor {
-            data: vec![0.0; len],
-            shape,
-            strides,
-        }
+    pub fn zeros(shape: Vec<usize>) -> Result<Self, TensorError> {
+        Self::filled(shape, 0.0)
     }
 
-    #[staticmethod]
-    pub fn ones(shape: Vec<usize>) -> Self {
-        let len: usize = shape.iter().product();
-        let strides = compute_strides(&shape);
-        Tensor {
-            data: vec![1.0; len],
+    pub fn ones(shape: Vec<usize>) -> Result<Self, TensorError> {
+        Self::filled(shape, 1.0)
+    }
+
+    fn filled(shape: Vec<usize>, value: f32) -> Result<Self, TensorError> {
+        let (len, strides) = layout(&shape)?;
+        Ok(Self {
+            storage: Storage::filled(Device::Cpu, len, value)?,
             shape,
             strides,
-        }
+        })
+    }
+
+    /// The backend device that owns the tensor storage.
+    pub fn device(&self) -> Device {
+        self.storage.device()
+    }
+
+    /// Borrow data only when it resides in host CPU storage.
+    pub fn cpu_data(&self) -> Option<&[f32]> {
+        self.storage.cpu_slice()
     }
 
     pub fn numel(&self) -> usize {
-        self.data.len()
+        self.storage.len()
     }
 
     pub fn ndim(&self) -> usize {
@@ -93,11 +152,23 @@ impl Tensor {
     }
 
     pub fn __repr__(&self) -> String {
-        let preview: String = if self.data.len() > 8 {
-            let head: Vec<String> = self.data.iter().take(4).map(|v| format!("{:.4}", v)).collect();
-            format!("[{}, ... ({} elem)]", head.join(", "), self.data.len())
+        let Some(data) = self.cpu_data() else {
+            return format!(
+                "rustorch.Tensor(shape={:?}, strides={:?}, device={})",
+                self.shape,
+                self.strides,
+                self.device()
+            );
+        };
+        let preview = if data.len() > 8 {
+            let head: Vec<String> = data
+                .iter()
+                .take(4)
+                .map(|value| format!("{value:.4}"))
+                .collect();
+            format!("[{}, ... ({} elem)]", head.join(", "), data.len())
         } else {
-            format!("{:?}", self.data)
+            format!("{data:?}")
         };
         format!(
             "rustorch.Tensor(data={}, shape={:?}, strides={:?})",
@@ -105,61 +176,96 @@ impl Tensor {
         )
     }
 
-    pub fn add(&self, other: &Tensor) -> PyResult<Tensor> {
-        check_same_shape(&self.shape, &other.shape).map_err(PyValueError::new_err)?;
-        Ok(Tensor {
-            data: ew_add(&self.data, &other.data),
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
+    // The original Rust API exposes shape and strides publicly. Validate them before
+    // indexing storage so a caller's mutation cannot silently corrupt results.
+    fn validate(&self) -> Result<(), TensorError> {
+        let (len, strides) = layout(&self.shape)?;
+        if len != self.storage.len() || strides != self.strides {
+            return Err(TensorError("Inconsistent tensor storage or strides".into()));
+        }
+        Ok(())
+    }
+
+    fn binary(&self, other: &Self, operation: BinaryOp) -> Result<Self, TensorError> {
+        self.validate()?;
+        other.validate()?;
+
+        if check_same_shape(&self.shape, &other.shape).is_ok() {
+            return Ok(Self {
+                storage: self.storage.binary_contiguous(&other.storage, operation),
+                shape: self.shape.clone(),
+                strides: self.strides.clone(),
+            });
+        }
+
+        let shape = broadcast_shape(&self.shape, &other.shape)?;
+        let (len, strides) = layout(&shape)?;
+        let left_strides = self.broadcast_strides(shape.len());
+        let right_strides = other.broadcast_strides(shape.len());
+        let storage = self.storage.binary_broadcast(
+            &other.storage,
+            operation,
+            BroadcastLayout {
+                shape: &shape,
+                strides: &strides,
+                left_strides: &left_strides,
+                right_strides: &right_strides,
+                len,
+            },
+        )?;
+        Ok(Self {
+            storage,
+            shape,
+            strides,
         })
     }
 
-    pub fn sub(&self, other: &Tensor) -> PyResult<Tensor> {
-        check_same_shape(&self.shape, &other.shape).map_err(PyValueError::new_err)?;
-        Ok(Tensor {
-            data: ew_sub(&self.data, &other.data),
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
-        })
+    fn broadcast_strides(&self, rank: usize) -> Vec<usize> {
+        let mut strides = vec![0; rank - self.ndim()];
+        strides.extend(
+            self.shape
+                .iter()
+                .zip(&self.strides)
+                .map(|(&dimension, &stride)| if dimension == 1 { 0 } else { stride }),
+        );
+        strides
     }
 
-    pub fn mul(&self, other: &Tensor) -> PyResult<Tensor> {
-        check_same_shape(&self.shape, &other.shape).map_err(PyValueError::new_err)?;
-        Ok(Tensor {
-            data: ew_mul(&self.data, &other.data),
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
-        })
+    pub fn add(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Add)
     }
 
-    pub fn __add__(&self, other: &Tensor) -> PyResult<Tensor> {
+    pub fn sub(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Sub)
+    }
+
+    pub fn mul(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Mul)
+    }
+
+    pub fn __add__(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)
     }
 
-    pub fn __sub__(&self, other: &Tensor) -> PyResult<Tensor> {
+    pub fn __sub__(&self, other: &Self) -> Result<Self, TensorError> {
         self.sub(other)
     }
 
-    pub fn __mul__(&self, other: &Tensor) -> PyResult<Tensor> {
+    pub fn __mul__(&self, other: &Self) -> Result<Self, TensorError> {
         self.mul(other)
     }
-}
-
-#[pymodule]
-fn rustorch(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Tensor>()?;
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{ew_add, ew_mul, ew_sub};
 
     #[test]
     fn test_compute_strides() {
-        assert_eq!(compute_strides(&[2, 3, 4]), vec![12, 4, 1]);
-        assert_eq!(compute_strides(&[5]), vec![1]);
-        assert_eq!(compute_strides(&[]), Vec::<usize>::new());
+        assert_eq!(compute_strides(&[2, 3, 4]).unwrap(), vec![12, 4, 1]);
+        assert_eq!(compute_strides(&[5]).unwrap(), vec![1]);
+        assert_eq!(compute_strides(&[]).unwrap(), Vec::<usize>::new());
     }
 
     #[test]
@@ -175,5 +281,54 @@ mod tests {
     fn test_shape_mismatch() {
         assert!(check_same_shape(&[2, 2], &[2, 3]).is_err());
         assert!(check_same_shape(&[2, 2], &[2, 2]).is_ok());
+    }
+
+    #[test]
+    fn test_empty_and_scalar() {
+        let empty = Tensor::zeros(vec![2, 0, 3]).unwrap();
+        assert_eq!(empty.strides, vec![3, 3, 1]);
+        assert_eq!(empty.numel(), 0);
+        assert_eq!(empty.ndim(), 3);
+        let scalar = Tensor::ones(vec![]).unwrap();
+        assert_eq!(scalar.strides, vec![]);
+        assert_eq!(scalar.numel(), 1);
+        assert_eq!(scalar.ndim(), 0);
+        assert_eq!(scalar.device(), Device::Cpu);
+        assert_eq!(scalar.cpu_data().unwrap(), &[1.0]);
+        assert_eq!(empty.add(&scalar).unwrap().shape, vec![2, 0, 3]);
+    }
+
+    #[test]
+    fn test_shape_validation() {
+        assert!(Tensor::new(vec![1.0], vec![2]).is_err());
+        assert!(Tensor::new(vec![], vec![usize::MAX, 2]).is_err());
+        assert!(Tensor::zeros(vec![usize::MAX, 2]).is_err());
+        assert!(Tensor::ones(vec![usize::MAX, 2]).is_err());
+        assert!(Tensor::zeros(vec![isize::MAX as usize]).is_err());
+        let mut corrupt = Tensor::ones(vec![2]).unwrap();
+        corrupt.shape = vec![3];
+        let valid = Tensor::ones(vec![2]).unwrap();
+        assert!(valid.add(&corrupt).is_err());
+        assert!(corrupt.sub(&valid).is_err());
+        assert!(corrupt.mul(&valid).is_err());
+    }
+
+    #[test]
+    fn test_broadcast_and_operand_order() {
+        let a = Tensor::new(vec![1.0, 2.0], vec![2, 1]).unwrap();
+        let b = Tensor::new(vec![3.0, 4.0, 5.0], vec![3]).unwrap();
+        let sum = a.add(&b).unwrap();
+        assert_eq!(sum.shape, vec![2, 3]);
+        assert_eq!(sum.strides, vec![3, 1]);
+        assert_eq!(sum.cpu_data().unwrap(), &[4.0, 5.0, 6.0, 5.0, 6.0, 7.0]);
+        assert_eq!(
+            a.sub(&b).unwrap().cpu_data().unwrap(),
+            &[-2.0, -3.0, -4.0, -1.0, -2.0, -3.0]
+        );
+        assert_eq!(
+            a.mul(&b).unwrap().cpu_data().unwrap(),
+            &[3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+        );
+        assert!(Tensor::ones(vec![2, 2]).unwrap().add(&b).is_err());
     }
 }

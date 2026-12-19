@@ -1,0 +1,5 @@
+# Official PyTorch 2.9.1 reference, matching the macOS arm64 wheel.
+torch==2.9.1
+maturin==1.16.0
+pytest==9.2.0
+numpy==2.2.6

@@ -1,0 +1,11 @@
+[package]
+name = "rustorch"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rustorch"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = "0.22"

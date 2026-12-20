@@ -2,18 +2,26 @@
 
 A Rust-native deep learning framework targeting PyTorch's observable behavior across native CPU, Metal/MPS, CUDA and ROCm backends.
 
-## Local Stage 2 status
+<!-- RUSTORCH-DASHBOARD:START -->
+## Local engineering dashboard
 
-| Check | Result |
-| --- | --- |
-| Native Rust tests | 6 passed, 1 doctest passed |
-| Python differential tests | 98 passed, 0 failed, 0 skipped |
-| Compatibility infrastructure tests | 10 passed |
-| Reference inventory | 6,687 documented Python symbols, 508,021 discovered symbol records |
-| Current full API verification | 0 full API claims; 24 mapped symbols, 17 with partial scenario evidence |
-| Reference | Official PyTorch 2.9.1, macOS arm64, CPU float32 |
-| Formatting, checks, strict Clippy | Pass, native and optional Python |
-| GPU implementations | Planned, unverified |
+- Latest local cycle: **PASS** (stage3-generated-dashboard-validation).
+- Tests: 126 Python (99 native differential, 27 infrastructure); 8 Rust unit + 1 doctest.
+- Local baseline: `d3dc39c422e2cc57375334e30b377b0b09e6d02a406409acf6c5f9e6d684fb3d`.
+- Latest matched zeros [256, 256]: 2125 ns → 1583 ns (-25.5%).
+- Distinct confirmed published upgrades: 0.
+Reference PyTorch 2.9.1.
+Discovered public/candidate symbol denominator: 307,321; mapped: 24; fully verified: 0.
+Documented/explicit public symbols: 9,276; fully verified: 0.
+- cpu: 17 scoped partial records; 0 verified; 0 reference-blocked.
+- cuda: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
+- mps: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
+- rocm: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
+- Open performance review cases: 0.
+- Retained historical zeros allocation alert: +69.0% in benchmark and regression history.
+- [Latest daily development report](logs/daily_reports/2026-12-21_generated_834f5954ae0f.md)
+- [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
+<!-- RUSTORCH-DASHBOARD:END -->
 
 The production implementation currently covers dense contiguous float32 creation, metadata, tensor-to-tensor addition/subtraction/multiplication and broadcasting. Full API, overload, dtype, device and autograd parity remain in development.
 

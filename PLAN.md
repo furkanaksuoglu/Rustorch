@@ -7,7 +7,8 @@ Stage 1 establishes the auditable local baseline, native tensor and backend boun
 - [x] Separate optional Python bindings and backend storage/dispatch. Capture benchmark and parity evidence.
 - [x] Stage 2: enumerate the pinned documentation, wheel sources/stubs, runtime exports and dispatcher schemas; generate versioned per-symbol and per-variant coverage and a reusable differential runner.
 - [ ] Review dynamic/optional public candidates and complete the behavioral and dtype/device applicability inventory for each planned API.
-- [ ] Optimize fallible 256×256 zeros allocation; Stage 1 measured regression remains open.
+- [x] Investigate and optimize fallible 256×256 zeros allocation, with repeated matched benchmarks, preserved memory-safety invariants and differential tests. Retain historical regression and timing-drift evidence.
+- [x] Stage 3: trusted local telemetry, deduplicated compatibility history, reproducible benchmarks, automatic regression review, daily dashboard, crash recovery and archive verification.
 - [ ] Extend tensor storage, dtype, device, views, ownership, strides, indexing, slicing, mutation, comparisons, promotion, and explicit transfer APIs.
 - [ ] Add CPU reductions, statistics, linear algebra, random, sorting, FFT, SIMD and parallel optimization.
 - [ ] Establish backend capability and dispatch contracts, then native Metal/MPS, NVIDIA CUDA and AMD ROCm/HIP implementations. Use the respective official PyTorch build and actual hardware for every GPU parity claim.

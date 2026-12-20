@@ -32,9 +32,15 @@ AXES = (
 
 
 def read_rows(path):
+    identities = set()
     with gzip.open(path, "rt", encoding="utf-8") as source:
         for line in source:
-            yield json.loads(line)
+            row = json.loads(line)
+            identity = row.get("variant_id") or row.get("schema_id") or row["api_id"]
+            if identity in identities:
+                raise ValueError(f"Duplicate inventory identity: {identity}")
+            identities.add(identity)
+            yield row
 
 
 def read_evidence(path, junit, checkpoint):
@@ -286,9 +292,13 @@ def main():
     parser.add_argument("checkpoint_evidence", type=Path)
     parser.add_argument("checkpoint_commit")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--workspace-sha256", help="Uncommitted candidate source fingerprint")
     args = parser.parse_args()
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args.checkpoint_commit):
         parser.error("A verified local checkpoint commit SHA is required")
+    if args.workspace_sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.workspace_sha256):
+        parser.error("A candidate workspace fingerprint must be SHA-256")
+    verified_commit = None if args.workspace_sha256 else args.checkpoint_commit
     if torch.__version__ != REFERENCE_VERSION:
         parser.error("Incorrect reference PyTorch")
     args.output.mkdir(parents=True, exist_ok=False)
@@ -335,11 +345,12 @@ def main():
             confirmed = public and symbol["visibility_source"] in ("documented", "explicit_export")
             documented = public and bool(symbol["documentation"])
             row = coverage_record(api, symbol["reference_availability"], symbol["feature_domain"],
-                                  rule, matching.get(api, []), backends, args.checkpoint_commit,
+                                  rule, matching.get(api, []), backends, verified_commit,
                                   args.evidence, record_type="symbol",
                                   torch_signature=[s["signature"] for s in symbol["signature_evidence"]] if rule else None,
                                   stability=symbol["stability"], inclusion_decision=symbol["inclusion_decision"],
-                                  selected_variant=selected.get(api))
+                                  selected_variant=selected.get(api),
+                                  verified_workspace_sha256=args.workspace_sha256 if rule else None)
             count(row, "symbols", public=public, confirmed=confirmed, documented=documented)
             if rule:
                 mappings.append({**row, "candidate_binding": f"rustorch.Tensor.{rule['python_member']}" if rule["python_member"] != "Tensor" else "rustorch.Tensor",
@@ -372,10 +383,11 @@ def main():
             variant_rule = rule if picked else None
             row = coverage_record(api, variant["reference_availability"], variant["feature_domain"],
                                   variant_rule, matching.get(api, []) if picked else [], backends,
-                                  args.checkpoint_commit, args.evidence, record_type="python_variant",
+                                  verified_commit, args.evidence, record_type="python_variant",
                                   variant_id=variant["variant_id"], torch_signature=variant["torch_signature"],
                                   inclusion_decision=variant["inclusion_decision"],
-                                  explicit_overload=variant["explicit_overload"])
+                                  explicit_overload=variant["explicit_overload"],
+                                  verified_workspace_sha256=args.workspace_sha256 if variant_rule else None)
             if rule and not picked:
                 row["known_differences"] = ["No direct differential evidence for this signature variant"]
             count(row, "python_variants", public=variant["inclusion_decision"] == "include_public_reference",
@@ -394,7 +406,7 @@ def main():
             linked = schema_rules.get(schema["schema_id"])
             rule = rules.get(linked)
             row = coverage_record(schema["schema_id"], "DISCOVERED_SCHEMA", schema["operator_name"].split("::")[0],
-                                  rule, [], backends, args.checkpoint_commit, args.evidence,
+                                  rule, [], backends, verified_commit, args.evidence,
                                   record_type="dispatcher_schema", torch_signature=schema["torch_signature"],
                                   inclusion_decision="separate_dispatcher_denominator", mapped_python_api=linked)
             if rule:
@@ -405,6 +417,7 @@ def main():
     jsonl_gzip(args.output / "dispatcher-coverage.jsonl.gz", schema_records())
     map_doc = {
         "torch_version": REFERENCE_VERSION, "checkpoint_commit": args.checkpoint_commit,
+        "candidate_verified_commit": verified_commit, "candidate_workspace_sha256": args.workspace_sha256,
         "candidate_python_members": python, "candidate_native_public_methods": native,
         "mappings": sorted(mappings, key=lambda m: m["api_id"]),
     }
@@ -413,7 +426,8 @@ def main():
     scenario_links = [
         {"api_id": mapping["api_id"], "variant_id": mapping["selected_variant"],
          "scenario_id": test_id, "torch_version": REFERENCE_VERSION,
-         "scope": "partial CPU float32 scenario", "latest_verified_commit": args.checkpoint_commit,
+         "scope": "partial CPU float32 scenario", "latest_verified_commit": verified_commit,
+         "verified_workspace_sha256": args.workspace_sha256,
          "evidence_path": str(args.evidence), "status": next(c["status"] for c in cases if c["test_id"] == test_id)}
         for mapping in mappings for test_id in mapping["reference_test_ids"]
     ]
@@ -426,6 +440,7 @@ def main():
     assert scopes_summary["dispatcher_schemas"]["denominator"] == summary["dispatcher_schema_count"]
     metrics = {
         "reference": summary["reference"], "checkpoint_commit": args.checkpoint_commit,
+        "candidate_verified_commit": verified_commit, "candidate_workspace_sha256": args.workspace_sha256,
         "denominators": scopes_summary,
         "public_or_candidate_namespaces": {name: data.summary() for name, data in sorted(namespaces.items())},
         "differential_tests": {

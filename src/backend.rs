@@ -1,6 +1,7 @@
 //! Backend-owned storage and kernel dispatch.
 
 use crate::TensorError;
+use std::alloc::{alloc_zeroed, Layout};
 
 /// A device on which Rustorch can allocate and execute tensors.
 ///
@@ -56,6 +57,25 @@ fn reserve(len: usize) -> Result<Vec<f32>, TensorError> {
     Ok(data)
 }
 
+/// Allocate initialized positive-zero storage while preserving fallible allocation.
+fn reserve_zeroed(len: usize) -> Result<Vec<f32>, TensorError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = Layout::array::<f32>(len)
+        .map_err(|_| TensorError("Tensor storage size overflows".into()))?;
+    // SAFETY: Layout::array checks size and alignment, and len is nonzero.
+    // The global allocator returns zero-initialized memory or null.
+    let pointer = unsafe { alloc_zeroed(layout) }.cast::<f32>();
+    if pointer.is_null() {
+        return Err(TensorError("Cannot allocate zeroed tensor storage".into()));
+    }
+    // SAFETY: the exact allocation layout matches len f32 elements. All-zero
+    // bits are a valid f32, and Vec takes exclusive ownership using the global
+    // allocator. No uninitialized element is exposed and no pointer is reused.
+    Ok(unsafe { Vec::from_raw_parts(pointer, len, len) })
+}
+
 pub(super) fn ew_add(a: &[f32], b: &[f32]) -> Vec<f32> {
     a.iter().zip(b).map(|(x, y)| x + y).collect()
 }
@@ -78,6 +98,9 @@ impl Storage {
     pub fn filled(device: Device, len: usize, value: f32) -> Result<Self, TensorError> {
         match device {
             Device::Cpu => {
+                if value.to_bits() == 0 {
+                    return Ok(Self::Cpu(reserve_zeroed(len)?));
+                }
                 let mut data = reserve(len)?;
                 data.resize(len, value);
                 Ok(Self::Cpu(data))
@@ -135,5 +158,34 @@ impl Storage {
                 Ok(Self::Cpu(data))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroed_storage_is_initialized_and_checked() {
+        assert!(reserve_zeroed(0).unwrap().is_empty());
+        for len in [1, 64, 4096, 65536] {
+            let mut values = reserve_zeroed(len).unwrap();
+            assert_eq!(values.len(), len);
+            assert_eq!(values.capacity(), len);
+            assert!(values.iter().all(|value| value.to_bits() == 0));
+            values[len - 1] = 1.0;
+            assert_eq!(values[len - 1], 1.0);
+        }
+        assert!(reserve_zeroed(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn filling_negative_zero_preserves_its_sign() {
+        let storage = Storage::filled(Device::Cpu, 4, -0.0).unwrap();
+        assert!(storage
+            .cpu_slice()
+            .unwrap()
+            .iter()
+            .all(|v| v.to_bits() == (-0.0f32).to_bits()));
     }
 }

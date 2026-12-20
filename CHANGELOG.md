@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Stage 3
+
+- Establish persistent, hash-chained local engineering history, sanitized command and agent-event capture, immutable cycle manifests, crash recovery, disk limits, archival and generated daily/README reporting.
+- Track deduplicated compatibility snapshots by reference identity, namespace, dtype and physical backend. Preserve Stage 2's versioned inventory and checkpoint.
+- Capture matched multi-round benchmark evidence and configurable regression review. A checked, fallible zero-initialized allocation path reduces large zeros initialization time while retaining bounds and allocation-error validation.
+- Add targeted allocation and observability regression tests, including controlled failure, duplicate/conflicting records, crash recovery, storage blocking and skipped/empty test results.
+
 ## Unreleased — Stage 2
 
 - Review and checkpoint Stage 1 locally; fix pytest collection of historical archive copies. Preserve the previously measured allocation regression.

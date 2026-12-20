@@ -1,5 +1,13 @@
 # PyTorch compatibility matrix — reference 2.9.1
 
+## Stage 3 — historical compatibility measurement
+
+The immutable Stage 2 reference is reconciled by unique qualified API identity. Identical repeated records collapse and conflicting duplicates block the measurement. The full discovered symbol, Python variant and dispatcher denominators remain 508,021, 513,943 and 4,439 respectively. Documented/explicit public symbols remain 9,276 and public/candidate symbols remain 307,321. Distinct qualified aliases and unresolved discovery candidates remain visible in their respective scopes.
+
+The Stage 3 allocation change adds one official PyTorch CPU float32 differential case (256×256 zeros), yielding 99 native differential passes with zero failures. All 24 mappings and 17 partial symbol claims remain scoped; no full API claim or GPU backward/device coverage is established. Candidate evidence is tied to an uncommitted workspace fingerprint.
+
+Historical namespace, dtype, backend and status measurements are available in [compatibility history](logs/compatibility_history.jsonl), with the full artifacts in the ignored evidence archive. See the [Stage 3 report](logs/daily_reports/2026-12-21_stage3-20b5543824d3.md).
+
 ## Stage 2 — versioned reference and compatibility coverage
 
 Latest local verified checkpoint: `072c79d346bdbcfeaf1cc8f4ff0c7474e7e31492b2bc6bc8c43c16a459b5f778`.

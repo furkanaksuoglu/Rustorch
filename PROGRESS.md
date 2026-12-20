@@ -20,3 +20,11 @@ The source and evidence remain local. No daemon or remote publication has been s
 - 108 Python tests passed (98 native differential and 10 infrastructure); Rust native and binding tests and strict Clippy pass. Stage 2 is local and uncommitted.
 
 [Stage 2 report](logs/daily_reports/2026-12-19_stage2-bbbca7859c90.md) · [Versioned inventory](parity/torch-2.9.1-stage2/README.md)
+
+## 2026-12-21 — Stage 3 observability and allocation investigation
+
+- Clean Stage 2 local checkpoint: `d3dc39c`. Verified all 108 existing Python tests, Stage 2 inventory and artifact hashes.
+- Implemented trusted local timestamped cycles, separate sanitized command streams and structured agent capture, hash-chained histories, atomic result/manifest, crash recovery, disk monitoring, archival and generated reporting.
+- Stage 3 reconstructed 508,021 symbol identities, 513,943 Python variant identities and 4,439 dispatcher schemas without duplicating source records. Historical and current measurements are available by namespace, dtype and physical backend.
+- The historical 256×256 zeros regression is retained. Matched restored baseline 2,125 ns; retained candidate 1,583 ns (25.5% lower). The final comparison recorded zero review alerts; unchanged-code comparisons documented arithmetic timing drift.
+- Stage 3 remains local; GPU and autograd support are unverified. See [Stage 3 report](logs/daily_reports/2026-12-21_stage3-20b5543824d3.md).

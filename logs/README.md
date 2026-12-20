@@ -9,3 +9,9 @@ The local archive is the authoritative full evidence. The daily-report directory
 ## Stage 2
 
 The local Stage 1 checkpoint was verified before Stage 2. The Stage 2 evidence directory is `logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/`. It contains the checkpoint reruns including the allocation benchmark, all generation attempts, full compressed reference/coverage data, command logs, JUnit, differential case evidence and reconciliation. The [versioned artifact manifest](../parity/torch-2.9.1-stage2/inventory-manifest.json) lists hashes and exact paths. The bounded [Stage 2 engineering report](daily_reports/2026-12-19_stage2-bbbca7859c90.md) summarizes the run.
+
+## Stage 3 observability
+
+The trusted local observability layer is documented in [scripts/autonomous/README.md](../scripts/autonomous/README.md). It creates timestamped, uniquely identified private cycle archives and bounded hash-chained JSONL history for cycles, compatibility, benchmark comparisons, regressions and incidents. Daily report files are immutable snapshots, and the README dashboard is generated from recorded evidence. Existing Stage 1 and Stage 2 archives and reports are retained.
+
+Current evidence: [Stage 3 engineering report](daily_reports/2026-12-21_stage3-20b5543824d3.md) and [generated development report](daily_reports/2026-12-21_generated_834f5954ae0f.md). The three sealed manual cycles and their verified archives are indexed by cycles/index.jsonl; the additional checkpoint and experimental command journal is retained under logs/runtime/2026-12-21/20261220T224334Z_stage3-20b5543824d3/.

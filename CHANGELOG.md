@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased — Stage 1
+## Unreleased — Stage 2
+
+- Review and checkpoint Stage 1 locally; fix pytest collection of historical archive copies. Preserve the previously measured allocation regression.
+- Generate full discovered reference symbol, signature/overload and dispatcher inventories from official documentation, installed wheel sources and runtime discovery.
+- Map the actual candidate surface and classify every inventory record, with independent numerical, forward, backward, dtype, backend, error and edge-case axes.
+- Extract the reusable differential runner while preserving all 98 Stage 1 cases; add ten infrastructure checks.
+
+## Stage 1
 
 - Pin official PyTorch 2.9.1, maturin, pytest and NumPy for reproducible development.
 - Add 98 official PyTorch differential cases, a documented API inventory generator, and matched CPU benchmark harness.

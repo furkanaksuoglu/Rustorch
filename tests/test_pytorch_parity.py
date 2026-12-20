@@ -1,129 +1,14 @@
 """Independent CPU float32 oracle for the implemented Rustorch tensor surface."""
 
-import json
 import math
-import os
 import operator
-import platform
 import random
-from pathlib import Path
 
 import pytest
 import rustorch
 import torch
 
-REFERENCE_VERSION = "2.9.1"
-SEED = 20261219
-# The supported arithmetic is one IEEE-754 binary32 operation per element.
-# Exact equality is expected (NaN positions and signed infinities are checked).
-ATOL = RTOL = 0.0
-
-
-def json_safe(value):
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, (tuple, list)):
-        return [json_safe(item) for item in value]
-    if isinstance(value, dict):
-        return {key: json_safe(item) for key, item in value.items()}
-    return value
-
-
-def snapshot(tensor):
-    if isinstance(tensor, torch.Tensor):
-        return {
-            "values": tensor.flatten().tolist(),
-            "shape": list(tensor.shape),
-            "strides": list(tensor.stride()),
-            "numel": tensor.numel(),
-            "ndim": tensor.ndim,
-            "dtype": str(tensor.dtype),
-            "device": str(tensor.device),
-        }
-    return {
-        "values": tensor.data,
-        "shape": tensor.shape,
-        "strides": tensor.strides,
-        "numel": tensor.numel(),
-        "ndim": tensor.ndim(),
-        "dtype": "float32 (implicit)",
-        "device": tensor.device,
-    }
-
-
-def invoke(function):
-    try:
-        return snapshot(function())
-    except Exception as error:
-        return {"exception": type(error).__name__, "message": str(error)}
-
-
-@pytest.fixture
-def compare(request):
-    assert torch.__version__ == REFERENCE_VERSION
-
-    def check(api, inputs, reference, candidate, *, errors=None, postcheck=None):
-        expected = invoke(reference)
-        actual = invoke(candidate)
-        record = {
-            "test_id": request.node.nodeid,
-            "api_id": api,
-            "torch_version": torch.__version__,
-            "platform": platform.platform(),
-            "seed": SEED,
-            "inputs": inputs,
-            "reference": expected,
-            "candidate": actual,
-            "atol": ATOL,
-            "rtol": RTOL,
-            "max_abs_error": None,
-            "max_rel_error": None,
-            "status": "FAIL",
-        }
-        try:
-            if errors is not None:
-                reference_types, candidate_types = errors
-                assert expected.get("exception") in reference_types, expected
-                assert actual.get("exception") in candidate_types, actual
-            else:
-                assert "exception" not in expected, expected
-                assert "exception" not in actual, actual
-                for key in ("shape", "strides", "numel", "ndim"):
-                    assert actual[key] == expected[key], key
-                assert expected["dtype"] == "torch.float32"
-                assert expected["device"] == "cpu"
-                assert actual["device"] == expected["device"]
-                a = torch.tensor(actual["values"], dtype=torch.float32)
-                b = torch.tensor(expected["values"], dtype=torch.float32)
-                assert a.shape == b.shape
-                finite = torch.isfinite(a) & torch.isfinite(b)
-                difference = (a[finite].double() - b[finite].double()).abs()
-                nonzero = b[finite] != 0
-                record["max_abs_error"] = difference.max().item() if difference.numel() else 0.0
-                record["max_rel_error"] = (
-                    (difference[nonzero] / b[finite][nonzero].double().abs()).max().item()
-                    if nonzero.any()
-                    else 0.0
-                )
-                torch.testing.assert_close(a, b, atol=ATOL, rtol=RTOL, equal_nan=True)
-                # assert_close treats positive and negative zero as equal.
-                zero = (a == 0) & (b == 0)
-                assert torch.equal(torch.signbit(a[zero]), torch.signbit(b[zero]))
-            if postcheck is not None:
-                postcheck(record)
-            record["status"] = "PASS"
-        except AssertionError as error:
-            record["failure"] = str(error)
-            raise
-        finally:
-            filename = os.environ.get("RUSTORCH_PARITY_LOG")
-            line = json.dumps(json_safe(record), allow_nan=False)
-            if filename:
-                with Path(filename).open("a", encoding="utf-8") as output:
-                    output.write(line + "\n")
-            print(line)
-
-    return check
+from scripts.differential import SEED, snapshot
 
 
 SHAPES = [

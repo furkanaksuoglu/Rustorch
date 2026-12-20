@@ -1,0 +1,1011 @@
+{
+  "completeness": {
+    "dispatcher": "all installed JIT dispatcher schemas, separately enumerated",
+    "limitations": [
+      "dynamic/lazy exports and wildcard re-exports may require review",
+      "static candidates can include non-public imported aliases",
+      "optional modules unavailable on this platform are retained",
+      "signature union does not prove exhaustive semantic overload equivalence or input combinations"
+    ],
+    "official_documentation_symbols": "all py:* records from pinned objects.inv",
+    "runtime": "initially loaded plus documented public namespaces up to depth two; deeper modules statically enumerated",
+    "wheel_sources_and_stubs": "all installed torch .py and .pyi files, static declarations and aliases"
+  },
+  "dispatcher_schema_count": 4439,
+  "dispatcher_schema_count_before_namespace_imports": 4400,
+  "dispatcher_schemas_with_name_links": 2629,
+  "documented_public_symbols": 6456,
+  "documented_symbols": 6687,
+  "import_attempts": {
+    "torch.accelerator": {
+      "status": "RESOLVED"
+    },
+    "torch.accelerator.memory": {
+      "status": "RESOLVED"
+    },
+    "torch.amp": {
+      "status": "RESOLVED"
+    },
+    "torch.amp.autocast_mode": {
+      "status": "RESOLVED"
+    },
+    "torch.amp.grad_scaler": {
+      "status": "RESOLVED"
+    },
+    "torch.ao": {
+      "status": "RESOLVED"
+    },
+    "torch.ao.nn": {
+      "status": "RESOLVED"
+    },
+    "torch.ao.ns": {
+      "status": "RESOLVED"
+    },
+    "torch.ao.pruning": {
+      "status": "RESOLVED"
+    },
+    "torch.ao.quantization": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.anomaly_mode": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.forward_ad": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.function": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.functional": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.grad_mode": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.gradcheck": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.graph": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.profiler": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.profiler_legacy": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.profiler_util": {
+      "status": "RESOLVED"
+    },
+    "torch.autograd.variable": {
+      "status": "RESOLVED"
+    },
+    "torch.backends": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.cpu": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.cuda": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.cudnn": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.cusparselt": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.kleidiai": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.mha": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.miopen": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.mkl": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.mkldnn": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.mps": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.nnpack": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.openmp": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.opt_einsum": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.quantized": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.xeon": {
+      "status": "RESOLVED"
+    },
+    "torch.backends.xnnpack": {
+      "status": "RESOLVED"
+    },
+    "torch.compiler": {
+      "status": "RESOLVED"
+    },
+    "torch.compiler.config": {
+      "status": "RESOLVED"
+    },
+    "torch.contrib": {
+      "status": "RESOLVED"
+    },
+    "torch.cpu": {
+      "status": "RESOLVED"
+    },
+    "torch.cpu.amp": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.amp": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.comm": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.gds": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.graphs": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.jiterator": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.memory": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.nccl": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.nvtx": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.profiler": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.random": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.sparse": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.streams": {
+      "status": "RESOLVED"
+    },
+    "torch.cuda.tunable": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.algorithms": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.argparse_util": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.autograd": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.c10d_logger": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.checkpoint": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.collective_utils": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.constants": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.device_mesh": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.distributed_c10d": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.elastic": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.fsdp": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.launch": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.launcher": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.logging_handlers": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.nn": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.optim": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.pipelining": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.remote_device": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.rendezvous": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.rpc": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.run": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.tensor": {
+      "status": "RESOLVED"
+    },
+    "torch.distributed.utils": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.bernoulli": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.beta": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.binomial": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.categorical": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.cauchy": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.chi2": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.constraint_registry": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.constraints": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.continuous_bernoulli": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.dirichlet": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.distribution": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.exp_family": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.exponential": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.fishersnedecor": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.gamma": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.generalized_pareto": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.geometric": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.gumbel": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.half_cauchy": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.half_normal": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.independent": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.inverse_gamma": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.kl": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.kumaraswamy": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.laplace": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.lkj_cholesky": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.log_normal": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.logistic_normal": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.lowrank_multivariate_normal": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.mixture_same_family": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.multinomial": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.multivariate_normal": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.negative_binomial": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.normal": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.one_hot_categorical": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.pareto": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.poisson": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.relaxed_bernoulli": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.relaxed_categorical": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.studentT": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.transformed_distribution": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.transforms": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.uniform": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.utils": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.von_mises": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.weibull": {
+      "status": "RESOLVED"
+    },
+    "torch.distributions.wishart": {
+      "status": "RESOLVED"
+    },
+    "torch.export": {
+      "status": "RESOLVED"
+    },
+    "torch.export.custom_obj": {
+      "status": "RESOLVED"
+    },
+    "torch.export.custom_ops": {
+      "status": "RESOLVED"
+    },
+    "torch.export.decomp_utils": {
+      "status": "RESOLVED"
+    },
+    "torch.export.dynamic_shapes": {
+      "status": "RESOLVED"
+    },
+    "torch.export.experimental": {
+      "status": "RESOLVED"
+    },
+    "torch.export.exported_program": {
+      "status": "RESOLVED"
+    },
+    "torch.export.graph_signature": {
+      "status": "RESOLVED"
+    },
+    "torch.export.passes": {
+      "status": "RESOLVED"
+    },
+    "torch.export.pt2_archive": {
+      "status": "RESOLVED"
+    },
+    "torch.export.unflatten": {
+      "status": "RESOLVED"
+    },
+    "torch.fft": {
+      "status": "RESOLVED"
+    },
+    "torch.func": {
+      "status": "RESOLVED"
+    },
+    "torch.functional": {
+      "status": "RESOLVED"
+    },
+    "torch.futures": {
+      "status": "RESOLVED"
+    },
+    "torch.fx": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.annotate": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.config": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.experimental": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.graph": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.graph_module": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.immutable_collections": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.interpreter": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.node": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.operator_schemas": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.passes": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.proxy": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.subgraph_rewriter": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.tensor_type": {
+      "status": "RESOLVED"
+    },
+    "torch.fx.traceback": {
+      "status": "RESOLVED"
+    },
+    "torch.hub": {
+      "status": "RESOLVED"
+    },
+    "torch.jit": {
+      "status": "RESOLVED"
+    },
+    "torch.jit.annotations": {
+      "status": "RESOLVED"
+    },
+    "torch.jit.frontend": {
+      "status": "RESOLVED"
+    },
+    "torch.jit.generate_bytecode": {
+      "status": "RESOLVED"
+    },
+    "torch.jit.mobile": {
+      "status": "RESOLVED"
+    },
+    "torch.jit.quantized": {
+      "status": "RESOLVED"
+    },
+    "torch.jit.supported_ops": {
+      "status": "RESOLVED"
+    },
+    "torch.jit.unsupported_tensor_ops": {
+      "status": "RESOLVED"
+    },
+    "torch.library": {
+      "status": "RESOLVED"
+    },
+    "torch.linalg": {
+      "status": "RESOLVED"
+    },
+    "torch.masked": {
+      "status": "RESOLVED"
+    },
+    "torch.masked.maskedtensor": {
+      "status": "RESOLVED"
+    },
+    "torch.monitor": {
+      "status": "RESOLVED"
+    },
+    "torch.mps": {
+      "status": "RESOLVED"
+    },
+    "torch.mps.event": {
+      "status": "RESOLVED"
+    },
+    "torch.mps.profiler": {
+      "status": "RESOLVED"
+    },
+    "torch.mtia": {
+      "status": "RESOLVED"
+    },
+    "torch.mtia.memory": {
+      "status": "RESOLVED"
+    },
+    "torch.multiprocessing": {
+      "status": "RESOLVED"
+    },
+    "torch.multiprocessing.pool": {
+      "status": "RESOLVED"
+    },
+    "torch.multiprocessing.queue": {
+      "status": "RESOLVED"
+    },
+    "torch.multiprocessing.reductions": {
+      "status": "RESOLVED"
+    },
+    "torch.multiprocessing.spawn": {
+      "status": "RESOLVED"
+    },
+    "torch.nested": {
+      "status": "RESOLVED"
+    },
+    "torch.nn": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.attention": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.backends": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.common_types": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.cpp": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.functional": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.grad": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.init": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.intrinsic": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.modules": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.parallel": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.parameter": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.qat": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.quantizable": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.quantized": {
+      "status": "RESOLVED"
+    },
+    "torch.nn.utils": {
+      "status": "RESOLVED"
+    },
+    "torch.numa": {
+      "status": "RESOLVED"
+    },
+    "torch.numa.binding": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.errors": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.operators": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.ops": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_helper": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset10": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset11": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset12": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset13": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset14": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset15": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset16": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset17": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset18": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset19": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset20": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset7": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset8": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.symbolic_opset9": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.utils": {
+      "status": "RESOLVED"
+    },
+    "torch.onnx.verification": {
+      "status": "RESOLVED"
+    },
+    "torch.optim": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.adadelta": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.adagrad": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.adam": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.adamax": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.adamw": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.asgd": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.lbfgs": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.lr_scheduler": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.nadam": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.optimizer": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.radam": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.rmsprop": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.rprop": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.sgd": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.sparse_adam": {
+      "status": "RESOLVED"
+    },
+    "torch.optim.swa_utils": {
+      "status": "RESOLVED"
+    },
+    "torch.overrides": {
+      "status": "RESOLVED"
+    },
+    "torch.package": {
+      "status": "RESOLVED"
+    },
+    "torch.package.analyze": {
+      "status": "RESOLVED"
+    },
+    "torch.package.file_structure_representation": {
+      "status": "RESOLVED"
+    },
+    "torch.package.find_file_dependencies": {
+      "status": "RESOLVED"
+    },
+    "torch.package.glob_group": {
+      "status": "RESOLVED"
+    },
+    "torch.package.importer": {
+      "status": "RESOLVED"
+    },
+    "torch.package.package_exporter": {
+      "status": "RESOLVED"
+    },
+    "torch.package.package_importer": {
+      "status": "RESOLVED"
+    },
+    "torch.profiler": {
+      "status": "RESOLVED"
+    },
+    "torch.profiler.itt": {
+      "status": "RESOLVED"
+    },
+    "torch.profiler.profiler": {
+      "status": "RESOLVED"
+    },
+    "torch.profiler.python_tracer": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.fake_quantize": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.fuse_modules": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.fuser_method_mappings": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.fx": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.observer": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.qconfig": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.quant_type": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.quantization_mappings": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.quantize": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.quantize_fx": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.quantize_jit": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.stubs": {
+      "status": "RESOLVED"
+    },
+    "torch.quantization.utils": {
+      "status": "RESOLVED"
+    },
+    "torch.quasirandom": {
+      "status": "RESOLVED"
+    },
+    "torch.random": {
+      "status": "RESOLVED"
+    },
+    "torch.return_types": {
+      "status": "RESOLVED"
+    },
+    "torch.serialization": {
+      "status": "RESOLVED"
+    },
+    "torch.signal": {
+      "status": "RESOLVED"
+    },
+    "torch.signal.windows": {
+      "status": "RESOLVED"
+    },
+    "torch.sparse": {
+      "status": "RESOLVED"
+    },
+    "torch.sparse.semi_structured": {
+      "status": "RESOLVED"
+    },
+    "torch.special": {
+      "status": "RESOLVED"
+    },
+    "torch.storage": {
+      "status": "RESOLVED"
+    },
+    "torch.testing": {
+      "status": "RESOLVED"
+    },
+    "torch.torch_version": {
+      "status": "RESOLVED"
+    },
+    "torch.types": {
+      "status": "RESOLVED"
+    },
+    "torch.utils": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.backcompat": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.backend_registration": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.benchmark": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.bottleneck": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.bundled_inputs": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.checkpoint": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.collect_env": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.cpp_backtrace": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.cpp_extension": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.data": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.deterministic": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.dlpack": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.file_baton": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.flop_counter": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.hipify": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.hooks": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.jit": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.mkldnn": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.mobile_optimizer": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.model_dump": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.model_zoo": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.module_tracker": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.serialization": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.show_pickle": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.tensorboard": {
+      "error_type": "ModuleNotFoundError",
+      "status": "BLOCKED"
+    },
+    "torch.utils.throughput_benchmark": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.viz": {
+      "status": "RESOLVED"
+    },
+    "torch.utils.weak": {
+      "status": "RESOLVED"
+    },
+    "torch.version": {
+      "status": "RESOLVED"
+    },
+    "torch.xpu": {
+      "status": "RESOLVED"
+    },
+    "torch.xpu.memory": {
+      "status": "RESOLVED"
+    },
+    "torch.xpu.random": {
+      "status": "RESOLVED"
+    },
+    "torch.xpu.streams": {
+      "status": "RESOLVED"
+    }
+  },
+  "parse_errors": [],
+  "private_or_external_symbol_count": 200700,
+  "public_python_variant_denominator": 311952,
+  "public_reference_availability": {
+    "BLOCKED_IMPORT": 122,
+    "RESOLVED": 303699,
+    "STATIC_OR_DOCUMENTATION_ONLY": 3500
+  },
+  "public_symbol_denominator": 307321,
+  "public_symbols_with_signatures": 271215,
+  "public_variant_kinds": {
+    "overload": 7465,
+    "signature": 265743,
+    "unresolved_or_noncallable": 38744
+  },
+  "python_signature_variant_count": 513943,
+  "reference": {
+    "build_config": "PyTorch built with:\n  - GCC 4.2\n  - C++ Version: 201703\n  - clang 15.0.0\n  - OpenMP 201811\n  - LAPACK is enabled (usually provided by MKL)\n  - NNPACK is enabled\n  - CPU capability usage: DEFAULT\n  - Build settings: BLAS_INFO=accelerate, BUILD_TYPE=Release, COMMIT_SHA=5811a8d7da873dd699ff6687092c225caffcf1bb, CXX_COMPILER=/usr/bin/c++, CXX_FLAGS= -fvisibility-inlines-hidden -DUSE_PTHREADPOOL -DNDEBUG -DUSE_KINETO -DLIBKINETO_NOCUPTI -DLIBKINETO_NOROCTRACER -DLIBKINETO_NOXPUPTI=ON -DUSE_PYTORCH_QNNPACK -DAT_BUILD_ARM_VEC256_WITH_SLEEF -DUSE_XNNPACK -DUSE_PYTORCH_METAL_EXPORT -DSYMBOLICATE_MOBILE_DEBUG_HANDLE -DUSE_COREML_DELEGATE -O2 -fPIC -DC10_NODEPRECATED -Wall -Wextra -Werror=return-type -Werror=non-virtual-dtor -Werror=braced-scalar-init -Werror=range-loop-construct -Werror=bool-operation -Wnarrowing -Wno-missing-field-initializers -Wno-unknown-pragmas -Wno-unused-parameter -Wno-strict-overflow -Wno-strict-aliasing -Wvla-extension -Wsuggest-override -Wnewline-eof -Winconsistent-missing-override -Winconsistent-missing-destructor-override -Wno-pass-failed -Wno-error=old-style-cast -Wconstant-conversion -Qunused-arguments -faligned-new -fno-math-errno -fno-trapping-math -Werror=format -DUSE_MPS -Wno-missing-braces, LAPACK_INFO=accelerate, TORCH_VERSION=2.9.1, USE_CUDA=OFF, USE_CUDNN=OFF, USE_CUSPARSELT=OFF, USE_EIGEN_FOR_BLAS=ON, USE_GFLAGS=OFF, USE_GLOG=OFF, USE_GLOO=ON, USE_MKL=OFF, USE_MKLDNN=OFF, USE_MPI=OFF, USE_NCCL=OFF, USE_NNPACK=ON, USE_OPENMP=ON, USE_ROCM=OFF, USE_ROCM_KERNEL_ASSERT=OFF, USE_XCCL=OFF, USE_XPU=OFF, \n",
+    "documentation_release": "2.9",
+    "documentation_sha256": "470d977321bdea73cea37636648da617db1716ede8385cafa4adfc48b7f13cc3",
+    "documentation_url": "https://docs.pytorch.org/docs/2.9/objects.inv",
+    "git_version": "5811a8d7da873dd699ff6687092c225caffcf1bb",
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "python": "3.12.14",
+    "torch_version": "2.9.1"
+  },
+  "runtime_modules": 1253,
+  "runtime_resolved_symbols": 457524,
+  "stability_counts": {
+    "deprecated": 2336,
+    "experimental": 673,
+    "private": 200700,
+    "public": 9071,
+    "public_candidate": 295241
+  },
+  "symbol_count": 508021,
+  "symbols_with_signatures": 404041,
+  "visibility_counts": {
+    "discovered_candidate": 298045,
+    "documented": 6456,
+    "explicit_export": 2820
+  },
+  "wheel_modules": 2051,
+  "wheel_python_files": 2059
+}

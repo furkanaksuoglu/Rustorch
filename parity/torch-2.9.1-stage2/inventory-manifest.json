@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "torch_version": "2.9.1",
+  "documentation_release": "2.9",
+  "checkpoint_commit": "072c79d346bdbcfeaf1cc8f4ff0c7474e7e31492b2bc6bc8c43c16a459b5f778",
+  "run_id": "stage2-bbbca7859c90",
+  "full_inventory_location": "private local ignored archive",
+  "artifacts": [
+    {
+      "path": "logs/runtime/2026-12-19/20261219T111428Z_stage1-d401bb53a41a/torch-2.9-objects.inv",
+      "sha256": "470d977321bdea73cea37636648da617db1716ede8385cafa4adfc48b7f13cc3",
+      "bytes": 162579,
+      "record_count": null
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-reference-inventory/dispatcher.jsonl.gz",
+      "sha256": "9ff5b518d19871bea510842c46070a5f90329b046a85c943519b0e939403d19e",
+      "bytes": 104764,
+      "record_count": 4439
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-reference-inventory/reference-summary.json",
+      "sha256": "6dcba91704e56a1ed2fd157a6b003ee296dfbbaae28502d29ece0ebdf90dec2d",
+      "bytes": 24798,
+      "record_count": null
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-reference-inventory/symbols.jsonl.gz",
+      "sha256": "b55e63f0b522a979e6cff4fa53b7b7f8682ce14dcd2cf318762a0f437aef14bd",
+      "bytes": 10667236,
+      "record_count": 508021
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-reference-inventory/variants.jsonl.gz",
+      "sha256": "7205721fa202e47349aeeb171724c7831d0fc61986f7e304975d3b5b5aa4a6cc",
+      "bytes": 14237245,
+      "record_count": 513943
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-reference-inventory/wheel-files.jsonl.gz",
+      "sha256": "cb2596d34449c87cfcab6916bb3c4855c78568c97c502b44f645aab71baefdfb",
+      "bytes": 102877,
+      "record_count": 2059
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-coverage-inventory/api-coverage.jsonl.gz",
+      "sha256": "3366dc824fa2109f6e5424066d16d380eca787327c9a8c9353a242856e035ede",
+      "bytes": 8620446,
+      "record_count": 508021
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-coverage-inventory/compatibility-metrics.json",
+      "sha256": "e265e84792a4b88eadaaddeedaf74e95aff9be13428f401fc49ab116e8321141",
+      "bytes": 351726,
+      "record_count": null
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-coverage-inventory/dispatcher-coverage.jsonl.gz",
+      "sha256": "03290c54dcd64a36c8063ed15c4faa8acf64a06e51e7df61030134dee7063ac2",
+      "bytes": 142274,
+      "record_count": 4439
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-coverage-inventory/implementation-map.json",
+      "sha256": "4aafa98673ee691f70c1c8a3cd32c34f1bbd2e560a2be93d4707a1d2392badc0",
+      "bytes": 181523,
+      "record_count": null
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-coverage-inventory/scenario-links.jsonl.gz",
+      "sha256": "5db01ae7d6a50c4e503d69718884eb3b918fafb42e6f9b5683f96c55276a6b9e",
+      "bytes": 3902,
+      "record_count": 619
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-coverage-inventory/variant-coverage.jsonl.gz",
+      "sha256": "bbd19ee1510a956328b9c20b08445894f4d38d8d9f0844045cab43c619e1458d",
+      "bytes": 22321166,
+      "record_count": 513943
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-stage2-parity.jsonl",
+      "sha256": "79dc4b70ed781316ec7ebd865500605d269c4bf7c7de928a3ee3a5cb454437c4",
+      "bytes": 138147,
+      "record_count": null
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/final-stage2-pytest.xml",
+      "sha256": "e8787b1e7fa3bd446edc6554312c781bec1936a787693b757bfb71ecea25aacb",
+      "bytes": 12260,
+      "record_count": null
+    },
+    {
+      "path": "logs/runtime/2026-12-19/20261219T113323Z_stage2-bbbca7859c90/full-artifact-reconciliation.log",
+      "sha256": "26007eafa1d4d40ce73f9d29c7c43327078cbab9351ac804312604cfa0df6a2f",
+      "bytes": 445,
+      "record_count": null
+    }
+  ],
+  "generator_sha256": {
+    "scripts/build_reference_inventory.py": "7bceac5210244c8f1e388ff953feb7b600e935f0b03e208cfca90b32195aaf92",
+    "scripts/build_compatibility.py": "b4806902bf9a19af355722fada46d62332fa2f8e144d5708b66da18c8618df29",
+    "scripts/differential.py": "798a69c51f0dbd8f34953e888d631fd6deaf587d7ba85cb71bb763a20e2f0c38"
+  },
+  "distribution": "Official PyTorch 2.9.1 CPython 3.12 macOS arm64 wheel; no upstream implementation code copied",
+  "completeness": "all pinned docs Python object names and installed Python source/stub declarations, runtime discovery and registered dispatcher schemas; dynamic and semantic variant review pending"
+}

@@ -1,5 +1,35 @@
 # PyTorch compatibility matrix — reference 2.9.1
 
+## Stage 2 — versioned reference and compatibility coverage
+
+Latest local verified checkpoint: `072c79d346bdbcfeaf1cc8f4ff0c7474e7e31492b2bc6bc8c43c16a459b5f778`.
+
+| Inventory scope | Denominator | Mapped candidate | Partial evidence | Fully verified |
+| --- | ---: | ---: | ---: | ---: |
+| All documented and discovered symbols, including private | 508,021 | 24 | 17 | 0 |
+| Public or public-candidate symbols | 307,321 | 24 | 17 | 0 |
+| Documented or explicitly exported public symbols | 9,276 | 19 | 13 | 0 |
+| Documented public symbols | 6,456 | 19 | 13 | 0 |
+| All discovered Python signature/placeholder variants | 513,943 | 24 | 17 | 0 |
+| Public or candidate Python variants | 311,952 | 24 | 17 | 0 |
+| Registered dispatcher schemas | 4,439 | 5 | 0 | 0 |
+
+Every record has implementation status and independent forward, backward, dtype, numerical, device, signature, error, mutation/aliasing and edge-case fields. The 24 mapped symbols include 7 with unverified related native implementation and 17 with partial scoped evidence. Complete API claims are zero. The 98 passing differential cases are scenario evidence; 619 API/variant/scenario links may share case IDs. Ten additional infrastructure self-tests do not contribute to native coverage.
+
+The official documentation snapshot has 6,687 Python object names. Public candidates include static aliases and inherited runtime members beyond the confirmed documentation/export subset; they remain visible in the conservative denominator. Dynamic/lazy exports, optional namespace runtime availability and the complete overload behavior inventory still need review.
+
+| Backend | Implementation | Reference access | Scoped verification |
+| --- | --- | --- | --- |
+| CPU | Partial | Available | 98 float32 scenarios |
+| Metal/MPS | Missing | Blocked | 0 |
+| CUDA | Missing | Blocked | 0 |
+| ROCm/HIP | Missing | Blocked | 0 |
+
+[Versioned inventory guide](parity/torch-2.9.1-stage2/README.md) · [Reference summary](parity/torch-2.9.1-stage2/reference-summary.json) · [Implementation map](parity/torch-2.9.1-stage2/implementation-map.json) · [Compatibility metrics](parity/torch-2.9.1-stage2/compatibility-metrics.json) · [Full evidence manifest](parity/torch-2.9.1-stage2/inventory-manifest.json)
+
+## Historical Stage 1 scoped matrix
+
+
 Baseline documentation release 2.9. This is initial compatibility evidence, scoped to the implemented tensor surface. The PyTorch wheel is the official macOS arm64 CPython 3.12 build (commit `5811a8d7da873dd699ff6687092c225caffcf1bb`).
 
 | API family | Rustorch mapping | Status | Evidence and remaining surface |

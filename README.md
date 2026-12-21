@@ -5,10 +5,10 @@ A Rust-native deep learning framework targeting PyTorch's observable behavior ac
 <!-- RUSTORCH-DASHBOARD:START -->
 ## Local engineering dashboard
 
-- Latest local cycle: **PASS** (stage3-generated-dashboard-validation).
-- Tests: 126 Python (99 native differential, 27 infrastructure); 8 Rust unit + 1 doctest.
-- Local baseline: `d3dc39c422e2cc57375334e30b377b0b09e6d02a406409acf6c5f9e6d684fb3d`.
-- Latest matched zeros [256, 256]: 2125 ns → 1583 ns (-25.5%).
+- Latest local cycle: **PASS** (stage4-local-scheduler-and-portability).
+- Tests: 162 Python (99 exact official differential; 36 new scheduler/portability tests), 8 Rust + 1 doctest.
+- Local baseline: `a1ced74a2162714ef3a5b5f4fb3af42fa8ba4c0aba4442019eb26791aeecdaf1`.
+- Latest matched zeros [256, 256]: 1583 ns → 1542 ns (-2.6%).
 - Distinct confirmed published upgrades: 0.
 Reference PyTorch 2.9.1.
 Discovered public/candidate symbol denominator: 307,321; mapped: 24; fully verified: 0.
@@ -19,13 +19,21 @@ Documented/explicit public symbols: 9,276; fully verified: 0.
 - rocm: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
 - Open performance review cases: 0.
 - Retained historical zeros allocation alert: +69.0% in benchmark and regression history.
-- [Latest daily development report](logs/daily_reports/2026-12-21_generated_834f5954ae0f.md)
+- [Latest daily development report](logs/daily_reports/2026-12-21_generated_48e5bf6a237d.md)
 - [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
 <!-- RUSTORCH-DASHBOARD:END -->
 
 The production implementation currently covers dense contiguous float32 creation, metadata, tensor-to-tensor addition/subtraction/multiplication and broadcasting. Full API, overload, dtype, device and autograd parity remain in development.
 
 ## Local development
+
+Rustorch targets macOS, Linux and Windows. Native CPU code uses portable Rust.
+The Python bindings and official PyTorch oracle use Python 3.12 for development.
+The independent CI workflow defines CPU verification jobs for all three
+operating systems. The current verified development evidence comes from macOS
+arm64. Linux and Windows job execution remains pending remote CI.
+
+On macOS and Linux:
 
 ```sh
 python3.12 -m venv .venv
@@ -41,6 +49,27 @@ maturin develop --release --locked
 python -m pytest -vv
 ```
 
+On Windows (PowerShell, with the Rust MSVC toolchain and C++ build tools installed):
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+cargo fmt --all -- --check
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
+cargo test --locked --doc
+cargo test --locked --release
+.venv\Scripts\python.exe -m maturin build --release --locked --interpreter .venv\Scripts\python.exe --out dist
+.venv\Scripts\python.exe -c "import glob,subprocess,sys; wheels=glob.glob('dist/rustorch-*.whl'); assert len(wheels)==1; subprocess.check_call([sys.executable,'-m','pip','install','--no-deps',wheels[0]])"
+.venv\Scripts\python.exe -m pytest -vv
+```
+
 For binding-enabled Rust verification, use `--features python` and set `PYO3_PYTHON` to the absolute path of the virtual environment's Python interpreter. Native Rust builds without Python or libtorch.
+
+The Stage 4 scheduler supports portable CLI operation, with optional macOS
+launchd and documented Linux/Windows service setup. See the [controller manual](scripts/autonomous/README.md) and [Stage 4 report](logs/daily_reports/2026-12-21_stage4-bb9727ab9e3e.md).
+The production daemon is inactive and remote publication remains disabled pending review.
 
 [Architecture](ARCHITECTURE.md) · [Roadmap](PLAN.md) · [Parity matrix](PARITY_MATRIX.md) · [Stage 2 inventory](parity/torch-2.9.1-stage2/README.md) · [Progress](PROGRESS.md) · [Changelog](CHANGELOG.md) · [Evidence index](logs/README.md)

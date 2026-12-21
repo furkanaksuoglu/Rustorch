@@ -44,20 +44,23 @@ def _for_date(records, day, cycle_dates, zone):
     return selected
 
 
-def _accepted(results):
+def _accepted(results, day=None):
     """Only verified, remotely accepted distinct commits count as upgrades."""
     commits, cycles = set(), set()
     accepted = []
     for result in results:
         summary = result.get("summary", {})
         commit = summary.get("accepted_commit")
+        engineering_id = summary.get("engineering_cycle_id", result["cycle_id"])
+        engineering_date = summary.get("engineering_local_start_date", result.get("local_start_date"))
         if (result["outcome"] == "PASS" and result.get("kind") == "autonomous"
                 and summary.get("publication_confirmed") is True and isinstance(commit, str)
                 and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit)
-                and result["cycle_id"] not in cycles and commit not in commits):
+                and (day is None or engineering_date == day)
+                and engineering_id not in cycles and commit not in commits):
             commits.add(commit)
-            cycles.add(result["cycle_id"])
-            accepted.append((result["cycle_id"], commit))
+            cycles.add(engineering_id)
+            accepted.append((engineering_id, commit))
     return accepted
 
 
@@ -98,12 +101,13 @@ def generate_daily(store, day, calendar=None):
     all_cycles = [r["data"] for r in cycle_rows if r["kind"] == "cycle_result"]
     cycle_dates = {r["cycle_id"]: r["local_start_date"] for r in all_cycles}
     results = [r for r in all_cycles if r["local_start_date"] == day.isoformat()]
-    accepted = _accepted(results)
+    accepted = _accepted(all_cycles, day.isoformat())
     failed = [r for r in results if r["outcome"] not in ("PASS", "NO_OP")]
     benchmark = _for_date(store.ledger("benchmarks").read(), day.isoformat(), cycle_dates, store.zone)
     regressions = _for_date(store.ledger("regressions").read(), day.isoformat(), cycle_dates, store.zone)
     incidents = _for_date(store.ledger("incidents").read(), day.isoformat(), cycle_dates, store.zone)
-    compatibility = _for_date(store.ledger("compatibility").read(), day.isoformat(), cycle_dates, store.zone)
+    history = store.ledger("compatibility").read()
+    compatibility = _for_date(history, day.isoformat(), cycle_dates, store.zone)
     lines = [f"# Rustorch daily development — {day.isoformat()}", "",
              f"- Calendar policy: {policy}; target: {'uncapped' if target is None else target}.",
              f"- Successful published upgrades: {len(accepted)}.",
@@ -128,7 +132,12 @@ def generate_daily(store, day, calendar=None):
             lines.append(f"  Pending objective: {summary['next_task']}.")
     lines += ["", "## Accepted remote revisions", ""]
     lines += [f"- {cycle}: `{commit}`." for cycle, commit in accepted] or ["None recorded."]
-    lines += ["", "## Compatibility", ""] + _compatibility_lines(_latest(compatibility))
+    historical_snapshots = [row for row in history if "snapshot" in row["data"]
+                            and (row["data"].get("evidence_date") or datetime.fromisoformat(row["timestamp_utc"]).astimezone(store.zone).date().isoformat()) <= day.isoformat()]
+    lines += ["", "## Compatibility", ""] + _compatibility_lines(_latest(historical_snapshots))
+    for row in compatibility:
+        if row["kind"] == "feature_scenarios":
+            lines.append(f"- {row['data']['task_id']}: {len(row['data']['case_records'])} scoped partial scenarios; full denominator unchanged.")
     lines += ["", "## Performance and incidents", ""]
     if not benchmark:
         lines.append("No benchmark comparison recorded for this date.")
@@ -166,14 +175,15 @@ def generate_daily(store, day, calendar=None):
     return path
 
 
-def update_readme(store, readme, report_path):
+def update_readme(store, readme, report_path, *, project_links=None):
     readme = Path(readme)
-    content = readme.read_text()
+    content = readme.read_text(encoding="utf-8")
     if content.count(START) != 1 or content.count(END) != 1 or content.index(START) >= content.index(END):
         raise ValueError("README must contain one ordered dashboard marker pair")
     cycles = [r["data"] for r in store.ledger("cycles").read() if r["kind"] == "cycle_result"]
     latest = max(cycles, key=lambda row: row["finished_utc"], default=None)
-    compatibility = _latest(store.ledger("compatibility").read())
+    compatibility_rows=store.ledger("compatibility").read()
+    compatibility = _latest([row for row in compatibility_rows if "snapshot" in row["data"]])
     regressions = store.ledger("regressions").read()
     open_cases = {}
     for row in regressions:
@@ -196,6 +206,11 @@ def update_readme(store, readme, report_path):
         lines.append("- No sealed cycle recorded.")
     lines.append(f"- Distinct confirmed published upgrades: {len(_accepted(cycles))}.")
     lines += _compatibility_lines(compatibility)
+    accepted_commits={commit for _,commit in _accepted(cycles)}
+    scoped_apis={api for row in compatibility_rows if row["kind"]=="feature_scenarios"
+                 and row["data"].get("candidate_commit") in accepted_commits for api in row["data"]["reference_apis"]}
+    if scoped_apis:
+        lines.append(f"- Additional distinct accepted scoped API scenarios since reference snapshot: {len(scoped_apis)}.")
     unresolved = [data for data in open_cases.values() if data.get("status") != "resolved"]
     lines.append(f"- Open performance review cases: {len(unresolved)}.")
     historical = [row["data"].get("case", {}) for row in regressions
@@ -209,8 +224,9 @@ def update_readme(store, readme, report_path):
         if "median_change_percent" in case:
             lines.append(f"  - {case.get('operation')} {case.get('shape')}: "
                          f"{case['median_change_percent']:+.1f}% ({item.get('status')}).")
+    links = project_links or [("Roadmap","PLAN.md"),("Compatibility matrix","PARITY_MATRIX.md"),("Evidence index","logs/README.md")]
     lines += [f"- [Latest daily development report]({report_link})",
-              "- [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)"]
+              "- " + " · ".join(f"[{title}]({target})" for title,target in links)]
     dashboard = "\n".join(lines) + "\n"
     replacement = content[:content.index(START)+len(START)] + "\n" + dashboard + content[content.index(END):]
     if replacement != content:

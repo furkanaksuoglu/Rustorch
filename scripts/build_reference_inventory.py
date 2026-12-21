@@ -468,7 +468,7 @@ def main():
     parser.add_argument("objects_inventory", type=Path)
     parser.add_argument("output_directory", type=Path)
     args = parser.parse_args()
-    if torch.__version__ != VERSION:
+    if torch.__version__.split("+", 1)[0] != VERSION:
         parser.error(f"expected PyTorch {VERSION}")
     args.output_directory.mkdir(parents=True, exist_ok=False)
     inventory = Inventory(Path(torch.__file__).parent)
@@ -487,7 +487,7 @@ def main():
     jsonl_gzip(output / "dispatcher.jsonl.gz", schemas)
     jsonl_gzip(output / "wheel-files.jsonl.gz", inventory.static_files)
     summary = {
-        "reference": {"torch_version": VERSION, "git_version": torch.version.git_version,
+        "reference": {"torch_version": VERSION, "torch_build_version": torch.__version__, "git_version": torch.version.git_version,
                       "documentation_release": DOC_RELEASE, "documentation_url": DOC_URL + "objects.inv",
                       "documentation_sha256": doc_hash, "platform": platform.platform(),
                       "python": platform.python_version(), "build_config": torch.__config__.show()},

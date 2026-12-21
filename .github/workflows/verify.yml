@@ -1,0 +1,74 @@
+name: Independent verification
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: CPU verification (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install official CPU PyTorch
+        if: runner.os != 'macOS'
+        run: python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Install pinned development dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Check Python reference and dependencies
+        run: |
+          python -c "import torch; assert torch.__version__.split('+', 1)[0] == '2.9.1'; print(torch.__version__)"
+          python -m pip check
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Native and binding verification
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked --workspace --all-targets
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --all-targets
+          cargo test --locked --doc
+          cargo test --locked --release
+          cargo check --locked --workspace --all-targets --features python
+          cargo clippy --locked --workspace --all-targets --features python -- -D warnings
+          cargo test --locked --workspace --all-targets --features python
+          cargo test --locked --release --features python
+      - name: Build and install independent release wheel
+        run: |
+          python -m maturin build --release --locked --interpreter python --out dist
+          python -c "import pathlib,subprocess,sys; wheels=list(pathlib.Path('dist').glob('rustorch-*.whl')); assert len(wheels)==1; subprocess.check_call([sys.executable,'-m','pip','install','--no-deps',str(wheels[0])])"
+      - name: Official reference comparisons and scheduler tests
+        env:
+          RUSTORCH_PARITY_LOG: parity-ci.jsonl
+        run: python -m pytest -vv --junitxml=pytest-ci.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-${{ matrix.os }}
+          path: |
+            parity-ci.jsonl
+            pytest-ci.xml
+          if-no-files-found: warn
+          retention-days: 14

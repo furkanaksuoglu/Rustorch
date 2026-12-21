@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -34,6 +35,21 @@ OUTCOMES = frozenset({
     "INTERRUPTED", "BLOCKED",
 })
 SCHEMA_VERSION = 1
+_AGENT_START_GATE = """
+import os, subprocess, sys
+if sys.stdin.buffer.read(1) != b"1":
+    raise SystemExit(125)
+sys.stdin.close()
+args = sys.argv[1:]
+if os.name == "nt":
+    raise SystemExit(subprocess.call(args, stdin=subprocess.DEVNULL))
+descriptor = os.open(os.devnull, os.O_RDONLY)
+if descriptor != 0:
+    os.dup2(descriptor, 0)
+    os.close(descriptor)
+os.set_inheritable(0, True)
+os.execvpe(args[0], args, os.environ)
+"""
 _SECRET_KEY = re.compile(
     r"(?i)(?:[a-z0-9]+[_-])*(?:api[_-]?key|(?:secret[_-]?)?access[_-]?key(?:[_-]?id)?|"
     r"(?:access|session|refresh|auth)[_-]?token|token|password|passwd|"
@@ -160,7 +176,34 @@ def _private_file(path):
                              getattr(os, "O_NOFOLLOW", 0), 0o600), "wb")
 
 
-def _kill_group(process):
+def _kill_group(process, job=None):
+    if os.name == "nt":
+        if job is not None:
+            job.close()
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if process.poll() is not None:
+                return
+        # A Windows process group receives a console break when available.
+        # taskkill also terminates descendants of non-console child processes.
+        if process.poll() is not None:
+            return
+        try:
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        except OSError:
+            pass
+        try:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if process.poll() is None:
+            process.kill()
+        return
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -173,6 +216,33 @@ def _kill_group(process):
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+def process_group_alive(pid):
+    """Conservative liveness check for an unresolved recorded process."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such PID
+        try:
+            code = wintypes.DWORD()
+            return not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def junit_summary(path):
@@ -235,12 +305,14 @@ class Store:
             cycle_id, category, redactor.value(data), severity=severity)
 
     def begin(self, task_id, *, branch, base_commit, tool_versions=None,
-              scheduler_decision=None, now=None, kind="manual"):
+              scheduler_decision=None, now=None, kind="manual", cycle_id=None):
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             raise ValueError("Cycle start must have a timezone")
         now = now.astimezone(timezone.utc)
-        cycle_id = uuid4().hex
+        cycle_id = cycle_id or uuid4().hex
+        if not re.fullmatch(r"[0-9a-f]{32}", cycle_id):
+            raise ValueError("Cycle identity must be a UUID hex string")
         try:
             storage = self.check_storage()
         except StorageBlocked as error:
@@ -275,7 +347,7 @@ class Store:
 
     def cycles(self):
         for path in sorted(self.runtime.glob("*/*/metadata.json")):
-            metadata = json.loads(path.read_text())
+            metadata = json.loads(path.read_text(encoding="utf-8"))
             if metadata.get("schema_version") == SCHEMA_VERSION and metadata.get("cycle_id"):
                 yield path.parent, metadata
 
@@ -323,7 +395,7 @@ class Store:
         cycle_path = Path(cycle_path).resolve()
         if not cycle_path.is_relative_to(self.runtime):
             raise ValueError("Cycle archive path must be within trusted runtime")
-        metadata = json.loads((cycle_path / "metadata.json").read_text())
+        metadata = json.loads((cycle_path / "metadata.json").read_text(encoding="utf-8"))
         lock = FileLock(self.locks / f"cycle-{metadata['cycle_id']}.lock")
         with lock:
             cycle = Cycle(self, cycle_path, metadata, lock)
@@ -412,6 +484,25 @@ class Cycle:
         return self.events.append(event_id or f"{self.id}:{uuid4().hex}", self.id, kind,
                                   redactor.value(data), severity=severity)
 
+    def bind_base(self, commit):
+        """Set the remotely acquired base exactly once after the start record."""
+        if self._finished or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+            raise IntegrityError("Invalid or sealed acquired base")
+        existing = self.path / "base.json"
+        value = {"base_commit": commit}
+        if existing.exists():
+            if json.loads(existing.read_text(encoding="utf-8")) != value:
+                raise IntegrityError("Cycle base identity cannot change")
+            return
+        if self.metadata["base_commit"] is not None and self.metadata["base_commit"] != commit:
+            raise IntegrityError("Acquired base differs from reserved base")
+        atomic_json(existing, value)
+        self.event("base_acquired", value, event_id=f"{self.id}:base")
+
+    def base_commit(self):
+        path = self.path / "base.json"
+        return json.loads(path.read_text(encoding="utf-8"))["base_commit"] if path.exists() else self.metadata["base_commit"]
+
     def _charge(self, size):
         with self._count_lock:
             self._bytes += size
@@ -472,6 +563,7 @@ class Cycle:
         self.commands.append(f"{command_id}:start", self.id, "command_started", common)
         failures, counters = [], {}
         process = None
+        job = None
         status, exit_code, error_message = "PASS", None, None
         start = time.monotonic()
         threads = []
@@ -530,9 +622,28 @@ class Cycle:
                 structured = _private_file(event_path) if agent else None
                 try:
                     self.store.check_storage(cycle_bytes=self._bytes)
-                    process = subprocess.Popen(list(map(str, argv)), cwd=cwd, env=env,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        start_new_session=True)
+                    if os.name == "nt":
+                        from .windows_job import WindowsJob
+                        job = WindowsJob()
+                    group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                             if os.name == "nt" else {"start_new_session": True})
+                    # A model invocation may begin only after its process
+                    # identity has reached the durable journal. Controller
+                    # death before release closes the gate without inference.
+                    launch_argv = [sys.executable,"-I","-c",_AGENT_START_GATE,*argv] if agent else argv
+                    process = subprocess.Popen(launch_argv, cwd=cwd, env=env,
+                        stdin=subprocess.PIPE if agent else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        **group)
+                    if job is not None:
+                        job.attach(process)
+                    self.event("command_spawned", {"command_id":command_id,"pid":process.pid})
+                    if agent:
+                        if cancel is None or not cancel.is_set():
+                            process.stdin.write(b"1")
+                        else:
+                            status = "CANCELLED"
+                        process.stdin.close()
                     for source, target, stream, events in (
                         (process.stdout, stdout, "stdout", structured),
                         (process.stderr, stderr, "stderr", None),
@@ -554,24 +665,30 @@ class Cycle:
                         self.store.check_storage(cycle_bytes=self._bytes)
                         time.sleep(0.025)
                     if status != "PASS":
-                        _kill_group(process)
+                        _kill_group(process,job)
                     exit_code = process.wait(timeout=2)
                 except StorageBlocked as error:
                     status, error_message = "BLOCKED", str(error)
                     if process:
-                        _kill_group(process)
+                        _kill_group(process,job)
                         exit_code = process.wait(timeout=2)
                 except KeyboardInterrupt:
                     interrupted, status = True, "CANCELLED"
                     if process:
-                        _kill_group(process)
+                        _kill_group(process,job)
                         exit_code = process.wait(timeout=2)
                 except OSError as error:
                     status, error_message = "SPAWN_ERROR", str(error)
                     if process:
-                        _kill_group(process)
+                        _kill_group(process,job)
                         exit_code = process.wait(timeout=2)
+                except BaseException:
+                    if process is not None:
+                        _kill_group(process,job)
+                    raise
                 finally:
+                    if job is not None:
+                        job.close()
                     for thread in threads:
                         thread.join(timeout=2)
                         if thread.is_alive():
@@ -617,7 +734,7 @@ class Cycle:
             and parent.is_relative_to(self.path)
         ):
             raise IntegrityError("Artifact path traverses a symlink")
-        if destination.name in ("metadata.json", "result.json", "integrity.json", "report.md",
+        if destination.name in ("metadata.json", "base.json", "result.json", "integrity.json", "report.md",
                                 "commands.jsonl", "scheduler.jsonl") and destination.parent == self.path:
             raise ValueError("Reserved cycle path")
         if compress:
@@ -693,15 +810,15 @@ class Cycle:
                 if item.is_file() and item not in (self.path / "integrity.json", self.path / "result.json")}
 
     def verify(self):
-        result = json.loads((self.path / "result.json").read_text())
+        result = json.loads((self.path / "result.json").read_text(encoding="utf-8"))
         manifest_path = self.path / "integrity.json"
         if result["cycle_id"] != self.id or result["integrity_sha256"] != sha256_file(manifest_path):
             raise IntegrityError("Cycle result or manifest identity mismatch")
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest["files"] != self._manifest():
             raise IntegrityError("Cycle artifact hash or membership mismatch")
         if (result["outcome"] not in OUTCOMES or result["task_id"] != self.metadata["task_id"]
-                or result["base_commit"] != self.metadata["base_commit"]):
+                or result["base_commit"] != self.base_commit()):
             raise IntegrityError("Cycle result differs from its metadata")
         for record in self.store.ledger("cycles").read():
             if record["event_id"] == f"{self.id}:result" and record["data"] != result:
@@ -751,7 +868,7 @@ class Cycle:
         atomic_json(self.path / "integrity.json", {"cycle_id": self.id, "files": self._manifest()})
         result = {"cycle_id": self.id, "task_id": self.metadata["task_id"], "kind": self.metadata["kind"],
                   "started_utc": self.metadata["started_utc"], "local_start_date": self.metadata["local_start_date"],
-                  "finished_utc": utc_now(), "outcome": outcome, "base_commit": self.metadata["base_commit"],
+                  "finished_utc": utc_now(), "outcome": outcome, "base_commit": self.base_commit(),
                   "evidence_path": self.path.relative_to(self.store.root).as_posix(), "summary": safe,
                   "integrity_sha256": sha256_file(self.path / "integrity.json")}
         atomic_json(self.path / "result.json", result)

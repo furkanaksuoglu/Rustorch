@@ -16,6 +16,8 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("check")
     sub.add_parser("recover")
+    inspect = sub.add_parser("inspect")
+    inspect.add_argument("cycle_id")
     report = sub.add_parser("report")
     report.add_argument("date")
     report.add_argument("--readme", type=Path)
@@ -36,7 +38,7 @@ def main():
     command.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.action == "snapshot":
-        summary = json.loads((args.reference / "reference-summary.json").read_text())
+        summary = json.loads((args.reference / "reference-summary.json").read_text(encoding="utf-8"))
         result = compatibility_snapshot(
             args.reference / "symbols.jsonl.gz", args.coverage / "api-coverage.jsonl.gz",
             torch_version=args.torch_version, expected_symbols=summary["symbol_count"],
@@ -58,6 +60,17 @@ def main():
         print(json.dumps(store.check_storage(), indent=2))
     elif args.action == "recover":
         print(json.dumps(store.recover(), indent=2))
+    elif args.action == "inspect":
+        matches = [path for path, metadata in store.cycles() if metadata["cycle_id"] == args.cycle_id]
+        if len(matches) != 1:
+            parser.error("Unknown or ambiguous cycle ID")
+        from .telemetry import Cycle
+        from .ledger import FileLock
+        path=matches[0]
+        metadata=json.loads((path/"metadata.json").read_text(encoding="utf-8"))
+        with FileLock(store.locks/f"cycle-{args.cycle_id}.lock"):
+            result=Cycle(store,path,metadata,None).verify()
+        print(json.dumps({"evidence_path":str(matches[0]),"result":result},indent=2))
     elif args.action == "report":
         path = generate_daily(store, args.date)
         if args.readme:

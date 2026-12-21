@@ -19,7 +19,7 @@ Metadata is logically device-independent. Stage 1 retains public shape/stride fi
 
 | Backend | Initial target | PyTorch reference device | Current state |
 | --- | --- | --- | --- |
-| Native CPU | macOS Apple Silicon, then Linux x86-64/AArch64 | `cpu` | PARTIAL, CPU float32 contiguous cases verified locally |
+| Native CPU | macOS, Linux, Windows on supported Rust/Python architectures | `cpu` | PARTIAL, CPU float32 contiguous cases verified locally on macOS |
 | Apple Metal/MPS | Supported Apple Silicon macOS systems | `mps` | NOT_STARTED |
 | NVIDIA CUDA | Supported NVIDIA GPUs and Linux CUDA runtime | `cuda:N` | NOT_STARTED |
 | AMD ROCm/HIP | Supported AMD GPUs and Linux ROCm runtime | `cuda:N` in a ROCm PyTorch build | NOT_STARTED |
@@ -41,3 +41,17 @@ Each new device/API/dtype/shape variant requires native Rust tests and an indepe
 Run Metal/MPS cases on an approved Mac with PyTorch MPS available. CUDA cases require an approved NVIDIA GPU and matching official CUDA PyTorch build. ROCm cases require an approved AMD GPU and matching official ROCm PyTorch build. Missing hardware, unavailable kernels or skipped cases remain unverified. The current Rustorch implementation has no implemented GPU backend.
 
 Official versioned references: [MPS](https://docs.pytorch.org/docs/2.9/notes/mps.html), [CUDA](https://docs.pytorch.org/docs/2.9/notes/cuda.html), [HIP/ROCm](https://docs.pytorch.org/docs/2.9/notes/hip.html), [broadcasting](https://docs.pytorch.org/docs/2.9/notes/broadcasting.html).
+## Operating-system portability
+
+Native tensor operations and device dispatch must remain platform-independent
+at the API boundary. CPU is the first portable implementation. GPU backends
+are conditional capabilities based on vendor runtime, build and supported
+hardware. Each future backend is independently compared against its matching
+official PyTorch build on real supported hardware.
+
+The explicit verification target is macOS, Linux and Windows for CPU builds,
+Python bindings and controller infrastructure. Other Rust-supported operating
+systems are candidates where dependency and reference builds exist. Host-specific
+service adapters and process-locking primitives belong in the controller layer.
+The current local evidence is macOS arm64; the three-host CI matrix is defined
+and awaits remote execution.

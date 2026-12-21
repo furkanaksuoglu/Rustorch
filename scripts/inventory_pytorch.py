@@ -101,7 +101,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("summary", type=Path)
     args = parser.parse_args()
-    if torch.__version__ != VERSION:
+    if torch.__version__.split("+", 1)[0] != VERSION:
         parser.error(f"expected official torch {VERSION}, got {torch.__version__}")
     raw = args.objects_inventory.read_bytes()
     header = raw.split(b"\n", 4)
@@ -164,6 +164,7 @@ def main():
     counts = collections.Counter(row["record_type"] for row in records)
     summary = {
         "torch_version": VERSION,
+        "torch_build_version": torch.__version__,
         "torch_git_version": torch.version.git_version,
         "documentation_release": "2.9",
         "documentation_inventory_url": DOCS + "objects.inv",

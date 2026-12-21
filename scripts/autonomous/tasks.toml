@@ -1,0 +1,83 @@
+# Trusted bounded roadmap tasks. Add new verified task registrations during review.
+[[task]]
+id = "tensor-neg"
+title = "CPU float32 tensor negation"
+acceptance = [
+  "Implement native checked contiguous CPU float32 negation and Python Tensor.neg and unary -.",
+  "Compare official torch.Tensor.neg and unary - across scalar, zero-size, multidimensional, NaN/Inf, signed-zero and extreme finite cases.",
+  "Add independently collected native integration tests and new official PyTorch differential cases using the existing oracle.",
+  "Preserve existing tests, shape/device metadata and backend abstraction. Document the scoped remaining PyTorch differences."
+]
+allowed_paths = ["src/lib.rs", "src/backend.rs", "src/python.rs", "tests/tensor_neg.rs", "tests/test_neg_parity.py", "CHANGELOG.md"]
+differential_prefixes = ["neg.scalar", "neg.zero_size", "neg.multidimensional", "neg.ieee", "neg.operator"]
+implementation_paths = ["src/"]
+reference_apis = ["torch.Tensor.neg", "torch.Tensor.__neg__"]
+candidate_members = ["neg", "__neg__"]
+
+[[task]]
+id = "tensor-div"
+title = "CPU float32 tensor true division"
+acceptance = [
+  "Implement native tensor-to-tensor true division using the existing checked broadcast layout and CPU dispatch.",
+  "Add corresponding Python method and operator; compare against official PyTorch including signed zeros, infinities, NaNs, tiny values and invalid shapes.",
+  "Add native integration and independent differential tests. Preserve all previous coverage."
+]
+allowed_paths = ["src/lib.rs", "src/backend.rs", "src/python.rs", "tests/tensor_div.rs", "tests/test_div_parity.py", "CHANGELOG.md"]
+differential_prefixes = ["div.scalar", "div.broadcast", "div.zero_size", "div.ieee", "div.invalid_shape", "div.operator"]
+implementation_paths = ["src/"]
+reference_apis = ["torch.Tensor.div", "torch.Tensor.__truediv__"]
+candidate_members = ["div", "__truediv__"]
+depends_on = ["tensor-neg"]
+
+[[task]]
+id = "tensor-abs"
+title = "CPU float32 tensor absolute value"
+acceptance = [
+  "Implement a native backend-dispatched absolute value and Python Tensor.abs.",
+  "Compare torch.Tensor.abs on scalar, zero-size, multidimensional, signed-zero and IEEE exceptional values.",
+  "Add separate native and official PyTorch differential tests."
+]
+allowed_paths = ["src/lib.rs", "src/backend.rs", "src/python.rs", "tests/tensor_abs.rs", "tests/test_abs_parity.py", "CHANGELOG.md"]
+differential_prefixes = ["abs.scalar", "abs.zero_size", "abs.multidimensional", "abs.ieee"]
+reference_apis = ["torch.Tensor.abs"]
+candidate_members = ["abs"]
+
+[[task]]
+id = "tensor-square"
+title = "CPU float32 tensor square"
+acceptance = [
+  "Implement native backend-dispatched square and Python Tensor.square using checked layout.",
+  "Compare torch.Tensor.square on scalar, zero-size, multidimensional, signed-zero, subnormal, overflow and exceptional values.",
+  "Add separate native and official PyTorch differential tests."
+]
+allowed_paths = ["src/lib.rs", "src/backend.rs", "src/python.rs", "tests/tensor_square.rs", "tests/test_square_parity.py", "CHANGELOG.md"]
+differential_prefixes = ["square.scalar", "square.zero_size", "square.multidimensional", "square.ieee"]
+reference_apis = ["torch.Tensor.square"]
+candidate_members = ["square"]
+
+[[task]]
+id = "tensor-maximum"
+title = "CPU float32 tensor elementwise maximum"
+acceptance = [
+  "Implement native backend-dispatched maximum and Python Tensor.maximum with checked broadcasting.",
+  "Compare torch.Tensor.maximum for scalar, broadcast, zero-size, invalid shapes, NaN, infinities and signed zeros.",
+  "Add separate native and official PyTorch differential tests."
+]
+allowed_paths = ["src/lib.rs", "src/backend.rs", "src/python.rs", "tests/tensor_maximum.rs", "tests/test_maximum_parity.py", "CHANGELOG.md"]
+differential_prefixes = ["maximum.scalar", "maximum.broadcast", "maximum.zero_size", "maximum.invalid_shape", "maximum.ieee"]
+reference_apis = ["torch.Tensor.maximum"]
+candidate_members = ["maximum"]
+
+[[task]]
+id = "tensor-minimum"
+title = "CPU float32 tensor elementwise minimum"
+acceptance = [
+  "Implement native backend-dispatched minimum and Python Tensor.minimum with checked broadcasting.",
+  "Compare torch.Tensor.minimum for scalar, broadcast, zero-size, invalid shapes, NaN, infinities and signed zeros.",
+  "Add separate native and official PyTorch differential tests."
+]
+allowed_paths = ["src/lib.rs", "src/backend.rs", "src/python.rs", "tests/tensor_minimum.rs", "tests/test_minimum_parity.py", "CHANGELOG.md"]
+differential_prefixes = ["minimum.scalar", "minimum.broadcast", "minimum.zero_size", "minimum.invalid_shape", "minimum.ieee"]
+reference_apis = ["torch.Tensor.minimum"]
+candidate_members = ["minimum"]
+depends_on = ["tensor-maximum"]

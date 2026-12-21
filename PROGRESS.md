@@ -28,3 +28,10 @@ The source and evidence remain local. No daemon or remote publication has been s
 - Stage 3 reconstructed 508,021 symbol identities, 513,943 Python variant identities and 4,439 dispatcher schemas without duplicating source records. Historical and current measurements are available by namespace, dtype and physical backend.
 - The historical 256×256 zeros regression is retained. Matched restored baseline 2,125 ns; retained candidate 1,583 ns (25.5% lower). The final comparison recorded zero review alerts; unchanged-code comparisons documented arithmetic timing drift.
 - Stage 3 remains local; GPU and autograd support are unverified. See [Stage 3 report](logs/daily_reports/2026-12-21_stage3-20b5543824d3.md).
+
+## 2026-12-21 — Stage 4 autonomous scheduler
+
+- Independently reverified Stage 3 and committed the clean local checkpoint `a1ced74`. Preserved the historical +69% allocation regression.
+- Implemented a persistent Istanbul calendar, quota-aware scheduler, isolated controller Git worktrees, trusted verification and confirmed publication accounting. Operational controls, fail-closed recovery, offline simulation and optional launchd integration are available.
+- Added a portable macOS/Linux/Windows CPU verification matrix, virtual-environment executable discovery, Windows file locks and process-tree containment. macOS has local verification evidence; the Linux and Windows CI jobs await execution.
+- The final local suite passed 162 Python tests, including 99 official PyTorch differential cases and 36 new Stage 4 infrastructure checks. The [Stage 4 engineering report](logs/daily_reports/2026-12-21_stage4-bb9727ab9e3e.md) includes real isolated baseline/candidate verification and mock scheduler evidence. Production activation and remote publication remain disabled.

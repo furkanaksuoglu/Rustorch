@@ -2,12 +2,18 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 class IntegrityError(RuntimeError):
@@ -44,6 +50,10 @@ def private_directory(path):
 
 
 def sync_directory(path):
+    # Windows cannot open directory handles through os.open. The file is
+    # flushed before atomic publication on both platforms.
+    if os.name == "nt":
+        return
     descriptor = os.open(path, os.O_RDONLY)
     try:
         os.fsync(descriptor)
@@ -77,17 +87,35 @@ def atomic_json(path, payload, *, replace=False):
 
 
 class FileLock:
-    """An advisory exclusive POSIX lock; process death releases ownership."""
+    """An exclusive OS file lock released automatically on process death."""
 
     def __init__(self, path):
         self.path = Path(path)
         self.descriptor = None
 
     def acquire(self, *, blocking=True):
+        if self.descriptor is not None:
+            raise RuntimeError("Lock is already held by this object")
         private_directory(self.path.parent)
+        if self.path.is_symlink():
+            raise IntegrityError("Lock path must not be a symlink")
         descriptor = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            if os.name == "nt":
+                while True:
+                    try:
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as error:
+                        if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        if not blocking:
+                            os.close(descriptor)
+                            return False
+                        time.sleep(0.05)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
             os.close(descriptor)
             return False
@@ -101,7 +129,11 @@ class FileLock:
         if self.descriptor is not None:
             descriptor, self.descriptor = self.descriptor, None
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                if os.name == "nt":
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
                 os.close(descriptor)
 

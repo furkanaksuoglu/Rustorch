@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Stage 4
+
+- Checkpoint Stage 3 locally and add a persistent autonomous scheduler, independent quota blockers, sequential task selection, and exactly-once verified publication accounting.
+- Use trusted controller snapshots, separate Git mirror/worktrees, preserved test baselines, isolated release wheels, official reference comparisons and benchmark regression gates.
+- Add portable file locking, Windows process-tree handling and timezone data, host-independent tool configuration, dry-run fixtures, and an independent macOS/Linux/Windows CI matrix.
+- Add operator controls and opt-in launchd integration. Production activation and remote publication remain pending maintainer review.
+
 ## Unreleased — Stage 3
 
 - Establish persistent, hash-chained local engineering history, sanitized command and agent-event capture, immutable cycle manifests, crash recovery, disk limits, archival and generated daily/README reporting.

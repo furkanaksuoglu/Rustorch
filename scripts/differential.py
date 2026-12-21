@@ -235,14 +235,15 @@ def run_case(case, inputs, reference, candidate, *, errors=None, postcheck=None,
     """Run an explicitly registered oracle case, persist success/failure evidence."""
     record = {
         "test_id": case.test_id, "api_id": case.api_id, "variant_id": case.variant_id,
-        "torch_version": torch.__version__, "torch_git_version": torch.version.git_version,
+        "torch_version": torch.__version__.split("+", 1)[0],
+        "torch_build_version": torch.__version__, "torch_git_version": torch.version.git_version,
         "platform": platform.platform(), "backend": case.backend, "dtype": case.dtype,
         "seed": case.seed, "purpose": case.purpose, "inputs": inputs,
         "atol": case.atol, "rtol": case.rtol, "max_abs_error": None,
         "max_rel_error": None, "status": "FAIL",
     }
     try:
-        assert torch.__version__ == REFERENCE_VERSION
+        assert torch.__version__.split("+", 1)[0] == REFERENCE_VERSION
         reference_device(case.backend)
         if reference_observer is not None:
             record["reference_state_before"] = reference_observer()

@@ -15,6 +15,7 @@ Stage 1 establishes the auditable local baseline, native tensor and backend boun
 - [ ] Implement reverse-mode autograd, gradient accumulation, no-grad, view/mutation semantics, hooks and higher-order differentiation.
 - [ ] Build neural network layers, losses, optimizers, data loading, serialization and reproducibility.
 - [ ] Extend advanced operators, attention, sparse/quantized tensors, mixed precision, interoperability and distributed execution.
-- [ ] Implement and verify the separate autonomous bootstrap, protected controller, scheduling/quota state machine, CI, dry run and publication workflow after Stage 1.
+- [x] Implement the separate autonomous bootstrap, protected controller, persistent scheduling/quota state machine, independent verification and local mock publication workflow.
+- [ ] Verify CPU builds, bindings, and scheduler infrastructure on Linux and Windows via the independent CI matrix. Activate production only after reviewed checkpoint, compatible initialized remote branch and publication approval.
 
 Each roadmap item requires registered differential cases, native tests, applicable build/lint/benchmark gates and a compatibility matrix update. See [Architecture](ARCHITECTURE.md), [Parity matrix](PARITY_MATRIX.md), and the master specification.

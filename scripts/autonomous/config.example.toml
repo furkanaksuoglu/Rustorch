@@ -1,0 +1,51 @@
+# Create a private copy outside the repository after the Stage 4 checkpoint is approved.
+[repository]
+path = "~/Rustorch"
+remote_url = "https://github.com/furkanaksuoglu/Rustorch.git"
+branch = "main"
+# Replace with the exact reviewed local commit containing the trusted controller.
+trusted_commit = "REVIEWED_STAGE4_COMMIT_SHA"
+
+[storage]
+automation_root = "~/.rustorch-automation"
+min_free_bytes = 268435456
+max_cycle_bytes = 1073741824
+alert_runtime_bytes = 21474836480
+
+[tools]
+python = "auto"
+maturin = "auto"
+
+[codex]
+executable = "auto"
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
+authentication = "chatgpt"
+
+[scheduler]
+timezone = "Europe/Istanbul"
+weekday_limit = 2
+holidays = []
+cycle_timeout_seconds = 3600
+command_timeout_seconds = 600
+unknown_initial_seconds = 3600
+unknown_max_seconds = 43200
+failure_initial_seconds = 300
+failure_max_seconds = 3600
+max_task_failures = 3
+max_infrastructure_failures = 3
+publication_poll_seconds = 900
+idle_poll_seconds = 30
+
+[publication]
+enabled = false
+# merge: publish to a unique staging branch, then wait for the exact commit
+# in the target branch's ancestry through maintainer-approved PR/CI.
+# direct: explicitly approved dedicated unprotected branch only.
+mode = "merge"
+staging_prefix = "rustorch-candidate"
+direct_branch_approved = false
+
+[retention]
+retain_failed_worktrees = true
+delete_automatically = false

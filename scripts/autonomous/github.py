@@ -18,6 +18,7 @@ import zipfile
 from .ledger import IntegrityError
 from .repository import RepositoryBlocked
 from .telemetry import junit_summary
+from ..parity_contract import accepted_scenario
 
 REQUIRED_JOBS = {
     "Inventory and audit": "verification-inventory",
@@ -295,7 +296,7 @@ class GithubClient:
                         or summary.get("backend")!="cpu" or summary.get("differential_count",0)<minimum_differential
                         or summary.get("test_count",0)<minimum_tests):
                     raise RepositoryBlocked("Independent CPU verification summary failed")
-                self._verify_test_artifact(files,summary)
+                self._verify_test_artifact(files,summary,expected_artifacts[name])
             for filename,payload in files.items():
                 content=self._gunzip(payload) if filename.endswith(".gz") else payload
                 destination=f"github/artifact-{aid}/{filename.removesuffix('.gz')}"
@@ -336,7 +337,7 @@ class GithubClient:
         return expanded
 
     @classmethod
-    def _verify_test_artifact(cls,files,summary):
+    def _verify_test_artifact(cls,files,summary,artifact_name):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"junit.xml"
             # JUnit from the CI packaging gate is already sanitized; redact again before persistence.
@@ -344,8 +345,13 @@ class GithubClient:
             path.write_text(Redactor().text(files["pytest.xml"].decode("utf-8")),encoding="utf-8")
             tests=junit_summary(path)
         rows=[json.loads(line) for line in cls._gunzip(files["parity.jsonl.gz"]).splitlines()]
+        exact=sum(row.get("status")=="PASS" for row in rows)
+        differences=len(rows)-exact
         if (tests["status"]!="PASS" or tests["total"]!=summary["test_count"]
                 or len(rows)!=summary["differential_count"] or len({row["test_id"] for row in rows})!=len(rows)
-                or any(row["status"]!="PASS" or row["torch_version"]!="2.9.1" or row["backend"]!="cpu"
+                or exact!=summary.get("exact_differential_count",len(rows))
+                or differences!=summary.get("known_difference_count",0)
+                or (differences and artifact_name!="verification-windows-latest")
+                or any(not accepted_scenario(row) or row["torch_version"]!="2.9.1" or row["backend"]!="cpu"
                        or row["purpose"]!="native_differential" for row in rows)):
             raise RepositoryBlocked("CI result records contradict their summary")

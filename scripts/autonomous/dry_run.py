@@ -77,16 +77,17 @@ class Fixture:
             "tests/test_baseline.py":"def test_base():\n    assert True\n",
             "scripts/prompts/autonomous_cycle.md":"Mock task, offline fixture only.\n",
             ".gitignore":"__pycache__/\n",
+            ".gitattributes":"* text=auto eol=lf\n",
         }.items():
             path=self.maintainer/name
             path.parent.mkdir(parents=True,exist_ok=True)
-            path.write_text(content)
+            path.write_text(content, encoding="utf-8", newline="\n")
         git(self.maintainer,"add",".")
         git(self.maintainer,"commit","-m","Fixture checkpoint")
-        git(self.maintainer,"remote","add","origin",self.remote)
+        git(self.maintainer,"remote","add","origin",self.remote.as_posix())
         git(self.maintainer,"push","-u","origin","main")
         self.base=git(self.maintainer,"rev-parse","HEAD")
-        self.config=Config(self.maintainer,self.root/"controller",str(self.remote),"main",self.base,
+        self.config=Config(self.maintainer,self.root/"controller",self.remote.as_posix(),"main",self.base,
                            Path(sys.executable),Path(sys.executable),Path(sys.executable),enabled,mode,
                            direct_branch_approved=True,mock=True,min_free_bytes=1,
                            policy=Policy(holidays=tuple(holidays),cycle_timeout_seconds=120,command_timeout_seconds=30,
@@ -113,6 +114,24 @@ class Fixture:
         with patch.dict(os.environ, IDENTITY):
             scheduler=self.scheduler(repository)
             scheduler.run(once=True)
+        results = [row["data"] for row in scheduler.store.ledger("cycles").read()
+                   if row["kind"] == "cycle_result"]
+        if results:
+            last = results[-1]
+            print(json.dumps({"mock_cycle_outcome": last["outcome"],
+                              "reason": last["summary"].get("reason"),
+                              "evidence_path": last["evidence_path"]}, ensure_ascii=False))
+            journal = scheduler.store.root / last["evidence_path"] / "commands.jsonl"
+            if journal.is_file():
+                for line in journal.read_text(encoding="utf-8").splitlines():
+                    entry = json.loads(line)
+                    if entry["kind"] == "command_finished" and entry["data"]["status"] != "PASS":
+                        data = entry["data"]
+                        directory = journal.parent
+                        for stream in ("stdout", "stderr"):
+                            path = directory / data[stream]
+                            if path.is_file():
+                                print(data["label"], stream, path.read_text(encoding="utf-8")[-2000:])
         return scheduler.state
 
     def remote_tip(self):

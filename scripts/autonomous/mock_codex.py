@@ -35,15 +35,18 @@ elif "exec" in args:
     root = Path(args[args.index("-C")+1])
     task = re.search(r"Task ID: (task-\d+)", args[-1]).group(1)
     if mode == "protected":
-        (root/"scripts/prompts/autonomous_cycle.md").write_text("modified protected prompt")
+        (root/"scripts/prompts/autonomous_cycle.md").write_text("modified protected prompt", encoding="utf-8", newline="\n")
     elif mode == "remove-test":
         (root/"tests/test_baseline.py").unlink()
     elif mode != "noop":
         source = root/"src/value.rs"
-        source.write_text(source.read_text(encoding="utf-8") + f"\npub fn {task.replace('-', '_')}() -> i32 {{ 1 }}\n")
-        (root/"tests"/f"test_{task.replace('-', '_')}.py").write_text("def test_new():\n    assert 1 == 1\n")
+        source.write_text(source.read_text(encoding="utf-8") + f"\npub fn {task.replace('-', '_')}() -> i32 {{ 1 }}\n",
+                          encoding="utf-8", newline="\n")
+        (root/"tests"/f"test_{task.replace('-', '_')}.py").write_text("def test_new():\n    assert 1 == 1\n",
+                                                                   encoding="utf-8", newline="\n")
         if mode == "skip-test":
-            (root/"tests"/f"test_{task.replace('-', '_')}.py").write_text("import pytest\ndef test_new():\n    pytest.skip('mock')\n")
+            (root/"tests"/f"test_{task.replace('-', '_')}.py").write_text("import pytest\ndef test_new():\n    pytest.skip('mock')\n",
+                                                                       encoding="utf-8", newline="\n")
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Mock code complete; usage limit prose is not a signal"}}))
     print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}))
 else:

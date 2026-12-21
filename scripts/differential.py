@@ -13,6 +13,8 @@ import platform
 
 import torch
 
+from scripts.parity_contract import known_difference
+
 REFERENCE_VERSION = "2.9.1"
 SEED = 20261219
 BACKENDS = ("cpu", "mps", "cuda", "rocm")
@@ -253,10 +255,13 @@ def run_case(case, inputs, reference, candidate, *, errors=None, postcheck=None,
         actual = invoke(candidate, candidate_capture)
         record["reference"] = expected
         record["candidate"] = actual
+        difference = None
         if errors is not None:
             reference_types, candidate_types = errors
-            assert expected.get("exception") in reference_types, expected
             assert actual.get("exception") in candidate_types, actual
+            if expected.get("exception") not in reference_types:
+                difference = known_difference(record)
+                assert difference is not None, expected
         else:
             compare_outputs(actual, expected, case, record)
         if reference_observer is not None:
@@ -265,7 +270,11 @@ def run_case(case, inputs, reference, candidate, *, errors=None, postcheck=None,
             record["candidate_state_after"] = candidate_observer()
         if postcheck is not None:
             postcheck(record)
-        record["status"] = "PASS"
+        if difference is not None:
+            record["known_difference"] = difference
+            record["status"] = "KNOWN_DIFFERENCE"
+        else:
+            record["status"] = "PASS"
         return record
     except BackendUnavailable as error:
         record["status"] = "BLOCKED"

@@ -37,6 +37,14 @@ The official documentation snapshot has 6,687 Python object names. Public candid
 
 ## Historical Stage 1 scoped matrix
 
+Stage 6A cross-platform verification identified one safety-related reference discrepancy.
+Official PyTorch 2.9.1+cpu on Windows accepted reshaping an empty tensor to
+`[4294967296, 4294967296]` and reported zero elements with overflowed shape metadata.
+Rustorch rejects the shape. The original differential fixture still executes on every
+platform. The exact observed Windows result is recorded as `KNOWN_DIFFERENCE` and
+excluded from passing parity and compatibility coverage; any other discrepancy fails
+verification. The Linux and macOS references rejected the shape.
+
 
 Baseline documentation release 2.9. This is initial compatibility evidence, scoped to the implemented tensor surface. The PyTorch wheel is the official macOS arm64 CPython 3.12 build (commit `5811a8d7da873dd699ff6687092c225caffcf1bb`).
 

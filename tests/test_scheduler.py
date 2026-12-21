@@ -343,11 +343,13 @@ def test_ambiguous_push_is_counted_only_after_reconciliation(fixture):
 def test_exact_registered_oracle_cases():
     from scripts.autonomous.verify import validate_task_cases, VerificationFailed
     task=Task("exact","Exact operation",("required",),("src/lib.rs",),("neg.scalar","neg.ieee"))
-    rows={name:{"api_id":name,"backend":"cpu","dtype":"float32","atol":0,"rtol":0}
+    rows={name:{"api_id":name,"status":"PASS","backend":"cpu","dtype":"float32","atol":0,"rtol":0}
           for name in task.differential_prefixes}
     validate_task_cases(task,rows,{})
     with pytest.raises(VerificationFailed,match="zero numerical tolerance"):
         validate_task_cases(task,{**rows,"neg.scalar":{**rows["neg.scalar"],"atol":0.1}},{})
+    with pytest.raises(VerificationFailed,match="zero numerical tolerance"):
+        validate_task_cases(task,{**rows,"neg.scalar":{**rows["neg.scalar"],"status":"KNOWN_DIFFERENCE"}},{})
     with pytest.raises(VerificationFailed,match="not exercised"):
         validate_task_cases(task,{"neg.scalar":rows["neg.scalar"]},{})
     with pytest.raises(VerificationFailed,match="duplicate"):

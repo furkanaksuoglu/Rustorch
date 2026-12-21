@@ -7,6 +7,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from scripts.autonomous.telemetry import Redactor, junit_summary
+from scripts.parity_contract import accepted_scenario
 
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1024 * 1024
@@ -16,7 +17,7 @@ def collect(junit, parity, output, *, backend="cpu", minimum=99):
     output.mkdir(parents=True,exist_ok=True)
     redactor=Redactor()
     summary={"status":"FAIL","backend":backend,"reference_version":"2.9.1","differential_count":0,
-             "test_count":0,"reason":None}
+             "exact_differential_count":0,"known_difference_count":0,"test_count":0,"reason":None}
     try:
         if junit.exists():
             tests=junit_summary(junit)
@@ -48,11 +49,13 @@ def collect(junit, parity, output, *, backend="cpu", minimum=99):
         (output/"parity.jsonl.gz").write_bytes(compressed)
         identities={row["test_id"] for row in rows}
         summary["differential_count"]=len(rows)
+        summary["exact_differential_count"]=sum(row.get("status")=="PASS" for row in rows)
+        summary["known_difference_count"]=sum(row.get("status")=="KNOWN_DIFFERENCE" for row in rows)
         if tests["status"]!="PASS" or len(rows)<minimum or len(identities)!=len(rows):
             raise ValueError("Required tests failed, skipped, empty or duplicate evidence")
         for row in rows:
             if (row["purpose"]!="native_differential" or row["torch_version"]!="2.9.1"
-                    or row["status"]!="PASS" or row["backend"]!=backend):
+                    or not accepted_scenario(row) or row["backend"]!=backend):
                 raise ValueError("Invalid official differential evidence")
         summary["status"]="PASS"
     except (ValueError,TypeError,KeyError,OSError,ElementTree.ParseError) as error:

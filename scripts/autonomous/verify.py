@@ -12,6 +12,7 @@ import zipfile
 from .ledger import IntegrityError, sha256_file
 from .repository import CommandFailed, command_output
 from ..compare_benchmarks import compare
+from ..parity_contract import accepted_scenario
 
 
 class VerificationFailed(RuntimeError):
@@ -64,7 +65,7 @@ def read_parity(path):
         key = row["test_id"]
         if key in records or row["torch_version"] != "2.9.1" or row.get("purpose") != "native_differential":
             raise VerificationFailed("Duplicate or invalid native differential identity")
-        if row["status"] != "PASS":
+        if not accepted_scenario(row):
             raise VerificationFailed(f"Differential scenario failed or skipped: {key}")
         records[key] = row
     if not records:
@@ -79,7 +80,7 @@ def native_names(text):
 def validate_task_cases(task, new_cases, existing_cases):
     if set(existing_cases) & set(new_cases):
         raise VerificationFailed("New differential IDs duplicate trusted baseline cases")
-    if any(row.get("backend") != "cpu" or row.get("dtype") != "float32"
+    if any(row.get("status") != "PASS" or row.get("backend") != "cpu" or row.get("dtype") != "float32"
            or row.get("atol") != 0 or row.get("rtol") != 0 for row in new_cases.values()):
         raise VerificationFailed("Registered exact CPU float32 task requires zero numerical tolerance")
     for selector in task.differential_prefixes:
@@ -183,7 +184,7 @@ class Verifier:
                 raise VerificationFailed("Existing differential identities removed")
             for key, before in baseline.cases.items():
                 after = cases[key]
-                for field in ("api_id","torch_version","seed","inputs","atol","rtol","reference"):
+                for field in ("api_id","torch_version","seed","inputs","atol","rtol","reference","status","known_difference"):
                     if before.get(field) != after.get(field):
                         raise VerificationFailed(f"Trusted oracle fixture/tolerance changed: {key} {field}")
             if tests["total"] != baseline.tests["total"]:
@@ -215,6 +216,8 @@ class Verifier:
         artifact = cycle.capture(benchmark, f"{phase}/benchmark.json", format="json", compress=True)
         evidence = {"native_test_count": len(names), "trusted_python_count": tests["total"],
                     "new_python_count": extra_tests, "differential_count": len(cases),
+                    "exact_differential_count": sum(row["status"]=="PASS" for row in cases.values()),
+                    "known_difference_count": sum(row["status"]=="KNOWN_DIFFERENCE" for row in cases.values()),
                     "benchmark": artifact, "wheel_sha256": sha256_file(files[0]),
                     "dependency_tree": deps, "workspace": fingerprint or workspace.base}
         cycle.event("verification_observed", {"phase": phase, **evidence})

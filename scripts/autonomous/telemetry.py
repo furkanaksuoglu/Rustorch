@@ -419,7 +419,7 @@ class Store:
                             if item.is_file():
                                 archive.add(item, arcname=item.relative_to(cycle_path).as_posix(), recursive=False)
                     self.verify_archive(temporary, cycle_path)
-                    with temporary.open("rb") as handle:
+                    with temporary.open("r+b") as handle:
                         os.fsync(handle.fileno())
                     os.link(temporary, destination)
                     sync_directory(destination.parent)

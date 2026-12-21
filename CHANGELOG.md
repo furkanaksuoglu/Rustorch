@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Tensor negation
+
+- Add checked native `Tensor::neg()` and Python `Tensor.neg()` and unary `-` for contiguous CPU float32 tensors. Negation allocates independent result storage through backend dispatch, preserves shape, strides and device, and reverses the sign of finite values, infinities and zeros while propagating NaNs.
+- Add native integration tests and official PyTorch 2.9.1 differential comparisons for scalar, empty, multidimensional and IEEE-754 inputs through both Python entry points. Coverage is scoped to forward, out-of-place CPU float32 negation. Other dtypes, devices, noncontiguous layouts, autograd, `torch.neg`, `neg_`, aliases and `out=` remain unsupported or unverified. NaN payload and sign parity are unverified. Compatibility status and roadmap completion await independent verification.
+
 ## Unreleased — Stage 5
 
 - Independently verify and checkpoint Stage 4. Add exact candidate/target GitHub CI gates, durable archived CI proof, guarded PR merges and atomic dedicated-branch fast-forwards.

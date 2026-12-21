@@ -66,6 +66,16 @@ impl Tensor {
         self.__repr__()
     }
 
+    #[pyo3(name = "neg")]
+    fn py_neg(&self) -> Result<Self, TensorError> {
+        self.neg()
+    }
+
+    #[pyo3(name = "__neg__")]
+    fn py_dunder_neg(&self) -> Result<Self, TensorError> {
+        self.neg()
+    }
+
     #[pyo3(name = "add")]
     fn py_add(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)

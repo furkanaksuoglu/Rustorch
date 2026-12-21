@@ -23,9 +23,9 @@ class CommandFailed(RuntimeError):
 
 
 def command_output(cycle, argv, *, cwd, label, phase="repository", timeout=120,
-                   check=True, environment=None, cancel=None):
+                   check=True, environment=None, cancel=None, isolate_credentials=False):
     result = cycle.run(argv, cwd=cwd, phase=phase, label=label, timeout=timeout,
-                       environment=environment, cancel=cancel)
+                       environment=environment, cancel=cancel,isolate_credentials=isolate_credentials)
     if check and result["status"] != "PASS":
         raise CommandFailed(label, result)
     return result, (cycle.path / result["stdout"]).read_text(encoding="utf-8")
@@ -99,8 +99,10 @@ class Workspace:
 
 
 class Repository:
-    def __init__(self, config):
+    def __init__(self, config, *, github=None):
         self.config = config
+        self.github = github
+        self.last_publication_proof = None
         self.cancel = None
         self.deadline = None
         self.config.automation_root.mkdir(parents=True, exist_ok=True)
@@ -172,6 +174,12 @@ class Repository:
                                     cwd=self.config.mirror, label="approved-checkpoint-ancestry", check=False)
         if result["status"] != "PASS" or ancestor.strip() != self.config.trusted_commit:
             raise RepositoryBlocked("Remote target lacks the approved trusted checkpoint")
+        if self.config.publication_enabled and self.config.require_github_ci:
+            from .github import GithubClient
+            from .publication import verify_accepted_base
+            client=self.github or GithubClient(self.config)
+            client.preflight(cycle,self.config.publication_mode)
+            verify_accepted_base(self.config,cycle,client,expected)
         return expected
 
     def refs(self, cycle):
@@ -310,6 +318,13 @@ class Repository:
         base = pending["base_commit"]
         if not self.config.publication_enabled:
             return "DISABLED", None
+        self.last_publication_proof = None
+        if self.config.require_github_ci:
+            from .publication import GithubPublisher
+            try:
+                return GithubPublisher(self,self.github).publish(cycle,pending)
+            except (ValueError,TypeError,KeyError) as error:
+                raise RepositoryBlocked("Malformed CI or publication evidence; target publication suspended") from error
         self.maintainer_status(cycle)
         self._origin(cycle)
         tip = self.remote_head(cycle)
@@ -320,7 +335,7 @@ class Repository:
                 return "ACCEPTED", candidate
             if tip != base:
                 raise RepositoryBlocked("Remote target advanced; verified pending commit preserved")
-            result, _ = self.git(cycle, ["push", "origin", f"{candidate}:refs/heads/{self.config.branch}"],
+            result, _ = self.git(cycle, ["push", "--atomic", "origin", f"{candidate}:refs/heads/{self.config.branch}"],
                                 cwd=self.config.mirror, label="publish-fast-forward", check=False)
             confirmed = self.remote_head(cycle)
             if confirmed == candidate:
@@ -348,7 +363,7 @@ class Repository:
             return "WAITING_MERGE", None
         if tip != base:
             raise RepositoryBlocked("Target advanced before staging; verified commit preserved")
-        result, _ = self.git(cycle, ["push", "origin", f"{candidate}:refs/heads/{staging}"],
+        result, _ = self.git(cycle, ["push", "--atomic", "origin", f"{candidate}:refs/heads/{staging}"],
                             cwd=self.config.mirror, label="publish-unique-staging-ref", check=False)
         staged = self.remote_head(cycle, staging)
         if staged == candidate:

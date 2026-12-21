@@ -1,0 +1,6 @@
+self-hosted-runner:
+  labels:
+    - rustorch-gpu
+    - rustorch-mps
+    - rustorch-cuda
+    - rustorch-rocm

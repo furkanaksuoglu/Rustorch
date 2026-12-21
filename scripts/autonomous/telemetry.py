@@ -515,7 +515,7 @@ class Cycle:
         output.flush()
 
     def run(self, argv, *, cwd, phase="candidate", label=None, timeout=300,
-            environment=None, agent=False, cancel=None):
+            environment=None, agent=False, cancel=None, isolate_credentials=False):
         """Capture both streams, exit/timeout/cancel, and optional JSON agent events."""
         if self._finished:
             raise IntegrityError("Cannot run commands in a sealed cycle")
@@ -545,11 +545,15 @@ class Cycle:
         env.update(environment or {})
         # Agent execution must not receive repository credentials through its
         # environment. The controller still owns filesystem/sandbox isolation.
-        if agent:
+        if agent or isolate_credentials:
             env = {key: value for key, value in env.items()
                    if not _SECRET_KEY.fullmatch(key)
                    and key not in {"SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH_COMMAND"}
-                   and not key.startswith("GIT_CONFIG_")}
+                   and not key.upper().startswith(("GIT_CONFIG_","GH_TOKEN","GITHUB_TOKEN","OPENAI_API_KEY"))}
+        if isolate_credentials:
+            env={key:value for key,value in env.items() if not key.upper().startswith(("CODEX_","GITHUB_","GH_","OPENAI_","ANTHROPIC_","AWS_"))
+                 and key not in {"PYTHONPATH","PYTHONHOME"}}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull,GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
         started = utc_now()
         common = {"command_id": command_id, "label": label or str(argv[0]),
                   "argv": redactor.argv(argv), "cwd": redactor.text(str(Path(cwd).resolve())),
@@ -558,7 +562,8 @@ class Cycle:
                   "stderr": stderr_path.relative_to(self.path).as_posix(),
                   "output_mode": "separate sanitized stdout/stderr",
                   "agent_events": event_path.relative_to(self.path).as_posix() if agent else None,
-                  "agent_credential_environment_filtered": agent}
+                  "agent_credential_environment_filtered": agent,
+                  "verification_credential_environment_filtered": isolate_credentials}
         common = redactor.value(common)
         self.commands.append(f"{command_id}:start", self.id, "command_started", common)
         failures, counters = [], {}

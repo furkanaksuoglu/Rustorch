@@ -1,0 +1,23 @@
+# Changes to trusted automation and baseline verification require owner review.
+/.github/ @furkanaksuoglu
+/.gitattributes @furkanaksuoglu
+/.gitignore @furkanaksuoglu
+/scripts/ @furkanaksuoglu
+/parity/ @furkanaksuoglu
+/AGENTS.md @furkanaksuoglu
+/Rustorch_Codex_Master_Prompt.md @furkanaksuoglu
+/Cargo.toml @furkanaksuoglu
+/Cargo.lock @furkanaksuoglu
+/pyproject.toml @furkanaksuoglu
+/requirements-dev.txt @furkanaksuoglu
+/README.md @furkanaksuoglu
+/PLAN.md @furkanaksuoglu
+/PARITY_MATRIX.md @furkanaksuoglu
+/PROGRESS.md @furkanaksuoglu
+/ARCHITECTURE.md @furkanaksuoglu
+/tests/conftest.py @furkanaksuoglu
+/tests/test_pytorch_parity.py @furkanaksuoglu
+/tests/test_allocator_parity.py @furkanaksuoglu
+/tests/test_scheduler.py @furkanaksuoglu
+/tests/test_publication.py @furkanaksuoglu
+/logs/ @furkanaksuoglu

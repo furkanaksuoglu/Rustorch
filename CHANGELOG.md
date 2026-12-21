@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Stage 5
+
+- Independently verify and checkpoint Stage 4. Add exact candidate/target GitHub CI gates, durable archived CI proof, guarded PR merges and atomic dedicated-branch fast-forwards.
+- Publish bounded controller-authored engineering and benchmark reports with unchanged full-inventory denominators. Validate report ancestry, historical journals and full private inventory.
+- Pin independent macOS/Linux/Windows Actions jobs and guard public standard-runner usage, artifact size, retention and billing approval. Configure optional reviewed private hardware GPU verification with unverified backends blocked.
+- Add explicitly authorized empty-remote initialization, Git object-format checking, protected-path review and credential-isolated verification subprocesses.
+
 ## Unreleased — Stage 4
 
 - Checkpoint Stage 3 locally and add a persistent autonomous scheduler, independent quota blockers, sequential task selection, and exactly-once verified publication accounting.

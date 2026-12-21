@@ -45,6 +45,8 @@ def main():
     sub.add_parser("prepare")
     sub.add_parser("validate")
     sub.add_parser("check")
+    initial=sub.add_parser("publish-initial")
+    initial.add_argument("--confirm",required=True,help="Exact reviewed checkpoint SHA; only an empty remote may be initialized")
     render = sub.add_parser("render-launchd")
     render.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -72,6 +74,13 @@ def main():
             except (ValueError,RuntimeError,OSError) as error:
                 cycle.finish("BLOCKED",{"reason":str(error)})
                 raise
+    elif args.action == "publish-initial":
+        from .initial_publish import publish_initial
+        if not Path(__file__).resolve().is_relative_to(config.trusted.resolve()):
+            parser.error("Execute initial publication from the reviewed trusted snapshot")
+        result=publish_initial(config,args.confirm)
+        if result["outcome"]!="PASS":
+            raise SystemExit(1)
     else:
         result = render_launchd(config, args.config, args.output)
     print(json.dumps(result, indent=2))

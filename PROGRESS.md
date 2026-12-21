@@ -35,3 +35,11 @@ The source and evidence remain local. No daemon or remote publication has been s
 - Implemented a persistent Istanbul calendar, quota-aware scheduler, isolated controller Git worktrees, trusted verification and confirmed publication accounting. Operational controls, fail-closed recovery, offline simulation and optional launchd integration are available.
 - Added a portable macOS/Linux/Windows CPU verification matrix, virtual-environment executable discovery, Windows file locks and process-tree containment. macOS has local verification evidence; the Linux and Windows CI jobs await execution.
 - The final local suite passed 162 Python tests, including 99 official PyTorch differential cases and 36 new Stage 4 infrastructure checks. The [Stage 4 engineering report](logs/daily_reports/2026-12-21_stage4-bb9727ab9e3e.md) includes real isolated baseline/candidate verification and mock scheduler evidence. Production activation and remote publication remain disabled.
+
+## 2026-12-21 — Stage 5 independent CI and publication
+
+- Independently reverified Stage 4 and created local checkpoint `e6cffc0`. All 162 preceding Python tests and 99 exact official PyTorch comparisons passed.
+- The complete private inventory audit passed for 508,021 symbols, 513,943 variants and 4,439 dispatcher schemas. Historical denominators and regression evidence remain intact.
+- Added pinned cross-platform CI, conditional physical GPU jobs, durable exact-SHA candidate/target verification evidence, protected review, bounded publication reports and initial publication preflight. Disposable Git/REST tests cover failure, conflict, crash, merge, direct publication and SHA-256 initialization.
+- The final local suite passed 177 Python tests, including 99 exact official PyTorch comparisons and 15 new Stage 5 tests. The isolated fresh-wheel verifier passed its full 176-test snapshot before the additional CI-proof tampering test. See the [Stage 5 engineering report](logs/daily_reports/2026-12-21_stage5-d0586b650b97.md).
+- Hosted GitHub CI, target configuration and real GPU compatibility remain unverified. Production activation and publication stay disabled.

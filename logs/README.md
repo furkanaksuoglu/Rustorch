@@ -19,3 +19,7 @@ Current evidence: [Stage 3 engineering report](daily_reports/2026-12-21_stage3-2
 ## Stage 4 autonomous controller
 
 The preceding clean Stage 3 checkpoint is `a1ced74`. The [Stage 4 engineering report](daily_reports/2026-12-21_stage4-bb9727ab9e3e.md) records the local checkpoint verification, scheduler state acceptance, real release-wheel differential smoke, matched candidate benchmark review, Codex environment checks and the cross-platform CI definition. Raw command, test, benchmark, archive and disposable Git evidence is retained in the ignored directory `logs/runtime/2026-12-21/20261220T233832Z_stage4-bb9727ab9e3e/`. The bounded run index is `stage4_runs.jsonl`. All simulated publications use local fixture remotes. The real GitHub remote and production daemon remain inactive.
+
+## Stage 5 publication and independent CI
+
+Stage 4 is checkpointed locally at `e6cffc0`. The [Stage 5 report](daily_reports/2026-12-21_stage5-d0586b650b97.md) records the private inventory reconciliation, independent local gates, disposable SHA-256 initial publication and CI-gated promotion tests, costs and activation prerequisites. The detailed archive is `logs/runtime/2026-12-21/20261221T072457Z_stage5-d0586b650b97/`. Future published bounded engineering reports are indexed in [publications](publications/README.md). Full sanitized GitHub job output and artifact contents are archived locally before publication acceptance.

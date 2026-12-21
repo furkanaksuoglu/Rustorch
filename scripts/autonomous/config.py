@@ -58,6 +58,7 @@ class Policy:
     max_task_failures: int = 3
     max_infrastructure_failures: int = 3
     publication_poll_seconds: int = 900
+    publication_timeout_seconds: int = 172800
     idle_poll_seconds: int = 30
 
     def __post_init__(self):
@@ -72,7 +73,7 @@ class Policy:
                   self.unknown_initial_seconds, self.unknown_max_seconds,
                   self.failure_initial_seconds, self.failure_max_seconds,
                   self.max_task_failures, self.max_infrastructure_failures,
-                  self.publication_poll_seconds, self.idle_poll_seconds)
+                  self.publication_poll_seconds, self.publication_timeout_seconds, self.idle_poll_seconds)
         if any(type(value) is not int or value <= 0 for value in fields):
             raise ValueError("Timing and failure limits must be positive integers")
         if self.unknown_initial_seconds < 3600 or self.unknown_max_seconds < self.unknown_initial_seconds:
@@ -126,6 +127,8 @@ class Config:
     max_cycle_bytes: int = 1024 * 1024 * 1024
     alert_runtime_bytes: int = 20 * 1024 * 1024 * 1024
     mock: bool = False
+    require_github_ci: bool = False
+    billing_guard_confirmed: bool = False
 
     def __post_init__(self):
         if self.repository.resolve() == self.automation_root.resolve() or self.automation_root.resolve().is_relative_to(self.repository.resolve()):
@@ -136,7 +139,8 @@ class Config:
             raise ValueError("Invalid configured Git branch/prefix")
         if not SHA.fullmatch(self.trusted_commit):
             raise ValueError("Pin an exact reviewed trusted commit SHA")
-        if type(self.publication_enabled) is not bool or type(self.direct_branch_approved) is not bool:
+        if any(type(value) is not bool for value in (self.publication_enabled,self.direct_branch_approved,
+                                                       self.require_github_ci,self.billing_guard_confirmed)):
             raise ValueError("Publication authorization must be explicit boolean configuration")
         if self.publication_mode not in ("merge", "direct"):
             raise ValueError("Unknown publication mode")
@@ -144,6 +148,15 @@ class Config:
             raise ValueError("Direct publication needs an explicitly approved unprotected dedicated branch")
         if self.publication_enabled and self.publication_mode == "direct" and not self.mock and self.branch in ("main", "master"):
             raise ValueError("Direct publication must use a dedicated branch; protected targets use merge mode")
+        if not self.mock and self.publication_enabled and not self.require_github_ci:
+            raise ValueError("Production publication requires independent GitHub CI")
+        if not self.mock and self.publication_enabled and not self.billing_guard_confirmed:
+            raise ValueError("Confirm the actual GitHub zero-overage budget and CI authorization before publishing")
+        if self.require_github_ci:
+            if self.staging_prefix != "rustorch-candidate":
+                raise ValueError("Staging prefix must match the reviewed CI trigger")
+            if self.publication_enabled and not self.mock and self.publication_mode == "direct" and not self.branch.startswith("rustorch-verified/"):
+                raise ValueError("Direct publication requires a rustorch-verified/ branch")
         if not self.mock:
             parsed = urlsplit(self.remote_url)
             if parsed.scheme != "https" or parsed.username or parsed.password or parsed.query or parsed.fragment or not parsed.hostname:
@@ -198,7 +211,9 @@ class Config:
                    publication.get("staging_prefix", "rustorch-candidate"),
                    publication.get("direct_branch_approved", False), Policy(**policy),
                    raw["retention"].get("retain_failed_worktrees", True),
-                   raw["storage"]["min_free_bytes"], raw["storage"]["max_cycle_bytes"], raw["storage"]["alert_runtime_bytes"])
+                   raw["storage"]["min_free_bytes"], raw["storage"]["max_cycle_bytes"], raw["storage"]["alert_runtime_bytes"],
+                   require_github_ci=publication.get("require_github_ci", True),
+                   billing_guard_confirmed=publication.get("billing_guard_confirmed", False))
 
 
 def load_tasks(path):

@@ -1,0 +1,10 @@
+# Approve actual device differential tests in a reviewed controller checkpoint.
+[mps]
+tests = []
+features = []
+[cuda]
+tests = []
+features = []
+[rocm]
+tests = []
+features = []

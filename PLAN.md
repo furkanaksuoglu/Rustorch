@@ -16,6 +16,8 @@ Stage 1 establishes the auditable local baseline, native tensor and backend boun
 - [ ] Build neural network layers, losses, optimizers, data loading, serialization and reproducibility.
 - [ ] Extend advanced operators, attention, sparse/quantized tensors, mixed precision, interoperability and distributed execution.
 - [x] Implement the separate autonomous bootstrap, protected controller, persistent scheduling/quota state machine, independent verification and local mock publication workflow.
+- [x] Stage 5: define independent macOS/Linux/Windows verification, validate complete private inventory and bounded audit history, require exact candidate and target CI, and simulate authorized atomic publication in isolated repositories.
+- [ ] Review the initial publication checkpoint, verify a compatible SHA-256 remote, actual billing guard and branch protection, then execute real hosted CI with explicit publication approval.
 - [ ] Verify CPU builds, bindings, and scheduler infrastructure on Linux and Windows via the independent CI matrix. Activate production only after reviewed checkpoint, compatible initialized remote branch and publication approval.
 
 Each roadmap item requires registered differential cases, native tests, applicable build/lint/benchmark gates and a compatibility matrix update. See [Architecture](ARCHITECTURE.md), [Parity matrix](PARITY_MATRIX.md), and the master specification.

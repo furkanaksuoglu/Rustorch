@@ -3,15 +3,44 @@ name: Independent verification
 on:
   pull_request:
   push:
+    branches: ['main', 'master', 'rustorch-candidate/**', 'rustorch-verified/**']
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: verification-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
+  inventory:
+    name: Inventory and audit
+    if: github.event.repository.private == false && vars.RUSTORCH_CI_APPROVED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Validate versioned inventory and audit chain
+        run: python -m scripts.ci.audit --output ci-evidence/audit.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: verification-inventory-attempt-${{ github.run_attempt }}
+          path: ci-evidence/audit.json
+          if-no-files-found: warn
+          retention-days: 2
   verify:
     name: CPU verification (${{ matrix.os }})
+    if: github.event.repository.private == false && vars.RUSTORCH_CI_APPROVED == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -22,10 +51,10 @@ jobs:
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
       RUST_BACKTRACE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
       - name: Install official CPU PyTorch
@@ -63,12 +92,13 @@ jobs:
         env:
           RUSTORCH_PARITY_LOG: parity-ci.jsonl
         run: python -m pytest -vv --junitxml=pytest-ci.xml
-      - uses: actions/upload-artifact@v4
+      - name: Validate and sanitize test evidence
+        if: always()
+        run: python -m scripts.ci.evidence --junit pytest-ci.xml --parity parity-ci.jsonl --output ci-evidence
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
-          name: verification-${{ matrix.os }}
-          path: |
-            parity-ci.jsonl
-            pytest-ci.xml
+          name: verification-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          path: ci-evidence/
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 2

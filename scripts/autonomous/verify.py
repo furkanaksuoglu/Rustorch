@@ -110,7 +110,8 @@ class Verifier:
             timeout = min(remaining, self.config.policy.command_timeout_seconds)
             try:
                 result, output = command_output(cycle, argv, cwd=workspace.path, label=label, phase=phase,
-                    timeout=timeout, environment={**environment, **(override or {})}, cancel=cancel)
+                    timeout=timeout, environment={**environment, **(override or {})}, cancel=cancel,
+                    isolate_credentials=True)
             except CommandFailed as error:
                 raise VerificationFailed(f"{label}: {error.result['status']}") from error
             return output

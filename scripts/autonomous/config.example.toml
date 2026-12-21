@@ -35,10 +35,13 @@ failure_max_seconds = 3600
 max_task_failures = 3
 max_infrastructure_failures = 3
 publication_poll_seconds = 900
+publication_timeout_seconds = 172800
 idle_poll_seconds = 30
 
 [publication]
 enabled = false
+require_github_ci = true
+billing_guard_confirmed = false
 # merge: publish to a unique staging branch, then wait for the exact commit
 # in the target branch's ancestry through maintainer-approved PR/CI.
 # direct: explicitly approved dedicated unprotected branch only.

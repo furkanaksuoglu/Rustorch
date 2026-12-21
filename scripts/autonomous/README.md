@@ -139,12 +139,17 @@ PyTorch, Git and Codex distributions.
 
 ### Publication and limitations
 
-The default merge workflow stages a uniquely identified local verified commit
-on a dedicated remote ref only after publication is enabled. It waits until the
-exact commit is in the target branch history following maintainer-approved PR
-and CI review. Squash and rebase merges change the candidate identity, so they
-require reviewed reconciliation. The direct mode requires explicit approval of
-a dedicated unprotected branch. No force push is used. A missing remote target,
+The default merge workflow stages a uniquely identified locally verified
+code/report commit on a dedicated remote ref only after publication is enabled.
+Stage 5 requires a completed exact-SHA push CI run with all four expected jobs
+and independently checked archived artifacts. The controller creates the PR
+idempotently, waits for required maintainer/CI approval, and requests a merge
+using the expected head SHA. After merging it checks the remote parents,
+verified tree identity and successful target CI before counting the upgrade.
+Squash and rebase merges change the candidate identity and trigger a blocker.
+Direct publication requires an explicitly approved `rustorch-verified/`
+branch, and uses an atomic fast-forward only after staging CI succeeds.
+A missing remote target,
 unexpected history, dirty maintainer checkout, failed gate, or changed protected
 path blocks the cycle. Repeated publication errors retain the success candidate
 and its evidence for operator intervention. The registered roadmap objectives
@@ -161,3 +166,119 @@ incompatible sandbox, CLI or authentication state is blocked.
 Every GPU API must pass official PyTorch comparisons with the corresponding
 backend and actual hardware. The operating-system CPU CI matrix does not imply
 GPU support.
+
+## Stage 5 publication activation
+
+The production configuration defaults to publication disabled. It will refuse
+publication when the exact reviewed local commit, remote repository identity,
+the Git object format, authorization and required CI cannot be confirmed.
+
+Before enabling the configuration, the maintainer must review the Stage 5
+checkpoint and the GitHub account's Actions/Packages billing controls. Use a
+public repository with standard hosted runners, check the actual included
+usage and enforce a zero-overage budget or an account without a payment method.
+Set repository Actions variable `RUSTORCH_CI_APPROVED=true` only after these
+checks. Set `require_github_ci=true`, `billing_guard_confirmed=true` and
+`enabled=true` in the private local configuration only after authorizing publication.
+The controller verifies public visibility and the repository variable before
+publishing. It never enables a billable service or changes billing settings.
+Actions run no Codex inference. Jobs are time-bounded, use pinned actions,
+read-only tokens, no package/cache publication and two-day artifact retention.
+
+Configure an existing GitHub credential helper with authorized repository
+access. The controller only reads the existing credential privately in its
+trusted process. Its GitHub REST calls require metadata, Contents, Actions
+and Pull Requests access, repository-variable read and branch-protection
+read. No token enters the agent environment or source files. Production
+credentials, remote access, branch settings and hosted CI have to be verified
+at activation. The protected target requires strict status checks for:
+
+- `Inventory and audit`
+- `CPU verification (ubuntu-latest)`
+- `CPU verification (macos-latest)`
+- `CPU verification (windows-latest)`
+
+Enforce checks for administrators, prohibit force pushes and branch deletion,
+require code-owner reviews and dismiss stale reviews. Permit merge commits,
+and keep PR review requirements enabled. The controller cannot override
+reviews, merge queues, branch protection or billing restrictions. For a
+dedicated direct branch, select `publication.mode="direct"` and
+`direct_branch_approved=true` explicitly; use a `rustorch-verified/` branch.
+
+### Initial publication of the reviewed bootstrap
+
+The local Git repository uses SHA-256. Check the remote object format during
+the approved initialization. GitHub supports SHA-256 repositories in preview;
+an existing SHA-1 repository cannot be converted in place. If formats differ,
+stop and select a compatible empty remote through a separate authorized
+repository setup. Preserve the reviewed local history. See
+[GitHub repository object formats](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories).
+
+The exact initial sequence on the existing macOS workstation, or equivalents
+using the activated Python 3.12 environment on Linux/Windows, is:
+
+```sh
+git status --short
+git rev-parse HEAD
+git rev-parse --show-object-format
+python -m scripts.ci.audit --require-raw
+python -m scripts.autonomous.bootstrap --config ABSOLUTE_CONFIG check
+python -m scripts.autonomous.bootstrap --config ABSOLUTE_CONFIG prepare
+python -m scripts.autonomous.bootstrap --config ABSOLUTE_CONFIG validate
+cd AUTOMATION_ROOT/trusted/REVIEWED_STAGE5_SHA
+python -m scripts.autonomous.bootstrap --config ABSOLUTE_CONFIG publish-initial --confirm REVIEWED_STAGE5_SHA
+```
+
+The command verifies the clean reviewed checkpoint in a disposable local
+clone, checks existing GitHub authorization, object format and an empty
+remote, performs a non-force atomic push of the exact commit, then re-reads
+the remote reference. Rerunning after an ambiguous initial push reconciles
+the exact existing reference. It never counts the initial seed as an engineering
+upgrade. Wait for all independent hosted jobs on the target commit and configure
+the required branch protection before any autonomous execution.
+
+### Monitor and operate after approval
+
+Use the configured absolute Python interpreter and the trusted directory
+prepared above:
+
+```text
+python -m scripts.autonomous.scheduler --config ABSOLUTE_CONFIG status
+python -m scripts.autonomous.scheduler --config ABSOLUTE_CONFIG run --once
+python -m scripts.autonomous.scheduler --config ABSOLUTE_CONFIG pause
+python -m scripts.autonomous.scheduler --config ABSOLUTE_CONFIG resume
+python -m scripts.autonomous.scheduler --config ABSOLUTE_CONFIG stop
+python -m scripts.autonomous.scheduler --config ABSOLUTE_CONFIG reconcile
+python -m scripts.autonomous.observability --logs CONTROLLER_LOGS check
+python -m scripts.autonomous.observability --logs CONTROLLER_LOGS inspect CYCLE_ID
+```
+
+For macOS persistence, from the trusted directory:
+
+```sh
+python -m scripts.autonomous.bootstrap --config ABSOLUTE_CONFIG render-launchd --output ABSOLUTE_PLIST
+plutil -lint ABSOLUTE_PLIST
+sh scripts/autonomous/install_launchd.sh install --activate ABSOLUTE_PLIST
+sh scripts/autonomous/install_launchd.sh status
+# Only when explicitly restarting a stopped service:
+sh scripts/autonomous/install_launchd.sh start
+# For shutdown, first request scheduler stop, then unload:
+python -m scripts.autonomous.scheduler --config ABSOLUTE_CONFIG stop
+sh scripts/autonomous/install_launchd.sh stop
+sh scripts/autonomous/install_launchd.sh uninstall
+```
+
+Linux systemd user services and Windows Task Scheduler integration use the
+same portable CLI controls documented above. The scheduler persists every
+publication reservation and exact CI proof with locally archived job output
+and sanitized artifact hashes. Reports are written by the controller into
+`logs/publications/` in a separate report commit atop the verified code commit.
+Both are promoted together. Target CI failure preserves the pending verified
+candidate and freezes counts; no force push, silent revert or automatic CI
+rerun occurs.
+
+The optional GPU workflow is manual and restricted to an approved private
+hardware repository with isolated dedicated runner labels. No GPU tests are
+registered yet. The matching physical PyTorch runtime, native feature build,
+new release wheel and actual GPU test outputs must all be available before a
+PASS. The public CPU CI definition does not schedule self-hosted GPU jobs.

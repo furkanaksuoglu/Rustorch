@@ -8,3 +8,7 @@ __pycache__/
 dist/
 logs/runtime/
 logs/state/
+ci-evidence/
+gpu-evidence/
+parity-ci.jsonl
+pytest-ci.xml

@@ -5,10 +5,10 @@ A Rust-native deep learning framework targeting PyTorch's observable behavior ac
 <!-- RUSTORCH-DASHBOARD:START -->
 ## Local engineering dashboard
 
-- Latest local cycle: **PASS** (stage4-local-scheduler-and-portability).
-- Tests: 162 Python (99 exact official differential; 36 new scheduler/portability tests), 8 Rust + 1 doctest.
-- Local baseline: `a1ced74a2162714ef3a5b5f4fb3af42fa8ba4c0aba4442019eb26791aeecdaf1`.
-- Latest matched zeros [256, 256]: 1583 ns → 1542 ns (-2.6%).
+- Latest local cycle: **PASS** (stage5-independent-ci-and-guarded-publication).
+- Tests: 177 Python (99 exact PyTorch comparisons; 15 new Stage 5 tests), 8 Rust + 1 doctest.
+- Local baseline: `e6cffc0649f4443fe06c5b5cc787af05f2ead0b00b0555ec1ee72f9e6eeb70cadd`.
+- Latest matched zeros [256, 256]: 1583 ns → 1458 ns (-7.9%).
 - Distinct confirmed published upgrades: 0.
 Reference PyTorch 2.9.1.
 Discovered public/candidate symbol denominator: 307,321; mapped: 24; fully verified: 0.
@@ -19,7 +19,7 @@ Documented/explicit public symbols: 9,276; fully verified: 0.
 - rocm: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
 - Open performance review cases: 0.
 - Retained historical zeros allocation alert: +69.0% in benchmark and regression history.
-- [Latest daily development report](logs/daily_reports/2026-12-21_generated_48e5bf6a237d.md)
+- [Latest daily development report](logs/daily_reports/2026-12-21_generated_ca47b85268eb.md)
 - [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
 <!-- RUSTORCH-DASHBOARD:END -->
 
@@ -70,6 +70,8 @@ For binding-enabled Rust verification, use `--features python` and set `PYO3_PYT
 
 The Stage 4 scheduler supports portable CLI operation, with optional macOS
 launchd and documented Linux/Windows service setup. See the [controller manual](scripts/autonomous/README.md) and [Stage 4 report](logs/daily_reports/2026-12-21_stage4-bb9727ab9e3e.md).
-The production daemon is inactive and remote publication remains disabled pending review.
+Stage 5 adds exact-commit independent CI and two-phase guarded publication,
+with [bounded engineering reports](logs/publications/README.md) and a local [Stage 5 engineering report](logs/daily_reports/2026-12-21_stage5-d0586b650b97.md). The production
+daemon is inactive and remote publication remains disabled pending review.
 
 [Architecture](ARCHITECTURE.md) · [Roadmap](PLAN.md) · [Parity matrix](PARITY_MATRIX.md) · [Stage 2 inventory](parity/torch-2.9.1-stage2/README.md) · [Progress](PROGRESS.md) · [Changelog](CHANGELOG.md) · [Evidence index](logs/README.md)

@@ -155,6 +155,10 @@ class Scheduler:
                    "publication_status":outcome}
         if outcome == "ACCEPTED":
             summary.update(publication_confirmed=True,accepted_commit=commit)
+            if self.config.require_github_ci:
+                if not self.repo.last_publication_proof:
+                    raise IntegrityError("GitHub acceptance lacks exact remote CI proof")
+                summary.update(self.repo.last_publication_proof)
             # Append the accepted proof before incrementing state. Recovery
             # replays the exact journal event if a crash intervenes.
             result = cycle.finish("PASS", summary)
@@ -166,7 +170,11 @@ class Scheduler:
         if outcome == "DISABLED":
             self.state.publication_wait(self.clock.now())
             return cycle.finish("BLOCKED", summary)
-        if outcome == "WAITING_MERGE":
+        if outcome in ("WAITING_MERGE","WAITING_CI"):
+            elapsed=(utc(self.clock.now())-utc(pending["verified_utc"])).total_seconds()
+            if elapsed>=self.config.policy.publication_timeout_seconds:
+                self.state.block(Status.BLOCKED_REPOSITORY,"Publication wait exceeded reviewed time budget",clear_active=False)
+                return cycle.finish("BLOCKED",{**summary,"reason":"Publication wait exceeded reviewed time budget"})
             self.state.data["pending"]["staged"] = True
             self.state.publication_wait(self.clock.now())
             return cycle.finish("NO_OP", summary)
@@ -287,6 +295,10 @@ class Scheduler:
                              "implemented_apis":list(task.reference_apis),"benchmark_review_alerts":review["review_alerts"],
                              "candidate_fingerprint":fingerprint,"next_task":"Reevaluate trusted registered queue",
                              "limitations":"Scoped partial official differential evidence; full API denominator unchanged"}
+                    if self.config.require_github_ci:
+                        from .publication import commit_report
+                        commit,report_evidence=commit_report(self.repo,cycle,workspace,task,commit,baseline,candidate,review)
+                        summary.update(report_evidence)
                     self.state.pending_publication(commit,base,workspace.path,summary,self.clock.now())
                     verified_candidate=True
                     self._feature_evidence(cycle,task,candidate,base,commit)

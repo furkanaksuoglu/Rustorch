@@ -1,0 +1,38 @@
+name: Optional physical GPU verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: Approved and preprovisioned physical reference backend
+        type: choice
+        required: true
+        options: [mps, cuda, rocm]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: physical-gpu-${{ inputs.backend }}
+  cancel-in-progress: false
+
+jobs:
+  hardware:
+    name: GPU verification (${{ inputs.backend }})
+    # Use a restricted private hardware repository with approved ephemeral runners.
+    # Public PRs never execute on self-hosted development machines.
+    if: github.event.repository.private && github.ref_name == github.event.repository.default_branch && vars.RUSTORCH_GPU_APPROVED == 'true'
+    runs-on: [self-hosted, rustorch-gpu, 'rustorch-${{ inputs.backend }}']
+    timeout-minutes: 45
+    env:
+      RUSTORCH_GPU_BACKEND: ${{ inputs.backend }}
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify registered backend on approved hardware
+        # The runner owner provides the matching official 2.9.1 hardware wheel
+        # and development tools. The gate builds a fresh Rustorch wheel.
+        run: python -m scripts.ci.gpu_verify --output gpu-evidence

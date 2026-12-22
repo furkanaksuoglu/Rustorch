@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Tensor true division
+
+- Add native `Tensor::div()` and `__truediv__`, and Python `Tensor.div()` and `/`, for tensor-to-tensor CPU float32 true division through the existing checked broadcast layout and backend dispatch. Results follow IEEE-754 division, including signed zeros, infinities, NaNs and subnormal values.
+- Add native integration tests and 34 official PyTorch 2.9.1 differential comparisons for scalar, broadcast, zero-size, IEEE-754 and invalid-shape inputs through both Python entry points, with zero tolerance and signed-zero checks. Coverage is scoped to forward, out-of-place, tensor-to-tensor CPU float32 division. `rounding_mode`, Python scalar operands, `__rtruediv__`, `div_`, `torch.div`, `torch.true_divide`, `out=`, other dtypes and integer promotion, devices, noncontiguous layouts and autograd remain unsupported or unverified. NaN payload and sign parity are unverified.
+
 ## Unreleased — Tensor negation
 
 - Add checked native `Tensor::neg()` and Python `Tensor.neg()` and unary `-` for contiguous CPU float32 tensors. Negation allocates independent result storage through backend dispatch, preserves shape, strides and device, and reverses the sign of finite values, infinities and zeros while propagating NaNs.

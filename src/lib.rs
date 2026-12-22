@@ -253,6 +253,11 @@ impl Tensor {
         self.binary(other, BinaryOp::Mul)
     }
 
+    /// Return the IEEE-754 true quotient of two broadcast-compatible CPU float32 tensors.
+    pub fn div(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Div)
+    }
+
     pub fn __add__(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)
     }
@@ -263,6 +268,10 @@ impl Tensor {
 
     pub fn __mul__(&self, other: &Self) -> Result<Self, TensorError> {
         self.mul(other)
+    }
+
+    pub fn __truediv__(&self, other: &Self) -> Result<Self, TensorError> {
+        self.div(other)
     }
 }
 

@@ -278,6 +278,16 @@ impl Tensor {
         self.binary(other, BinaryOp::Div)
     }
 
+    /// Return the NaN-propagating elementwise maximum of two broadcast-compatible tensors.
+    pub fn maximum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Maximum)
+    }
+
+    /// Return the NaN-propagating elementwise minimum of two broadcast-compatible tensors.
+    pub fn minimum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Minimum)
+    }
+
     pub fn __add__(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)
     }

@@ -31,6 +31,8 @@ pub(super) enum BinaryOp {
     Sub,
     Mul,
     Div,
+    Maximum,
+    Minimum,
 }
 
 impl BinaryOp {
@@ -40,7 +42,40 @@ impl BinaryOp {
             Self::Sub => left - right,
             Self::Mul => left * right,
             Self::Div => left / right,
+            Self::Maximum => maximum(left, right),
+            Self::Minimum => minimum(left, right),
         }
+    }
+}
+
+/// IEEE 754-2019 maximum: NaN-propagating and ordering -0.0 below +0.0.
+fn maximum(left: f32, right: f32) -> f32 {
+    if left.is_nan() || right.is_nan() {
+        f32::NAN
+    } else if left == right {
+        // Only signed zeros compare equal with different bits.
+        if left.is_sign_negative() {
+            right
+        } else {
+            left
+        }
+    } else {
+        left.max(right)
+    }
+}
+
+/// IEEE 754-2019 minimum: NaN-propagating and ordering -0.0 below +0.0.
+fn minimum(left: f32, right: f32) -> f32 {
+    if left.is_nan() || right.is_nan() {
+        f32::NAN
+    } else if left == right {
+        if left.is_sign_negative() {
+            left
+        } else {
+            right
+        }
+    } else {
+        left.min(right)
     }
 }
 
@@ -169,6 +204,11 @@ impl Storage {
                 BinaryOp::Sub => ew_sub(left, right),
                 BinaryOp::Mul => ew_mul(left, right),
                 BinaryOp::Div => ew_div(left, right),
+                BinaryOp::Maximum | BinaryOp::Minimum => left
+                    .iter()
+                    .zip(right)
+                    .map(|(&x, &y)| operation.apply(x, y))
+                    .collect(),
             }),
         }
     }

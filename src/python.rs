@@ -106,6 +106,16 @@ impl Tensor {
         self.div(other)
     }
 
+    #[pyo3(name = "maximum")]
+    fn py_maximum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.maximum(other)
+    }
+
+    #[pyo3(name = "minimum")]
+    fn py_minimum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.minimum(other)
+    }
+
     #[pyo3(name = "__add__")]
     fn py_dunder_add(&self, other: &Self) -> Result<Self, TensorError> {
         self.__add__(other)

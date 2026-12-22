@@ -186,6 +186,16 @@ impl Tensor {
         Ok(())
     }
 
+    /// Return a new contiguous CPU float32 tensor with each element negated.
+    pub fn neg(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        Ok(Self {
+            storage: self.storage.neg_contiguous()?,
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+        })
+    }
+
     fn binary(&self, other: &Self, operation: BinaryOp) -> Result<Self, TensorError> {
         self.validate()?;
         other.validate()?;

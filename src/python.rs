@@ -81,6 +81,11 @@ impl Tensor {
         self.abs()
     }
 
+    #[pyo3(name = "square")]
+    fn py_square(&self) -> Result<Self, TensorError> {
+        self.square()
+    }
+
     #[pyo3(name = "add")]
     fn py_add(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)

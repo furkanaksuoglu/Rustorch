@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Tensor square
+
+- Add checked native `Tensor::square()` and Python `Tensor.square()` for contiguous CPU float32 tensors through backend dispatch, computing `x * x` with independent storage and preserved shape, strides and device.
+- Add native integration tests and 13 official PyTorch 2.9.1 differential comparisons for scalar, zero-size, multidimensional, signed-zero, overflow, underflow, subnormal and IEEE-754 inputs with zero tolerance. Coverage is scoped to forward, out-of-place CPU float32 `Tensor.square`. `torch.square`, `square_`, `out=`, other dtypes and integer promotion, devices, noncontiguous layouts and autograd remain unsupported or unverified.
+
 ## Unreleased — Tensor absolute value
 
 - Add checked native `Tensor::abs()` and Python `Tensor.abs()` for contiguous CPU float32 tensors through backend dispatch. The result has independent storage, preserves shape, strides and device, maps negative zero to positive zero and infinities to positive infinity, and propagates NaNs.

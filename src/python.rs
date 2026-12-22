@@ -91,6 +91,11 @@ impl Tensor {
         self.mul(other)
     }
 
+    #[pyo3(name = "div")]
+    fn py_div(&self, other: &Self) -> Result<Self, TensorError> {
+        self.div(other)
+    }
+
     #[pyo3(name = "__add__")]
     fn py_dunder_add(&self, other: &Self) -> Result<Self, TensorError> {
         self.__add__(other)
@@ -104,6 +109,11 @@ impl Tensor {
     #[pyo3(name = "__mul__")]
     fn py_dunder_mul(&self, other: &Self) -> Result<Self, TensorError> {
         self.__mul__(other)
+    }
+
+    #[pyo3(name = "__truediv__")]
+    fn py_dunder_truediv(&self, other: &Self) -> Result<Self, TensorError> {
+        self.__truediv__(other)
     }
 }
 

@@ -30,6 +30,7 @@ pub(super) enum BinaryOp {
     Add,
     Sub,
     Mul,
+    Div,
 }
 
 impl BinaryOp {
@@ -38,6 +39,7 @@ impl BinaryOp {
             Self::Add => left + right,
             Self::Sub => left - right,
             Self::Mul => left * right,
+            Self::Div => left / right,
         }
     }
 }
@@ -86,6 +88,10 @@ pub(super) fn ew_sub(a: &[f32], b: &[f32]) -> Vec<f32> {
 
 pub(super) fn ew_mul(a: &[f32], b: &[f32]) -> Vec<f32> {
     a.iter().zip(b).map(|(x, y)| x * y).collect()
+}
+
+pub(super) fn ew_div(a: &[f32], b: &[f32]) -> Vec<f32> {
+    a.iter().zip(b).map(|(x, y)| x / y).collect()
 }
 
 impl Storage {
@@ -142,6 +148,7 @@ impl Storage {
                 BinaryOp::Add => ew_add(left, right),
                 BinaryOp::Sub => ew_sub(left, right),
                 BinaryOp::Mul => ew_mul(left, right),
+                BinaryOp::Div => ew_div(left, right),
             }),
         }
     }

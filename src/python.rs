@@ -76,6 +76,11 @@ impl Tensor {
         self.neg()
     }
 
+    #[pyo3(name = "abs")]
+    fn py_abs(&self) -> Result<Self, TensorError> {
+        self.abs()
+    }
+
     #[pyo3(name = "add")]
     fn py_add(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)

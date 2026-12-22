@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Tensor absolute value
+
+- Add checked native `Tensor::abs()` and Python `Tensor.abs()` for contiguous CPU float32 tensors through backend dispatch. The result has independent storage, preserves shape, strides and device, maps negative zero to positive zero and infinities to positive infinity, and propagates NaNs.
+- Add native integration tests and 11 official PyTorch 2.9.1 differential comparisons for scalar, zero-size, multidimensional and IEEE-754 inputs with zero tolerance and signed-zero checks. Coverage is scoped to forward, out-of-place CPU float32 `Tensor.abs`. `torch.abs`, `abs_`, `absolute`, the built-in `abs()` (`__abs__`), `out=`, other dtypes, devices, noncontiguous layouts and autograd remain unsupported or unverified. NaN payload and sign parity are unverified.
+
 ## Unreleased — Tensor true division
 
 - Add native `Tensor::div()` and `__truediv__`, and Python `Tensor.div()` and `/`, for tensor-to-tensor CPU float32 true division through the existing checked broadcast layout and backend dispatch. Results follow IEEE-754 division, including signed zeros, infinities, NaNs and subnormal values.

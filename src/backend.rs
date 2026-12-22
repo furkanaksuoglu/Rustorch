@@ -142,6 +142,16 @@ impl Storage {
         }
     }
 
+    pub fn abs_contiguous(&self) -> Result<Self, TensorError> {
+        match self {
+            Self::Cpu(input) => {
+                let mut data = reserve(input.len())?;
+                data.extend(input.iter().map(|value| value.abs()));
+                Ok(Self::Cpu(data))
+            }
+        }
+    }
+
     pub fn binary_contiguous(&self, other: &Self, operation: BinaryOp) -> Self {
         match (self, other) {
             (Self::Cpu(left), Self::Cpu(right)) => Self::Cpu(match operation {

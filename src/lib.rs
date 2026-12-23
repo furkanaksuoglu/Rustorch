@@ -17,7 +17,7 @@ use std::fmt;
 
 mod backend;
 pub use backend::Device;
-use backend::{BinaryOp, BroadcastLayout, Storage};
+use backend::{BinaryOp, BroadcastLayout, ReduceOp, Storage};
 
 #[cfg(feature = "python")]
 mod python;
@@ -61,6 +61,18 @@ fn layout(shape: &[usize]) -> Result<(usize, Vec<usize>), TensorError> {
         return Err(TensorError("Tensor storage size overflows".into()));
     }
     Ok((numel, strides))
+}
+
+fn matmul_rank_error(left: &Tensor, right: &Tensor) -> TensorError {
+    TensorError(format!(
+        "both arguments to matmul need to be at least 1D, but they are {}D and {}D",
+        left.ndim(),
+        right.ndim()
+    ))
+}
+
+fn matmul_batched_error() -> TensorError {
+    TensorError("matmul currently supports only 1-D and 2-D operands".to_string())
 }
 
 fn check_same_shape(a: &[usize], b: &[usize]) -> Result<(), String> {
@@ -214,6 +226,83 @@ impl Tensor {
             shape: self.shape.clone(),
             strides: self.strides.clone(),
         })
+    }
+
+    fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
+        self.validate()?;
+        Ok(Self {
+            storage: self.storage.reduce(operation)?,
+            shape: Vec::new(),
+            strides: Vec::new(),
+        })
+    }
+
+    /// Return a zero-dimensional tensor holding the float32 pairwise sum of all elements.
+    pub fn sum(&self) -> Result<Self, TensorError> {
+        self.reduce(ReduceOp::Sum)
+    }
+
+    /// Return a zero-dimensional tensor holding the mean of all elements (NaN when empty).
+    pub fn mean(&self) -> Result<Self, TensorError> {
+        self.reduce(ReduceOp::Mean)
+    }
+
+    /// Return a zero-dimensional tensor holding the product of all elements (1 when empty).
+    pub fn prod(&self) -> Result<Self, TensorError> {
+        self.reduce(ReduceOp::Prod)
+    }
+
+    /// Return a zero-dimensional tensor holding the NaN-propagating maximum; empty input errors.
+    pub fn amax(&self) -> Result<Self, TensorError> {
+        self.reduce(ReduceOp::Amax)
+    }
+
+    /// Return a zero-dimensional tensor holding the NaN-propagating minimum; empty input errors.
+    pub fn amin(&self) -> Result<Self, TensorError> {
+        self.reduce(ReduceOp::Amin)
+    }
+
+    /// Matrix product of 1-D and 2-D CPU float32 tensors, following `torch.matmul`:
+    /// 1-D x 1-D is a dot product, and a 1-D operand is treated as a row (left)
+    /// or column (right) vector whose dimension is removed from the result.
+    pub fn matmul(&self, other: &Self) -> Result<Self, TensorError> {
+        self.validate()?;
+        other.validate()?;
+        let (m, k) = match self.shape[..] {
+            [k] => (1, k),
+            [m, k] => (m, k),
+            [] => return Err(matmul_rank_error(self, other)),
+            _ => return Err(matmul_batched_error()),
+        };
+        let (other_k, n) = match other.shape[..] {
+            [k] => (k, 1),
+            [k, n] => (k, n),
+            [] => return Err(matmul_rank_error(self, other)),
+            _ => return Err(matmul_batched_error()),
+        };
+        if k != other_k {
+            return Err(TensorError(format!(
+                "matmul shapes cannot be multiplied ({:?} and {:?})",
+                self.shape, other.shape
+            )));
+        }
+        let mut shape = Vec::with_capacity(2);
+        if self.ndim() == 2 {
+            shape.push(m);
+        }
+        if other.ndim() == 2 {
+            shape.push(n);
+        }
+        let (_, strides) = layout(&shape)?;
+        Ok(Self {
+            storage: self.storage.matmul(&other.storage, m, k, n)?,
+            shape,
+            strides,
+        })
+    }
+
+    pub fn __matmul__(&self, other: &Self) -> Result<Self, TensorError> {
+        self.matmul(other)
     }
 
     fn binary(&self, other: &Self, operation: BinaryOp) -> Result<Self, TensorError> {

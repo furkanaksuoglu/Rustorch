@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — Matrix multiplication
+
+- Add native `Tensor::matmul()` and `__matmul__`, and Python `Tensor.matmul()` and `@`, for 1-D and 2-D contiguous CPU float32 tensors with `torch.matmul` shape rules: vector-vector dot product (zero-dimensional result), matrix-vector, vector-matrix and matrix-matrix. Zero-size inner dimensions produce zeros. Zero-dimensional operands and mismatched inner dimensions raise errors like PyTorch. Batched (3-D and higher) operands are rejected with an explicit unsupported error instead of being broadcast.
+- Add native integration tests and 41 official PyTorch 2.9.1 differential checks. 32 comparisons are bit-exact (integer-valued inputs, including a 33x70 by 70x17 product, zero sizes, IEEE-754 propagation and invalid shapes). PyTorch delegates float32 matmul to a platform BLAS whose accumulation order varies by CPU, so random inputs use tolerances derived from the dot-product rounding-error bound; observed differences were 100 to 4,000 times below those bounds.
+- Coverage is scoped to forward CPU float32 1-D and 2-D `Tensor.matmul`. Batched broadcasting, `torch.matmul`, `mm`, `mv`, `dot`, `bmm`, `out=`, other dtypes, devices, noncontiguous layouts, autograd and performance parity with BLAS remain unsupported or unverified. The kernel is a straightforward cache-friendly loop without blocking, SIMD or threading.
+
+## Unreleased — Whole-tensor reductions
+
+- Add native `Tensor::sum()`, `mean()`, `prod()`, `amax()` and `amin()` and the matching Python methods for contiguous CPU float32 tensors. Each returns a zero-dimensional tensor. `sum` and `mean` use float32 pairwise summation, whose error grows with log2(n). Empty tensors give 0 (`sum`), NaN (`mean`) and 1 (`prod`); `amax` and `amin` reject empty input like PyTorch. `amax` and `amin` propagate NaN and order `-0.0` below `+0.0`.
+- Add native integration tests and 75 official PyTorch 2.9.1 differential comparisons. 47 are bit-exact: `amax`/`amin`, small cases, and large order-independent inputs (100,003-element integer sums and overflow-free power-of-two products). PyTorch's float32 `sum`, `mean` and `prod` accumulate in a CPU-dependent vectorized order, so the remaining random cases use per-case tolerances derived from both implementations' rounding-error bounds; observed differences were at most a few units in the last place.
+- Known reference difference, not compared: PyTorch's lane-wise `prod` can overflow or underflow in an intermediate product that a sequential product avoids. For example, `[2, -0.5, 4, -0.25] * 250` gives NaN in PyTorch 2.9.1 (an `inf * 0` lane combination) and the exact `1.0` in Rustorch. Mixed-sign zero ties in `amax`/`amin` are also not compared.
+- Coverage is scoped to whole-tensor, forward CPU float32 reductions. `dim`, `keepdim`, `dtype=`, `torch.sum` and other functional forms, `max()`/`min()` with indices, `nansum`/`nanmean`, `out=`, other dtypes, devices, noncontiguous layouts and autograd remain unsupported or unverified.
+
 ## Unreleased — Tensor elementwise maximum and minimum
 
 - Add native `Tensor::maximum()` and `Tensor::minimum()` and Python `Tensor.maximum()` and `Tensor.minimum()` for tensor-to-tensor CPU float32 inputs through the existing checked broadcast layout and backend dispatch. Both propagate NaN and follow IEEE 754-2019 `maximum`/`minimum` signed-zero ordering (`-0.0 < +0.0`).

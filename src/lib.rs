@@ -206,6 +206,16 @@ impl Tensor {
         })
     }
 
+    /// Return a new contiguous CPU float32 tensor with each element squared.
+    pub fn square(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        Ok(Self {
+            storage: self.storage.square_contiguous()?,
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+        })
+    }
+
     fn binary(&self, other: &Self, operation: BinaryOp) -> Result<Self, TensorError> {
         self.validate()?;
         other.validate()?;
@@ -266,6 +276,16 @@ impl Tensor {
     /// Return the IEEE-754 true quotient of two broadcast-compatible CPU float32 tensors.
     pub fn div(&self, other: &Self) -> Result<Self, TensorError> {
         self.binary(other, BinaryOp::Div)
+    }
+
+    /// Return the NaN-propagating elementwise maximum of two broadcast-compatible tensors.
+    pub fn maximum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Maximum)
+    }
+
+    /// Return the NaN-propagating elementwise minimum of two broadcast-compatible tensors.
+    pub fn minimum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Minimum)
     }
 
     pub fn __add__(&self, other: &Self) -> Result<Self, TensorError> {

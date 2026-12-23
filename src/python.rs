@@ -81,6 +81,11 @@ impl Tensor {
         self.abs()
     }
 
+    #[pyo3(name = "square")]
+    fn py_square(&self) -> Result<Self, TensorError> {
+        self.square()
+    }
+
     #[pyo3(name = "add")]
     fn py_add(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)
@@ -99,6 +104,16 @@ impl Tensor {
     #[pyo3(name = "div")]
     fn py_div(&self, other: &Self) -> Result<Self, TensorError> {
         self.div(other)
+    }
+
+    #[pyo3(name = "maximum")]
+    fn py_maximum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.maximum(other)
+    }
+
+    #[pyo3(name = "minimum")]
+    fn py_minimum(&self, other: &Self) -> Result<Self, TensorError> {
+        self.minimum(other)
     }
 
     #[pyo3(name = "__add__")]

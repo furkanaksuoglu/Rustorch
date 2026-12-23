@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — Tensor elementwise maximum and minimum
+
+- Add native `Tensor::maximum()` and `Tensor::minimum()` and Python `Tensor.maximum()` and `Tensor.minimum()` for tensor-to-tensor CPU float32 inputs through the existing checked broadcast layout and backend dispatch. Both propagate NaN and follow IEEE 754-2019 `maximum`/`minimum` signed-zero ordering (`-0.0 < +0.0`).
+- Add native integration tests and 36 official PyTorch 2.9.1 differential comparisons for scalar, broadcast, zero-size, invalid-shape, NaN, infinity, subnormal and signed-zero inputs with zero tolerance.
+- Known reference difference, not compared: for mixed-sign zero ties (`maximum(-0.0, +0.0)`), PyTorch 2.9.1 CPU returns a sign that depends on tensor length and CPU architecture because its vectorized body and scalar tail disagree. Rustorch always returns `+0.0` for `maximum` and `-0.0` for `minimum`.
+- Coverage is scoped to forward, out-of-place CPU float32 tensor operands. `torch.maximum`, `torch.max`/`min` with two tensors, `fmax`/`fmin`, `clamp`, Python scalar operands, `out=`, other dtypes, devices, noncontiguous layouts and autograd remain unsupported or unverified. NaN payload and sign parity are unverified.
+
+## Unreleased — Tensor square
+
+- Add checked native `Tensor::square()` and Python `Tensor.square()` for contiguous CPU float32 tensors through backend dispatch, computing `x * x` with independent storage and preserved shape, strides and device.
+- Add native integration tests and 13 official PyTorch 2.9.1 differential comparisons for scalar, zero-size, multidimensional, signed-zero, overflow, underflow, subnormal and IEEE-754 inputs with zero tolerance. Coverage is scoped to forward, out-of-place CPU float32 `Tensor.square`. `torch.square`, `square_`, `out=`, other dtypes and integer promotion, devices, noncontiguous layouts and autograd remain unsupported or unverified.
+
 ## Unreleased — Tensor absolute value
 
 - Add checked native `Tensor::abs()` and Python `Tensor.abs()` for contiguous CPU float32 tensors through backend dispatch. The result has independent storage, preserves shape, strides and device, maps negative zero to positive zero and infinities to positive infinity, and propagates NaNs.

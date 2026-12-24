@@ -16,6 +16,11 @@
 - Known difference: PyTorch returns `transpose`, `permute`, `t()` and `.T` as strided views sharing storage. Rustorch storage is contiguous-only, so these return a contiguous copy with the same values, shape and dtype; for example, `t()` of a 2×3 tensor has strides `[2, 1]` where PyTorch's view has `(1, 3)`. Without in-place operations the copy is not observable except through `strides`. Strided views are future work.
 - Add native integration tests and 272 official PyTorch 2.9.1 checks, all passing. They cover every dtype × 68 operation/shape/argument cases, including errors and zero-size and zero-dimensional tensors. The reordering operations are compared against a fresh contiguous clone (`.contiguous()` keeps view strides for empty tensors).
 - Not supported: `view` on non-contiguous storage (there is none yet), `reshape` with `torch.Size`, named dimensions, `movedim`/`swapaxes` aliases, `mT`/`H`, and autograd.
+## Unreleased — Compressed CI test evidence
+
+- `scripts/ci/evidence.py` uploads the sanitized JUnit report as `pytest.xml.gz` instead of an uncompressed `pytest.xml`. The approved 1 MiB upload bound now applies to the two compressed files together. The uncompressed report keeps the existing 16 MiB artifact bound.
+- With 2,677 tests, the JUnit evidence shrinks from 313 KB to 13 KB, and the whole upload from 740 KB to 448 KB. Before this change, the bound would have been reached at roughly 3,600 tests.
+- The autonomous publication gate (`GithubClient._verify_test_artifact`) reads `pytest.xml.gz` through its bounded decompression helper. It still accepts the previous `pytest.xml` layout from earlier runs. Tests cover both layouts, and the existing tampered-evidence tests still pass.
 
 ## Unreleased — Reductions along dimensions
 

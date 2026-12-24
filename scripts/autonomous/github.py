@@ -282,8 +282,10 @@ class GithubClient:
             if metadata and (metadata.get("id")!=run_id or metadata.get("head_sha")!=candidate):
                 raise RepositoryBlocked("GitHub artifact belongs to a different workflow revision")
             files=self._artifact_files(raw)
-            expected={"audit.json"} if expected_artifacts[name]=="verification-inventory" else {"summary.json","pytest.xml","parity.jsonl.gz"}
-            if not failed and set(files)!=expected:
+            # CI compresses JUnit as pytest.xml.gz; runs before that change uploaded pytest.xml.
+            expected=([{"audit.json"}] if expected_artifacts[name]=="verification-inventory" else
+                      [{"summary.json",junit,"parity.jsonl.gz"} for junit in ("pytest.xml.gz","pytest.xml")])
+            if not failed and set(files) not in expected:
                 raise RepositoryBlocked(f"Required CI artifact contents differ: {name}")
             if expected_artifacts[name]=="verification-inventory" and not failed:
                 audit=json.loads(files["audit.json"])
@@ -342,7 +344,8 @@ class GithubClient:
             path=Path(directory)/"junit.xml"
             # JUnit from the CI packaging gate is already sanitized; redact again before persistence.
             from .telemetry import Redactor
-            path.write_text(Redactor().text(files["pytest.xml"].decode("utf-8")),encoding="utf-8")
+            junit=cls._gunzip(files["pytest.xml.gz"]) if "pytest.xml.gz" in files else files["pytest.xml"]
+            path.write_text(Redactor().text(junit.decode("utf-8")),encoding="utf-8")
             tests=junit_summary(path)
         rows=[json.loads(line) for line in cls._gunzip(files["parity.jsonl.gz"]).splitlines()]
         exact=sum(row.get("status")=="PASS" for row in rows)

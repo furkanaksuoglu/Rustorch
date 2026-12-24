@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Reliable process-group cleanup on macOS
+
+- Fix a race when a timed-out or cancelled command is killed on macOS. If its last process had exited but was not yet reaped, `killpg` returned "Operation not permitted" and the command was recorded as `SPAWN_ERROR` instead of `TIMEOUT` or `CANCELLED`. The scheduler now waits up to one second for the group to disappear. A permission error that lasts longer is still reported.
+
 ## Unreleased — cat and stack
 
 - Add `rustorch.cat(tensors, dim=0)` and `rustorch.stack(tensors, dim=0)` for a list or tuple of tensors of any dtype. In Rust: `Tensor::cat` and `Tensor::stack`.

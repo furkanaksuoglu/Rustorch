@@ -519,6 +519,100 @@ impl Tensor {
         })
     }
 
+    /// Join tensors along the existing dimension `dim`, promoting them to one dtype.
+    /// Like PyTorch, tensors of shape `[0]` are skipped but still count for the dtype.
+    pub fn cat(tensors: &[&Self], dim: isize) -> Result<Self, TensorError> {
+        if tensors.is_empty() {
+            return Err(TensorError(
+                "torch.cat(): expected a non-empty list of Tensors".into(),
+            ));
+        }
+        for (position, tensor) in tensors.iter().enumerate() {
+            tensor.validate()?;
+            if tensor.ndim() == 0 {
+                return Err(TensorError(format!(
+                    "zero-dimensional tensor (at position {position}) cannot be concatenated"
+                )));
+            }
+        }
+        let mut kept = tensors
+            .iter()
+            .enumerate()
+            .filter(|(_, tensor)| tensor.shape != [0]);
+        let Some((_, first)) = kept.next() else {
+            // PyTorch ignores `dim`, even out of range, when every tensor is skipped.
+            return Self::concat(tensors, vec![0], 0);
+        };
+        let dim = wrap_dim(dim, first.ndim())?;
+        let mut shape = first.shape.clone();
+        for (position, tensor) in kept {
+            if tensor.ndim() != first.ndim() {
+                return Err(TensorError(format!(
+                    "Tensors must have same number of dimensions: got {} and {}",
+                    first.ndim(),
+                    tensor.ndim()
+                )));
+            }
+            for (axis, (&expected, &size)) in first.shape.iter().zip(&tensor.shape).enumerate() {
+                if axis != dim && expected != size {
+                    return Err(TensorError(format!(
+                        "Sizes of tensors must match except in dimension {dim}. Expected size \
+                         {expected} but got size {size} for tensor number {position} in the list."
+                    )));
+                }
+            }
+            shape[dim] = shape[dim]
+                .checked_add(tensor.shape[dim])
+                .ok_or_else(|| TensorError("Tensor storage size overflows".into()))?;
+        }
+        Self::concat(tensors, shape, dim)
+    }
+
+    /// Join equally sized tensors along a new dimension `dim`, promoting them to one dtype.
+    pub fn stack(tensors: &[&Self], dim: isize) -> Result<Self, TensorError> {
+        let Some(first) = tensors.first() else {
+            return Err(TensorError("stack expects a non-empty TensorList".into()));
+        };
+        let dim = wrap_dim(dim, first.ndim() + 1)?;
+        for (position, tensor) in tensors.iter().enumerate() {
+            tensor.validate()?;
+            if tensor.shape != first.shape {
+                return Err(TensorError(format!(
+                    "stack expects each tensor to be equal size, but got {:?} at entry 0 and \
+                     {:?} at entry {position}",
+                    first.shape, tensor.shape
+                )));
+            }
+        }
+        let mut shape = first.shape.clone();
+        shape.insert(dim, tensors.len());
+        Self::concat(tensors, shape, dim)
+    }
+
+    /// Fill `shape`, already checked by `cat` or `stack`, by joining `tensors` along `dim`.
+    fn concat(tensors: &[&Self], shape: Vec<usize>, dim: usize) -> Result<Self, TensorError> {
+        let dtype = result_type_many(tensors);
+        let (len, strides) = layout(&shape)?;
+        // An empty result copies nothing, however large its other dimensions are.
+        let outer = if len == 0 {
+            0
+        } else {
+            shape[..dim].iter().product()
+        };
+        let parts = tensors
+            .iter()
+            .map(|tensor| {
+                let block = tensor.numel().checked_div(outer).unwrap_or(0);
+                Ok((tensor.storage_as(dtype)?, block))
+            })
+            .collect::<Result<Vec<_>, TensorError>>()?;
+        Ok(Self {
+            storage: Storage::concat(&parts, dtype, outer, len)?,
+            shape,
+            strides,
+        })
+    }
+
     /// `clamp(min, max)` with tensor bounds: NaN bounds propagate, ties keep the input,
     /// and when `min > max` every element becomes `max`, as in PyTorch.
     pub fn clamp(&self, min: Option<&Self>, max: Option<&Self>) -> Result<Self, TensorError> {

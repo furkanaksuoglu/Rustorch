@@ -176,6 +176,24 @@ def _private_file(path):
                              getattr(os, "O_NOFOLLOW", 0), 0o600), "wb")
 
 
+def _signal_group(process, number, patience=1.0):
+    """Signal a POSIX process group; return False when the group no longer exists."""
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            os.killpg(process.pid, number)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # macOS reports EPERM while only exited, unreaped members remain. Reap ours and
+            # wait for the group to vanish; a member that outlasts this is a real error.
+            process.poll()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def _kill_group(process, job=None):
     if os.name == "nt":
         if job is not None:
@@ -204,18 +222,13 @@ def _kill_group(process, job=None):
         if process.poll() is None:
             process.kill()
         return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    if not _signal_group(process, signal.SIGTERM):
         return
     try:
         process.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
         pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    _signal_group(process, signal.SIGKILL)
 
 
 def process_group_alive(pid):

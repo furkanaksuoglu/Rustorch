@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — Reductions and matmul for every dtype
+
+- `sum`, `mean`, `prod`, `amax`, `amin` and `matmul` now accept bool, int64, float32 and float64 tensors. Every operation in Rustorch now supports every implemented dtype.
+- Per-dtype rules, following PyTorch:
+  - `sum`/`prod` of bool or int64 return int64 and wrap on overflow; wrapping addition and multiplication are order-independent, so these results are exact.
+  - `mean` of bool or int64 raises PyTorch's "could not infer output dtype" error.
+  - `amax`/`amin` keep the input dtype; for bool they are logical OR/AND.
+  - Float64 uses the same pairwise summation as float32.
+- `matmul`:
+  - Operands must share a dtype, as in PyTorch; there is no promotion.
+  - Int64 products wrap on overflow.
+  - Bool raises PyTorch's "not implemented for 'Bool'" error, except that `dot` (1-D · 1-D) always raises and empty products return all-false.
+- Reductions and `matmul` share the generic per-dtype arithmetic used by elementwise operations; the float32-only accessor and its error are removed.
+- Add native integration tests and 219 official PyTorch 2.9.1 checks, all passing:
+  - Reductions over bool, int64 and float64, including empty and zero-dimensional inputs, int64 wrap-around, a 100,003-element int64 sum, IEEE-754 special values and float64 overflow.
+  - `matmul` for every dtype and shape form, including the bool empty-product rules.
+  - All 12 mixed-dtype pairs, which raise errors.
+- Float64 `sum`, `mean`, `prod` and random `matmul` use the float32 suites' rounding-error bounds with float64's unit roundoff. Order-independent inputs are compared bit-exactly.
+- Python's `NotImplementedError` from PyTorch maps to Rustorch's `ValueError`, like other errors.
+- `dim`/`keepdim`, `dtype=` accumulation, batched `matmul` and other dtypes remain unsupported.
+
 ## Unreleased — Elementwise operations for every dtype
 
 - `add`, `sub`, `mul`, `div`, `maximum`, `minimum` and their operators, plus `neg`, `abs` and `square`, now work on bool, int64, float32 and float64 tensors.

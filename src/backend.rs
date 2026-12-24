@@ -212,12 +212,6 @@ pub(super) enum Storage {
     Cpu(CpuData),
 }
 
-fn unsupported(dtype: DType) -> TensorError {
-    TensorError(format!(
-        "This operation currently supports only float32 tensors, got {dtype}"
-    ))
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum BinaryOp {
     Add,
@@ -254,6 +248,10 @@ pub(super) enum UnaryOp {
 /// computes true division in floating point before reaching these kernels,
 /// as PyTorch does; those combinations are therefore unreachable here.
 pub(super) trait Arith: Element {
+    const ZERO: Self;
+    const ONE: Self;
+    /// Divide by an element count (the last step of `mean`); floating point only.
+    fn div_len(self, len: usize) -> Self;
     fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
     fn mul(self, other: Self) -> Self;
@@ -266,6 +264,11 @@ pub(super) trait Arith: Element {
 
 /// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
 impl Arith for bool {
+    const ZERO: Self = false;
+    const ONE: Self = true;
+    fn div_len(self, _: usize) -> Self {
+        unreachable!("mean of bool is rejected by Tensor")
+    }
     fn add(self, other: Self) -> Self {
         self | other
     }
@@ -294,6 +297,11 @@ impl Arith for bool {
 
 /// Int64 arithmetic wraps on overflow, like PyTorch's two's-complement kernels.
 impl Arith for i64 {
+    const ZERO: Self = 0;
+    const ONE: Self = 1;
+    fn div_len(self, _: usize) -> Self {
+        unreachable!("mean of int64 is rejected by Tensor")
+    }
     fn add(self, other: Self) -> Self {
         self.wrapping_add(other)
     }
@@ -323,6 +331,11 @@ impl Arith for i64 {
 macro_rules! float_arith {
     ($($type:ty),*) => {$(
         impl Arith for $type {
+            const ZERO: Self = 0.0;
+            const ONE: Self = 1.0;
+            fn div_len(self, len: usize) -> Self {
+                self / len as $type
+            }
             fn add(self, other: Self) -> Self {
                 self + other
             }
@@ -376,7 +389,7 @@ macro_rules! float_arith {
 
 float_arith!(f32, f64);
 
-/// Whole-tensor reductions producing one float32 value.
+/// Whole-tensor reductions producing one value of the input dtype.
 #[derive(Clone, Copy)]
 pub(super) enum ReduceOp {
     Sum,
@@ -387,14 +400,14 @@ pub(super) enum ReduceOp {
 }
 
 impl ReduceOp {
-    fn apply(self, values: &[f32]) -> Result<f32, TensorError> {
+    fn apply<T: Arith>(self, values: &[T]) -> Result<T, TensorError> {
         Ok(match self {
             Self::Sum => pairwise_sum(values),
             // 0 / 0 yields NaN for an empty tensor, as in PyTorch.
-            Self::Mean => pairwise_sum(values) / values.len() as f32,
-            Self::Prod => values.iter().product(),
+            Self::Mean => pairwise_sum(values).div_len(values.len()),
+            Self::Prod => values.iter().fold(T::ONE, |acc, &value| acc.mul(value)),
             Self::Amax | Self::Amin => {
-                let (name, fold): (_, fn(f32, f32) -> f32) = match self {
+                let (name, fold): (_, fn(T, T) -> T) = match self {
                     Self::Amax => ("amax", Arith::maximum),
                     _ => ("amin", Arith::minimum),
                 };
@@ -409,15 +422,49 @@ impl ReduceOp {
     }
 }
 
-/// Float32 pairwise summation: error grows with log2(n) rather than n.
-fn pairwise_sum(values: &[f32]) -> f32 {
+/// Pairwise summation: floating-point error grows with log2(n) rather than n.
+/// Wrapping int64 addition is associative, so the order does not matter there.
+fn pairwise_sum<T: Arith>(values: &[T]) -> T {
     if values.len() <= 8 {
         // Starting from +0.0 makes an all-negative-zero sum +0.0, as in PyTorch.
-        values.iter().fold(0.0, |acc, &value| acc + value)
+        values.iter().fold(T::ZERO, |acc, &value| acc.add(value))
     } else {
         let (left, right) = values.split_at(values.len() / 2);
-        pairwise_sum(left) + pairwise_sum(right)
+        pairwise_sum(left).add(pairwise_sum(right))
     }
+}
+
+/// Multiply row-major `m x k` and `k x n` matrices into a new `m x n` matrix.
+fn matmul_values<T: Arith>(
+    left: &[T],
+    right: &[T],
+    (m, k, n): (usize, usize, usize),
+) -> Result<Vec<T>, TensorError> {
+    // Accumulating from +0.0 matches PyTorch's sign for zero results.
+    let mut output = reserve_zeroed::<T>(m * n)?;
+    if n > 0 {
+        // i-p-j order streams contiguous rows of both `right` and `output`.
+        for (row, left_row) in output.chunks_exact_mut(n).zip(left.chunks_exact(k.max(1))) {
+            for (&scale, right_row) in left_row.iter().take(k).zip(right.chunks_exact(n)) {
+                for (out, &value) in row.iter_mut().zip(right_row) {
+                    *out = out.add(scale.mul(value));
+                }
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// Map a storage to a new storage of the same dtype with a generic kernel.
+macro_rules! keep_dtype {
+    ($storage:expr, $values:ident => $body:expr) => {
+        match $storage {
+            Storage::Cpu(CpuData::Bool($values)) => Storage::Cpu(CpuData::Bool($body)),
+            Storage::Cpu(CpuData::Int64($values)) => Storage::Cpu(CpuData::Int64($body)),
+            Storage::Cpu(CpuData::Float32($values)) => Storage::Cpu(CpuData::Float32($body)),
+            Storage::Cpu(CpuData::Float64($values)) => Storage::Cpu(CpuData::Float64($body)),
+        }
+    };
 }
 
 pub(super) struct BroadcastLayout<'a> {
@@ -604,55 +651,17 @@ impl Storage {
         }
     }
 
-    // shortcut: kernels below are float32-only; extend them per dtype with promotion.
-    fn f32(&self) -> Result<&[f32], TensorError> {
-        match self {
-            Self::Cpu(CpuData::Float32(values)) => Ok(values),
-            Self::Cpu(data) => Err(unsupported(data.dtype())),
-        }
-    }
-
-    fn cpu_f32(data: Vec<f32>) -> Self {
-        Self::Cpu(CpuData::Float32(data))
-    }
-
     pub fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
-        Ok(match self {
-            Self::Cpu(CpuData::Bool(input)) => {
-                Self::Cpu(CpuData::Bool(unary_values(input, operation)?))
-            }
-            Self::Cpu(CpuData::Int64(input)) => {
-                Self::Cpu(CpuData::Int64(unary_values(input, operation)?))
-            }
-            Self::Cpu(CpuData::Float32(input)) => {
-                Self::Cpu(CpuData::Float32(unary_values(input, operation)?))
-            }
-            Self::Cpu(CpuData::Float64(input)) => {
-                Self::Cpu(CpuData::Float64(unary_values(input, operation)?))
-            }
-        })
+        Ok(keep_dtype!(self, input => unary_values(input, operation)?))
     }
 
     pub fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
-        Ok(Self::cpu_f32(vec![operation.apply(self.f32()?)?]))
+        Ok(keep_dtype!(self, input => vec![operation.apply(input)?]))
     }
 
-    /// Multiply row-major `m x k` and `k x n` matrices into a new `m x n` matrix.
+    /// Multiply row-major `m x k` and `k x n` matrices of the same dtype.
     pub fn matmul(&self, other: &Self, m: usize, k: usize, n: usize) -> Result<Self, TensorError> {
-        let (left, right) = (self.f32()?, other.f32()?);
-        // Accumulating from +0.0 matches PyTorch's sign for zero results.
-        let mut output = reserve_zeroed::<f32>(m * n)?;
-        if n > 0 {
-            // i-p-j order streams contiguous rows of both `right` and `output`.
-            for (row, left_row) in output.chunks_exact_mut(n).zip(left.chunks_exact(k.max(1))) {
-                for (&scale, right_row) in left_row.iter().take(k).zip(right.chunks_exact(n)) {
-                    for (out, &value) in row.iter_mut().zip(right_row) {
-                        *out += scale * value;
-                    }
-                }
-            }
-        }
-        Ok(Self::cpu_f32(output))
+        same_dtype!(self, other, (left, right) => matmul_values(left, right, (m, k, n))?)
     }
 
     pub fn binary_contiguous(

@@ -627,7 +627,8 @@ pub(super) struct BroadcastLayout<'a> {
     pub len: usize,
 }
 
-fn reserve<T>(len: usize) -> Result<Vec<T>, TensorError> {
+/// An empty vector with room for `len` elements, or an error instead of an abort.
+pub(super) fn reserve<T>(len: usize) -> Result<Vec<T>, TensorError> {
     let mut data = Vec::new();
     data.try_reserve_exact(len)
         .map_err(|error| TensorError(format!("Cannot allocate tensor storage: {error}")))?;
@@ -923,6 +924,29 @@ impl Storage {
             output.extend(offsets.iter().map(|&offset| input[offset]));
             output
         }))
+    }
+
+    /// Write the elements of `values` at `value_offsets`, repeating them, to `offsets` in order.
+    pub fn scatter(
+        &mut self,
+        offsets: &[usize],
+        values: &Self,
+        value_offsets: &[usize],
+    ) -> Result<(), TensorError> {
+        fn write<T: Copy>(output: &mut [T], offsets: &[usize], values: &[T], from: &[usize]) {
+            for (&offset, &source) in offsets.iter().zip(from.iter().cycle()) {
+                output[offset] = values[source];
+            }
+        }
+        let (Self::Cpu(output), Self::Cpu(values)) = (self, values);
+        match (output, values) {
+            (CpuData::Bool(o), CpuData::Bool(v)) => write(o, offsets, v, value_offsets),
+            (CpuData::Int64(o), CpuData::Int64(v)) => write(o, offsets, v, value_offsets),
+            (CpuData::Float32(o), CpuData::Float32(v)) => write(o, offsets, v, value_offsets),
+            (CpuData::Float64(o), CpuData::Float64(v)) => write(o, offsets, v, value_offsets),
+            _ => return Err(TensorError("Assigned values must share a dtype".into())),
+        }
+        Ok(())
     }
 
     /// Reduce, for each output base offset, the elements at `base + offset`.

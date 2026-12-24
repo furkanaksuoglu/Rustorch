@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 mod backend;
-use backend::{BinaryOp, BroadcastLayout, ReduceOp, Storage, UnaryOp};
+use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 
 #[cfg(feature = "python")]
@@ -91,15 +91,28 @@ fn wrap_dim(dim: isize, bound: usize) -> Result<usize, TensorError> {
 }
 
 /// Flat storage offsets of every coordinate over `axes` (size, stride), in row-major order.
-fn axis_offsets(axes: &[(usize, usize)]) -> Vec<usize> {
+fn axis_offsets(axes: &[(usize, usize)]) -> Result<Vec<usize>, TensorError> {
     let mut offsets = vec![0];
     for &(size, stride) in axes {
-        offsets = offsets
-            .iter()
-            .flat_map(|&base| (0..size).map(move |index| base + index * stride))
-            .collect();
+        let mut next = reserve(offsets.len().saturating_mul(size))?;
+        for base in offsets {
+            next.extend((0..size).map(|index| base + index * stride));
+        }
+        offsets = next;
     }
-    offsets
+    Ok(offsets)
+}
+
+/// Strides that broadcast a tensor of `shape` and `strides` to `rank` dimensions.
+fn broadcast_strides(shape: &[usize], strides: &[usize], rank: usize) -> Vec<usize> {
+    let mut aligned = vec![0; rank - shape.len()];
+    aligned.extend(
+        shape
+            .iter()
+            .zip(strides)
+            .map(|(&dimension, &stride)| if dimension == 1 { 0 } else { stride }),
+    );
+    aligned
 }
 
 /// The C++ scalar type name PyTorch uses in kernel error messages.
@@ -176,14 +189,22 @@ fn scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorError> {
     .to(dtype)
 }
 
-/// `scalar_tensor` for `where` and `clamp`, which reject numbers beyond float32's range
-/// (arithmetic rounds them to infinity instead).
+/// `scalar_tensor` for `where`, `clamp` and assignment, which reject numbers beyond the
+/// dtype's range (arithmetic rounds them to infinity instead).
 fn checked_scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorError> {
-    if let (Scalar::Float(value), DType::Float32) = (scalar, dtype) {
-        if value.is_finite() && value.abs() > f64::from(f32::MAX) {
-            return Err(TensorError(
-                "value cannot be converted to type float without overflow".into(),
-            ));
+    if let Scalar::Float(value) = scalar {
+        let (overflows, name) = match dtype {
+            DType::Float32 => (
+                value.is_finite() && value.abs() > f64::from(f32::MAX),
+                "float",
+            ),
+            DType::Int64 => (value.is_nan() || value.abs() > i64::MAX as f64, "int64_t"),
+            _ => (false, ""),
+        };
+        if overflows {
+            return Err(TensorError(format!(
+                "value cannot be converted to type {name} without overflow"
+            )));
         }
     }
     scalar_tensor(scalar, dtype)
@@ -219,9 +240,9 @@ impl From<f64> for Scalar {
     }
 }
 
-/// One item of a basic index, like the items of Python's `t[...]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TensorIndex {
+/// One item of an index, like the items of Python's `t[...]`.
+#[derive(Clone, Copy, Debug)]
+pub enum TensorIndex<'a> {
     /// An integer: selects one position and removes the dimension; negative counts from the end.
     Select(isize),
     /// `start:stop:step` with Python's clamping; `step` must be positive.
@@ -236,6 +257,34 @@ pub enum TensorIndex {
     Bool(bool),
     /// `...`: as many full slices as the other items leave.
     Ellipsis,
+    /// An int64 tensor of positions in one dimension, or a bool mask over as many
+    /// dimensions as it has. Several of these broadcast together.
+    Tensor(&'a Tensor),
+}
+
+/// How an assignment treats a value whose dtype differs from the destination's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueRule {
+    /// Basic indexing converts the value.
+    Convert,
+    /// A single mask converts a one-element value, if it is in range.
+    Mask,
+    /// Other index tensors reject it.
+    Match,
+}
+
+/// The elements an index selects: their storage offsets in row-major order of `shape`.
+struct IndexTarget {
+    offsets: Vec<usize>,
+    shape: Vec<usize>,
+    rule: ValueRule,
+}
+
+/// One index tensor while an index is resolved: positions along the view dimension `dim`.
+struct IndexPositions<'a> {
+    dim: usize,
+    positions: Cow<'a, [i64]>,
+    shape: Vec<usize>,
 }
 
 /// Python's slice clamping for a positive step: the first position and the length.
@@ -781,8 +830,8 @@ impl Tensor {
             // usize per element); add a strided fast path if large reductions matter.
             input.reduce_gathered(
                 operation,
-                &axis_offsets(&axes(true)),
-                &axis_offsets(&axes(false)),
+                &axis_offsets(&axes(true))?,
+                &axis_offsets(&axes(false))?,
             )?
         };
         Ok(Self {
@@ -968,18 +1017,153 @@ impl Tensor {
         self.with_shape(shape)
     }
 
-    /// Basic indexing, like Python's `t[1, :, None, ...]`: integers, slices, new axes,
-    /// bools and one ellipsis. The result is a contiguous copy; PyTorch returns a view.
-    pub fn index(&self, indices: &[TensorIndex]) -> Result<Self, TensorError> {
+    /// Indexing, like Python's `t[1, :, None, ...]`, `t[mask]` or `t[:, [0, 2]]`.
+    /// The result is a contiguous copy; PyTorch returns a view for basic indexing.
+    pub fn index(&self, indices: &[TensorIndex<'_>]) -> Result<Self, TensorError> {
+        let target = self.resolve_index(indices)?;
+        let (_, strides) = layout(&target.shape)?;
+        Ok(Self {
+            storage: self.storage.gather(&target.offsets)?,
+            shape: target.shape,
+            strides,
+        })
+    }
+
+    /// Boolean-mask indexing, like `t[mask]`: `mask` covers the leading dimensions and
+    /// the result stacks the selected sub-tensors along a new first dimension.
+    pub fn index_mask(&self, mask: &Self) -> Result<Self, TensorError> {
+        if mask.dtype() != DType::Bool {
+            return Err(TensorError(format!(
+                "index_mask expects a bool mask, got {}",
+                mask.dtype()
+            )));
+        }
+        self.index(&[TensorIndex::Tensor(mask)])
+    }
+
+    /// Indexed assignment, like Python's `t[indices] = value`, broadcasting `value`.
+    /// If an index tensor repeats a position, the last value wins.
+    pub fn set_index(
+        &mut self,
+        indices: &[TensorIndex<'_>],
+        value: &Self,
+    ) -> Result<(), TensorError> {
+        let target = self.resolve_index(indices)?;
+        self.assign(&target, value)
+    }
+
+    /// Indexed assignment of a plain number, like Python's `t[indices] = 5`.
+    pub fn set_index_scalar(
+        &mut self,
+        indices: &[TensorIndex<'_>],
+        value: impl Into<Scalar>,
+    ) -> Result<(), TensorError> {
+        let value = checked_scalar_tensor(value.into(), self.dtype())?;
+        self.set_index(indices, &value)
+    }
+
+    /// Write `value` to the elements of `target`; nothing is written if this fails.
+    fn assign(&mut self, target: &IndexTarget, value: &Self) -> Result<(), TensorError> {
+        value.validate()?;
+        // PyTorch ignores the leading size-1 dimensions of a value.
+        let extra = value.shape.iter().take_while(|&&size| size == 1).count();
+        let shape = &value.shape[extra..];
+        let covered = target.shape.len().checked_sub(shape.len());
+        let Some(covered) = covered.filter(|&covered| {
+            shape
+                .iter()
+                .zip(&target.shape[covered..])
+                .all(|(&size, &wanted)| size == 1 || size == wanted)
+        }) else {
+            return Err(TensorError(format!(
+                "shape mismatch: value tensor of shape {:?} cannot be broadcast to indexing \
+                 result of shape {:?}",
+                value.shape, target.shape
+            )));
+        };
+        let dtype = self.dtype();
+        let storage = match value.one_scalar() {
+            Some(scalar) if target.rule == ValueRule::Mask => {
+                Cow::Owned(checked_scalar_tensor(scalar, dtype)?.storage)
+            }
+            _ if target.rule != ValueRule::Convert && value.dtype() != dtype => {
+                return Err(TensorError(format!(
+                    "Index put requires the source and destination dtypes match, got {} for \
+                     the destination and {} for the source.",
+                    torch_type_name(dtype),
+                    torch_type_name(value.dtype())
+                )))
+            }
+            _ => value.storage_as(dtype)?,
+        };
+        // Offsets for the dimensions the value has; they repeat over the ones before.
+        let strides = broadcast_strides(shape, &value.strides[extra..], shape.len());
+        let axes: Vec<_> = target.shape[covered..]
+            .iter()
+            .copied()
+            .zip(strides)
+            .collect();
+        if !target.offsets.is_empty() {
+            self.storage
+                .scatter(&target.offsets, &storage, &axis_offsets(&axes)?)?;
+        }
+        Ok(())
+    }
+
+    /// The value of a one-element tensor.
+    fn one_scalar(&self) -> Option<Scalar> {
+        if let Some(&[value]) = self.cpu_values::<bool>() {
+            Some(Scalar::Bool(value))
+        } else if let Some(&[value]) = self.cpu_values::<i64>() {
+            Some(Scalar::Int(value))
+        } else if let Some(&[value]) = self.cpu_values::<f32>() {
+            Some(Scalar::Float(value.into()))
+        } else if let Some(&[value]) = self.cpu_values::<f64>() {
+            Some(Scalar::Float(value))
+        } else {
+            None
+        }
+    }
+
+    /// Find the elements an index selects, following PyTorch: basic items first build a
+    /// view, then the index tensors broadcast together and select from that view.
+    fn resolve_index(&self, indices: &[TensorIndex<'_>]) -> Result<IndexTarget, TensorError> {
         self.validate()?;
+        // A zero-dimensional int64 tensor is a plain integer.
+        let mut items = Vec::with_capacity(indices.len());
+        for index in indices {
+            items.push(match *index {
+                TensorIndex::Tensor(tensor) => {
+                    tensor.validate()?;
+                    match (tensor.dtype(), tensor.one_scalar()) {
+                        (DType::Int64, Some(Scalar::Int(position))) if tensor.ndim() == 0 => {
+                            TensorIndex::Select(position as isize)
+                        }
+                        (DType::Bool | DType::Int64, _) => *index,
+                        _ => {
+                            return Err(TensorError(
+                                "tensors used as indices must be long, int, byte or bool tensors"
+                                    .into(),
+                            ))
+                        }
+                    }
+                }
+                other => other,
+            });
+        }
         let rank = self.ndim();
-        let consuming = indices
+        let consuming: usize = items
             .iter()
-            .filter(|index| matches!(index, TensorIndex::Select(_) | TensorIndex::Slice { .. }))
-            .count();
-        if indices
+            .map(|index| match index {
+                TensorIndex::Select(_) | TensorIndex::Slice { .. } => 1,
+                TensorIndex::Tensor(tensor) if tensor.dtype() == DType::Bool => tensor.ndim(),
+                TensorIndex::Tensor(_) => 1,
+                TensorIndex::NewAxis | TensorIndex::Bool(_) | TensorIndex::Ellipsis => 0,
+            })
+            .sum();
+        if items
             .iter()
-            .filter(|index| **index == TensorIndex::Ellipsis)
+            .filter(|index| matches!(index, TensorIndex::Ellipsis))
             .count()
             > 1
         {
@@ -989,7 +1173,7 @@ impl Tensor {
             ));
         }
         if rank == 0 {
-            match indices
+            match items
                 .iter()
                 .find(|index| matches!(index, TensorIndex::Select(_) | TensorIndex::Slice { .. }))
             {
@@ -1013,8 +1197,9 @@ impl Tensor {
                 "too many indices for tensor of dimension {rank}"
             )));
         }
-        let (mut dim, mut base, mut axes) = (0, 0, Vec::with_capacity(rank + indices.len()));
-        for index in indices {
+        let (mut dim, mut base, mut axes) = (0, 0, Vec::with_capacity(rank + items.len()));
+        let mut selectors: Vec<IndexPositions<'_>> = Vec::new();
+        for index in &items {
             match *index {
                 TensorIndex::Select(position) => {
                     let size = self.shape[dim];
@@ -1050,7 +1235,56 @@ impl Tensor {
                     dim += 1;
                 }
                 TensorIndex::NewAxis => axes.push((1, 0)),
-                TensorIndex::Bool(keep) => axes.push((usize::from(keep), 0)),
+                TensorIndex::Bool(keep) => {
+                    // A bool selects from a new size-1 dimension.
+                    let positions = if keep { vec![0] } else { Vec::new() };
+                    selectors.push(IndexPositions {
+                        dim: axes.len(),
+                        shape: vec![positions.len()],
+                        positions: positions.into(),
+                    });
+                    axes.push((1, 0));
+                }
+                TensorIndex::Tensor(tensor) => {
+                    if let Some(flags) = tensor.cpu_values::<bool>() {
+                        let covered = &self.shape[dim..dim + tensor.ndim()];
+                        if let Some(axis) =
+                            (0..tensor.ndim()).find(|&axis| tensor.shape[axis] != covered[axis])
+                        {
+                            return Err(TensorError(format!(
+                                "The shape of the mask {:?} at index {axis} does not match the \
+                                 shape of the indexed tensor {:?} at index {}",
+                                tensor.shape,
+                                self.shape,
+                                dim + axis
+                            )));
+                        }
+                        // The covered dimensions are contiguous, so they act as one.
+                        let positions: Vec<i64> = (0..)
+                            .zip(flags)
+                            .filter_map(|(position, &keep)| keep.then_some(position))
+                            .collect();
+                        selectors.push(IndexPositions {
+                            dim: axes.len(),
+                            shape: vec![positions.len()],
+                            positions: positions.into(),
+                        });
+                        let stride = match tensor.ndim() {
+                            0 => 0,
+                            covered => self.strides[dim + covered - 1],
+                        };
+                        axes.push((flags.len(), stride));
+                        dim += tensor.ndim();
+                    } else if let Some(positions) = tensor.cpu_values::<i64>() {
+                        selectors.push(IndexPositions {
+                            dim: axes.len(),
+                            shape: tensor.shape.clone(),
+                            positions: positions.into(),
+                        });
+                        axes.push((self.shape[dim], self.strides[dim]));
+                        dim += 1;
+                    }
+                }
                 TensorIndex::Ellipsis => {
                     let skipped = rank - consuming;
                     axes.extend((dim..dim + skipped).map(|d| (self.shape[d], self.strides[d])));
@@ -1059,61 +1293,119 @@ impl Tensor {
             }
         }
         axes.extend((dim..rank).map(|d| (self.shape[d], self.strides[d])));
-        let shape: Vec<usize> = axes.iter().map(|&(size, _)| size).collect();
-        let offsets: Vec<usize> = if shape.contains(&0) {
-            Vec::new() // Skip building offsets for the dims before an empty one.
-        } else {
-            axis_offsets(&axes)
-                .into_iter()
-                .map(|offset| base + offset)
-                .collect()
+        let rule = match &selectors[..] {
+            [] => ValueRule::Convert,
+            [_] if items.iter().any(|index| {
+                matches!(index, TensorIndex::Tensor(mask)
+                    if mask.dtype() == DType::Bool && mask.ndim() > 0)
+            }) =>
+            {
+                ValueRule::Mask
+            }
+            _ => ValueRule::Match,
         };
-        let (_, strides) = layout(&shape)?;
-        Ok(Self {
-            storage: self.storage.gather(&offsets)?,
-            shape,
-            strides,
-        })
-    }
 
-    /// Boolean-mask indexing, like `t[mask]`: `mask` covers the leading dimensions and
-    /// the result stacks the selected sub-tensors along a new first dimension.
-    pub fn index_mask(&self, mask: &Self) -> Result<Self, TensorError> {
-        self.validate()?;
-        mask.validate()?;
-        let flags = mask.cpu_values::<bool>().ok_or_else(|| {
-            TensorError(format!(
-                "index_mask expects a bool mask, got {}",
-                mask.dtype()
-            ))
-        })?;
-        let rank = self.ndim();
-        if mask.ndim() > rank {
-            return Err(TensorError(format!(
-                "too many indices for tensor of dimension {rank}"
-            )));
+        // The broadcast shape of the index tensors replaces their dimensions if those are
+        // adjacent; otherwise it comes first.
+        let mut selected = Vec::new();
+        for selector in &selectors {
+            selected = broadcast_shape(&selected, &selector.shape).map_err(|_| {
+                let shapes: Vec<_> = selectors
+                    .iter()
+                    .map(|selector| format!("{:?}", selector.shape))
+                    .collect();
+                TensorError(format!(
+                    "shape mismatch: indexing tensors could not be broadcast together with \
+                     shapes {}",
+                    shapes.join(", ")
+                ))
+            })?;
         }
-        if let Some(dim) = (0..mask.ndim()).find(|&dim| mask.shape[dim] != self.shape[dim]) {
-            return Err(TensorError(format!(
-                "The shape of the mask {:?} at index {dim} does not match the shape of the \
-                 indexed tensor {:?} at index {dim}",
-                mask.shape, self.shape
-            )));
+        let split = match &selectors[..] {
+            [] => axes.len(),
+            [first, ..]
+                if selectors
+                    .iter()
+                    .zip(first.dim..)
+                    .all(|(selector, dim)| selector.dim == dim) =>
+            {
+                first.dim
+            }
+            _ => 0,
+        };
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for (dim, &axis) in axes.iter().enumerate() {
+            if selectors.iter().all(|selector| selector.dim != dim) {
+                if dim < split {
+                    before.push(axis);
+                } else {
+                    after.push(axis);
+                }
+            }
         }
-        let inner: usize = self.shape[mask.ndim()..].iter().product();
-        let offsets: Vec<usize> = flags
-            .iter()
-            .enumerate()
-            .filter(|(_, &keep)| keep)
-            .flat_map(|(position, _)| position * inner..(position + 1) * inner)
-            .collect();
-        let mut shape = vec![flags.iter().filter(|&&keep| keep).count()];
-        shape.extend_from_slice(&self.shape[mask.ndim()..]);
-        let (_, strides) = layout(&shape)?;
-        Ok(Self {
-            storage: self.storage.gather(&offsets)?,
+        let mut shape: Vec<usize> = before.iter().map(|&(size, _)| size).collect();
+        shape.extend(&selected);
+        shape.extend(after.iter().map(|&(size, _)| size));
+        layout(&shape)?; // Reject an overflowing result before building any offsets.
+        if !selected.contains(&0) && selectors.iter().any(|selector| axes[selector.dim].0 == 0) {
+            return Err(TensorError(
+                "index is out of bounds for dimension with size 0".into(),
+            ));
+        }
+        if shape.contains(&0) {
+            // Like PyTorch, positions are not checked when nothing is selected.
+            return Ok(IndexTarget {
+                offsets: Vec::new(),
+                shape,
+                rule,
+            });
+        }
+
+        // shortcut: one usize per selected element; strided views would avoid the table.
+        if selectors.is_empty() {
+            let mut offsets = axis_offsets(&axes)?;
+            offsets.iter_mut().for_each(|offset| *offset += base);
+            return Ok(IndexTarget {
+                offsets,
+                shape,
+                rule,
+            });
+        }
+        let count = selected.iter().product();
+        let mut selected_offsets = reserve(count)?;
+        selected_offsets.resize(count, base);
+        for selector in &selectors {
+            let (size, stride) = axes[selector.dim];
+            let strides = compute_strides(&selector.shape)?;
+            let strides = broadcast_strides(&selector.shape, &strides, selected.len());
+            let lookup: Vec<_> = selected.iter().copied().zip(strides).collect();
+            for (offset, at) in selected_offsets.iter_mut().zip(axis_offsets(&lookup)?) {
+                let position = selector.positions[at];
+                let wrapped = if position < 0 {
+                    position + size as i64
+                } else {
+                    position
+                };
+                if wrapped < 0 || wrapped >= size as i64 {
+                    return Err(TensorError(format!(
+                        "index {position} is out of bounds for dimension {} with size {size}",
+                        selector.dim
+                    )));
+                }
+                *offset += wrapped as usize * stride;
+            }
+        }
+        let (before, after) = (axis_offsets(&before)?, axis_offsets(&after)?);
+        let mut offsets = reserve(before.len() * selected_offsets.len() * after.len())?;
+        for outer in &before {
+            for middle in &selected_offsets {
+                offsets.extend(after.iter().map(|inner| outer + middle + inner));
+            }
+        }
+        Ok(IndexTarget {
+            offsets,
             shape,
-            strides,
+            rule,
         })
     }
 
@@ -1148,7 +1440,7 @@ impl Tensor {
         let (_, strides) = layout(&shape)?;
         Ok(Self {
             // shortcut: copies through an offset table; strided views would avoid the copy.
-            storage: self.storage.gather(&axis_offsets(&axes))?,
+            storage: self.storage.gather(&axis_offsets(&axes)?)?,
             shape,
             strides,
         })
@@ -1385,14 +1677,7 @@ impl Tensor {
     }
 
     fn broadcast_strides(&self, rank: usize) -> Vec<usize> {
-        let mut strides = vec![0; rank - self.ndim()];
-        strides.extend(
-            self.shape
-                .iter()
-                .zip(&self.strides)
-                .map(|(&dimension, &stride)| if dimension == 1 { 0 } else { stride }),
-        );
-        strides
+        broadcast_strides(&self.shape, &self.strides, rank)
     }
 
     pub fn add(&self, other: &Self) -> Result<Self, TensorError> {

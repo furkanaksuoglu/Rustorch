@@ -79,6 +79,50 @@ fn minimum(left: f32, right: f32) -> f32 {
     }
 }
 
+/// Whole-tensor reductions producing one float32 value.
+#[derive(Clone, Copy)]
+pub(super) enum ReduceOp {
+    Sum,
+    Mean,
+    Prod,
+    Amax,
+    Amin,
+}
+
+impl ReduceOp {
+    fn apply(self, values: &[f32]) -> Result<f32, TensorError> {
+        Ok(match self {
+            Self::Sum => pairwise_sum(values),
+            // 0 / 0 yields NaN for an empty tensor, as in PyTorch.
+            Self::Mean => pairwise_sum(values) / values.len() as f32,
+            Self::Prod => values.iter().product(),
+            Self::Amax | Self::Amin => {
+                let (name, fold): (_, fn(f32, f32) -> f32) = match self {
+                    Self::Amax => ("amax", maximum),
+                    _ => ("amin", minimum),
+                };
+                let (&first, rest) = values.split_first().ok_or_else(|| {
+                    TensorError(format!(
+                        "{name}(): Expected reduction dim to be specified for input.numel() == 0."
+                    ))
+                })?;
+                rest.iter().fold(first, |acc, &value| fold(acc, value))
+            }
+        })
+    }
+}
+
+/// Float32 pairwise summation: error grows with log2(n) rather than n.
+fn pairwise_sum(values: &[f32]) -> f32 {
+    if values.len() <= 8 {
+        // Starting from +0.0 makes an all-negative-zero sum +0.0, as in PyTorch.
+        values.iter().fold(0.0, |acc, &value| acc + value)
+    } else {
+        let (left, right) = values.split_at(values.len() / 2);
+        pairwise_sum(left) + pairwise_sum(right)
+    }
+}
+
 pub(super) struct BroadcastLayout<'a> {
     pub shape: &'a [usize],
     pub strides: &'a [usize],
@@ -193,6 +237,37 @@ impl Storage {
                 let mut data = reserve(input.len())?;
                 data.extend(input.iter().map(|&value| value * value));
                 Ok(Self::Cpu(data))
+            }
+        }
+    }
+
+    pub fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
+        match self {
+            Self::Cpu(input) => Ok(Self::Cpu(vec![operation.apply(input)?])),
+        }
+    }
+
+    /// Multiply row-major `m x k` and `k x n` matrices into a new `m x n` matrix.
+    pub fn matmul(&self, other: &Self, m: usize, k: usize, n: usize) -> Result<Self, TensorError> {
+        match (self, other) {
+            (Self::Cpu(left), Self::Cpu(right)) => {
+                // Accumulating from +0.0 matches PyTorch's sign for zero results.
+                let mut output = reserve_zeroed(m * n)?;
+                if n > 0 {
+                    // i-p-j order streams contiguous rows of both `right` and `output`.
+                    for (row, left_row) in
+                        output.chunks_exact_mut(n).zip(left.chunks_exact(k.max(1)))
+                    {
+                        for (&scale, right_row) in
+                            left_row.iter().take(k).zip(right.chunks_exact(n))
+                        {
+                            for (out, &value) in row.iter_mut().zip(right_row) {
+                                *out += scale * value;
+                            }
+                        }
+                    }
+                }
+                Ok(Self::Cpu(output))
             }
         }
     }

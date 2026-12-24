@@ -86,6 +86,41 @@ impl Tensor {
         self.square()
     }
 
+    #[pyo3(name = "matmul")]
+    fn py_matmul(&self, other: &Self) -> Result<Self, TensorError> {
+        self.matmul(other)
+    }
+
+    #[pyo3(name = "__matmul__")]
+    fn py_dunder_matmul(&self, other: &Self) -> Result<Self, TensorError> {
+        self.__matmul__(other)
+    }
+
+    #[pyo3(name = "sum")]
+    fn py_sum(&self) -> Result<Self, TensorError> {
+        self.sum()
+    }
+
+    #[pyo3(name = "mean")]
+    fn py_mean(&self) -> Result<Self, TensorError> {
+        self.mean()
+    }
+
+    #[pyo3(name = "prod")]
+    fn py_prod(&self) -> Result<Self, TensorError> {
+        self.prod()
+    }
+
+    #[pyo3(name = "amax")]
+    fn py_amax(&self) -> Result<Self, TensorError> {
+        self.amax()
+    }
+
+    #[pyo3(name = "amin")]
+    fn py_amin(&self) -> Result<Self, TensorError> {
+        self.amin()
+    }
+
     #[pyo3(name = "add")]
     fn py_add(&self, other: &Self) -> Result<Self, TensorError> {
         self.add(other)

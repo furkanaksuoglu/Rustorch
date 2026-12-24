@@ -552,7 +552,7 @@ impl Tensor {
                 )))
             }
             Some(index) => {
-                if known == 0 || numel % known != 0 {
+                if known == 0 || !numel.is_multiple_of(known) {
                     return Err(invalid());
                 }
                 resolved[index] = numel / known;

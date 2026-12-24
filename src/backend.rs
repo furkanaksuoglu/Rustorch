@@ -223,6 +223,19 @@ pub(super) enum BinaryOp {
     BitAnd,
     BitOr,
     BitXor,
+    /// `clamp` lower bound from a tensor: a NaN bound propagates.
+    ClampMin,
+    /// `clamp` upper bound from a tensor: a NaN bound propagates.
+    ClampMax,
+    /// `clamp` lower bound from a number: a NaN bound is ignored.
+    ClampMinScalar,
+    /// `clamp` upper bound from a number: a NaN bound is ignored.
+    ClampMaxScalar,
+}
+
+/// True only for NaN: a NaN is unordered even with itself.
+fn is_nan<T: PartialOrd>(value: &T) -> bool {
+    value.partial_cmp(value).is_none()
 }
 
 impl BinaryOp {
@@ -237,6 +250,23 @@ impl BinaryOp {
             Self::BitAnd => left.bitand(right),
             Self::BitOr => left.bitor(right),
             Self::BitXor => left.bitxor(right),
+            // Ties keep `left`, so a -0.0 input survives a +0.0 bound, like PyTorch's scalar loop.
+            Self::ClampMin if is_nan(&right) => right,
+            Self::ClampMax if is_nan(&right) => right,
+            Self::ClampMin | Self::ClampMinScalar => {
+                if left < right {
+                    right
+                } else {
+                    left
+                }
+            }
+            Self::ClampMax | Self::ClampMaxScalar => {
+                if left > right {
+                    right
+                } else {
+                    left
+                }
+            }
         }
     }
 }
@@ -272,6 +302,9 @@ pub(super) enum UnaryOp {
     Abs,
     Square,
     BitNot,
+    Exp,
+    Log,
+    Sqrt,
 }
 
 /// Elementwise arithmetic with PyTorch CPU semantics for one element type.
@@ -296,6 +329,9 @@ pub(super) trait Arith: Element + PartialOrd {
     fn bitor(self, other: Self) -> Self;
     fn bitxor(self, other: Self) -> Self;
     fn bitnot(self) -> Self;
+    fn exp(self) -> Self;
+    fn ln(self) -> Self;
+    fn sqrt(self) -> Self;
 }
 
 /// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
@@ -341,6 +377,15 @@ impl Arith for bool {
     fn bitnot(self) -> Self {
         !self
     }
+    fn exp(self) -> Self {
+        unreachable!("exp converts integer and bool input to float32")
+    }
+    fn ln(self) -> Self {
+        unreachable!("log converts integer and bool input to float32")
+    }
+    fn sqrt(self) -> Self {
+        unreachable!("sqrt converts integer and bool input to float32")
+    }
 }
 
 /// Int64 arithmetic wraps on overflow, like PyTorch's two's-complement kernels.
@@ -385,6 +430,15 @@ impl Arith for i64 {
     }
     fn bitnot(self) -> Self {
         !self
+    }
+    fn exp(self) -> Self {
+        unreachable!("exp converts integer and bool input to float32")
+    }
+    fn ln(self) -> Self {
+        unreachable!("log converts integer and bool input to float32")
+    }
+    fn sqrt(self) -> Self {
+        unreachable!("sqrt converts integer and bool input to float32")
     }
 }
 
@@ -454,6 +508,15 @@ macro_rules! float_arith {
             }
             fn bitnot(self) -> Self {
                 unreachable!("bitwise operations on floats are rejected by Tensor")
+            }
+            fn exp(self) -> Self {
+                <$type>::exp(self)
+            }
+            fn ln(self) -> Self {
+                <$type>::ln(self)
+            }
+            fn sqrt(self) -> Self {
+                <$type>::sqrt(self)
             }
         }
     )*};
@@ -613,6 +676,9 @@ fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, Ten
         UnaryOp::Abs => convert(input, T::abs),
         UnaryOp::Square => convert(input, |value| value.mul(value)),
         UnaryOp::BitNot => convert(input, T::bitnot),
+        UnaryOp::Exp => convert(input, T::exp),
+        UnaryOp::Log => convert(input, T::ln),
+        UnaryOp::Sqrt => convert(input, T::sqrt),
     }
 }
 
@@ -636,6 +702,14 @@ fn contiguous_values<T: Arith>(left: &[T], right: &[T], operation: BinaryOp) -> 
         BinaryOp::BitAnd => left.iter().zip(right).map(|(&x, &y)| x.bitand(y)).collect(),
         BinaryOp::BitOr => left.iter().zip(right).map(|(&x, &y)| x.bitor(y)).collect(),
         BinaryOp::BitXor => left.iter().zip(right).map(|(&x, &y)| x.bitxor(y)).collect(),
+        BinaryOp::ClampMin
+        | BinaryOp::ClampMax
+        | BinaryOp::ClampMinScalar
+        | BinaryOp::ClampMaxScalar => left
+            .iter()
+            .zip(right)
+            .map(|(&x, &y)| operation.apply(x, y))
+            .collect(),
     }
 }
 
@@ -665,6 +739,31 @@ fn broadcast_map<T: Copy, U>(
             right_offset += coordinate * layout.right_strides[axis];
         }
         data.push(function(left[left_offset], right[right_offset]));
+    }
+    Ok(data)
+}
+
+fn where_values<T: Copy>(
+    condition: &[bool],
+    input: &[T],
+    other: &[T],
+    shape: &[usize],
+    strides: &[Vec<usize>; 3],
+) -> Result<Vec<T>, TensorError> {
+    let len = shape.iter().product();
+    let mut data = reserve(len)?;
+    for flat_index in 0..len {
+        let mut remaining = flat_index;
+        let mut offsets = [0; 3];
+        for (axis, &size) in shape.iter().enumerate().rev() {
+            let coordinate = remaining % size;
+            remaining /= size;
+            for (offset, strides) in offsets.iter_mut().zip(strides) {
+                *offset += coordinate * strides[axis];
+            }
+        }
+        let [c, i, o] = offsets;
+        data.push(if condition[c] { input[i] } else { other[o] });
     }
     Ok(data)
 }
@@ -811,6 +910,21 @@ impl Storage {
         operation: BinaryOp,
     ) -> Result<Self, TensorError> {
         same_dtype!(self, other, (left, right) => contiguous_values(left, right, operation))
+    }
+
+    /// `torch.where`: `self` where true, else `other`; `strides` broadcast the condition,
+    /// `self` and `other` to `shape`.
+    pub fn where_select(
+        &self,
+        other: &Self,
+        condition: &Self,
+        shape: &[usize],
+        strides: [Vec<usize>; 3],
+    ) -> Result<Self, TensorError> {
+        let condition = condition
+            .cpu_values::<bool>()
+            .ok_or_else(|| TensorError("where condition must be bool".into()))?;
+        same_dtype!(self, other, (input, other) => where_values(condition, input, other, shape, &strides)?)
     }
 
     /// Compare two same-dtype storages elementwise into bool storage.

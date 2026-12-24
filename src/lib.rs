@@ -133,6 +133,62 @@ fn result_type(left: &Tensor, right: &Tensor) -> DType {
     }
 }
 
+/// `torch.result_type` for any number of tensors: the widest dimensioned dtype,
+/// unless a zero-dimensional operand has a higher category.
+fn result_type_many(tensors: &[&Tensor]) -> DType {
+    let wider = |a: DType, b: DType| if a as u8 >= b as u8 { a } else { b };
+    let widest = |zero_dim: bool| {
+        tensors
+            .iter()
+            .filter(|tensor| (tensor.ndim() == 0) == zero_dim)
+            .map(|tensor| tensor.dtype())
+            .reduce(wider)
+    };
+    match (widest(false), widest(true)) {
+        (Some(dimensioned), Some(zero)) if category(zero) > category(dimensioned) => zero,
+        (Some(dimensioned), _) => dimensioned,
+        (None, Some(zero)) => zero,
+        (None, None) => DType::Float32,
+    }
+}
+
+/// The dtype after combining `dtype` with a wrapped number of `scalar`'s kind.
+fn scalar_promoted(dtype: DType, scalar: Scalar) -> DType {
+    let scalar_category = match scalar {
+        Scalar::Bool(_) => 0,
+        Scalar::Int(_) => 1,
+        Scalar::Float(_) => 2,
+    };
+    match scalar_category {
+        c if c <= category(dtype) => dtype,
+        1 => DType::Int64,
+        _ => DType::Float32,
+    }
+}
+
+/// A plain number as a zero-dimensional tensor of `dtype`.
+fn scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorError> {
+    match scalar {
+        Scalar::Bool(value) => Tensor::from_vec(vec![value], Vec::new()),
+        Scalar::Int(value) => Tensor::from_vec(vec![value], Vec::new()),
+        Scalar::Float(value) => Tensor::from_vec(vec![value], Vec::new()),
+    }?
+    .to(dtype)
+}
+
+/// `scalar_tensor` for `where` and `clamp`, which reject numbers beyond float32's range
+/// (arithmetic rounds them to infinity instead).
+fn checked_scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorError> {
+    if let (Scalar::Float(value), DType::Float32) = (scalar, dtype) {
+        if value.is_finite() && value.abs() > f64::from(f32::MAX) {
+            return Err(TensorError(
+                "value cannot be converted to type float without overflow".into(),
+            ));
+        }
+    }
+    scalar_tensor(scalar, dtype)
+}
+
 /// A plain number operand, like a Python `bool`, `int` or `float` in PyTorch.
 ///
 /// As a PyTorch "wrapped number" it never widens a tensor of the same or a
@@ -393,6 +449,10 @@ impl Tensor {
             }
             // torch.square computes pow(x, 2), which promotes bool to int64.
             (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
+            // Floating-point functions compute integer and bool input in float32.
+            (UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt, DType::Bool | DType::Int64) => {
+                self.storage_as(DType::Float32)?
+            }
             _ => Cow::Borrowed(&self.storage),
         };
         Ok(Self {
@@ -410,6 +470,130 @@ impl Tensor {
     /// Return a new tensor with each absolute value; int64 wraps and bool is rejected.
     pub fn abs(&self) -> Result<Self, TensorError> {
         self.unary(UnaryOp::Abs)
+    }
+
+    /// `e^x`; integer and bool input gives float32.
+    pub fn exp(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Exp)
+    }
+
+    /// Natural logarithm (NaN below zero, -inf at ±0); integer and bool input gives float32.
+    pub fn log(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Log)
+    }
+
+    /// Square root (NaN below zero, -0.0 for -0.0); integer and bool input gives float32.
+    pub fn sqrt(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Sqrt)
+    }
+
+    /// `torch.where(condition, input, other)`: `input` where the bool condition holds,
+    /// `other` elsewhere, broadcasting all three. `input` and `other` promote together.
+    pub fn where_cond(condition: &Self, input: &Self, other: &Self) -> Result<Self, TensorError> {
+        condition.validate()?;
+        input.validate()?;
+        other.validate()?;
+        if condition.dtype() != DType::Bool {
+            return Err(TensorError(format!(
+                "where expected condition to be a boolean tensor, but got a tensor with dtype {}",
+                torch_type_name(condition.dtype())
+            )));
+        }
+        let dtype = result_type(input, other);
+        let shape = broadcast_shape(
+            &condition.shape,
+            &broadcast_shape(&input.shape, &other.shape)?,
+        )?;
+        let (_, strides) = layout(&shape)?;
+        let other_storage = other.storage_as(dtype)?;
+        let storage = input.storage_as(dtype)?.where_select(
+            &other_storage,
+            &condition.storage,
+            &shape,
+            [condition, input, other].map(|tensor| tensor.broadcast_strides(shape.len())),
+        )?;
+        Ok(Self {
+            storage,
+            shape,
+            strides,
+        })
+    }
+
+    /// `clamp(min, max)` with tensor bounds: NaN bounds propagate, ties keep the input,
+    /// and when `min > max` every element becomes `max`, as in PyTorch.
+    pub fn clamp(&self, min: Option<&Self>, max: Option<&Self>) -> Result<Self, TensorError> {
+        self.validate()?;
+        let mut operands = vec![self];
+        operands.extend(min);
+        operands.extend(max);
+        if operands.len() == 1 {
+            return Err(TensorError(
+                "torch.clamp: At least one of 'min' or 'max' must not be None".into(),
+            ));
+        }
+        let dtype = result_type_many(&operands);
+        if dtype == DType::Bool && min.is_some() && max.is_some() {
+            return Err(TensorError(
+                "\"clamp_cpu\" not implemented for 'Bool'".into(),
+            ));
+        }
+        let mut result = self.to(dtype)?;
+        if let Some(min) = min {
+            result = result.binary(&min.to(dtype)?, BinaryOp::ClampMin)?;
+        }
+        if let Some(max) = max {
+            result = result.binary(&max.to(dtype)?, BinaryOp::ClampMax)?;
+        }
+        Ok(result)
+    }
+
+    /// `clamp(min, max)` with number bounds: a single NaN bound is ignored, ties keep the
+    /// input, and the numbers promote like wrapped numbers (int64 clamped by 0.5 is float32).
+    ///
+    /// Known difference: on ARM only, PyTorch's float32 vector loop (full blocks of 8
+    /// elements) propagates a NaN bound and picks -0.0 or +0.0 by sign. Its own scalar
+    /// loop, float64 kernels and x86 kernels do not; Rustorch follows those everywhere.
+    pub fn clamp_scalar(
+        &self,
+        min: Option<Scalar>,
+        max: Option<Scalar>,
+    ) -> Result<Self, TensorError> {
+        self.validate()?;
+        let name = match (min, max) {
+            (None, None) => {
+                return Err(TensorError(
+                    "torch.clamp: At least one of 'min' or 'max' must not be None".into(),
+                ))
+            }
+            (Some(_), None) => "clamp_min_scalar_cpu",
+            (None, Some(_)) => "clamp_max_scalar_cpu",
+            _ => "clamp_scalar_cpu",
+        };
+        let dtype = [min, max]
+            .into_iter()
+            .flatten()
+            .fold(self.dtype(), scalar_promoted);
+        if dtype == DType::Bool {
+            return Err(TensorError(format!(
+                "\"{name}\" not implemented for 'Bool'"
+            )));
+        }
+        let bound = |scalar: Scalar| checked_scalar_tensor(scalar, dtype);
+        let mut result = self.to(dtype)?;
+        let is_nan =
+            |bound: Option<Scalar>| matches!(bound, Some(Scalar::Float(value)) if value.is_nan());
+        if min.is_some() && max.is_some() && (is_nan(min) || is_nan(max)) {
+            // With both bounds given, PyTorch fills the result with NaN if either is NaN
+            // (a single NaN bound is ignored). A NaN tensor bound propagates everywhere.
+            return result.binary(&bound(Scalar::Float(f64::NAN))?, BinaryOp::ClampMin);
+        }
+        if let Some(min) = min {
+            result = result.binary(&bound(min)?, BinaryOp::ClampMinScalar)?;
+        }
+        if let Some(max) = max {
+            result = result.binary(&bound(max)?, BinaryOp::ClampMaxScalar)?;
+        }
+        Ok(result)
     }
 
     /// Logical NOT for bool, bitwise NOT for int64; floats are rejected, like PyTorch.
@@ -1146,21 +1330,12 @@ impl Tensor {
 
     /// The zero-dimensional operand that gives `scalar` its PyTorch promotion behavior.
     fn scalar_operand(&self, scalar: Scalar) -> Result<Self, TensorError> {
-        let (operand, scalar_category) = match scalar {
+        match scalar {
             // A bool never outranks a tensor; keeping it bool preserves the
             // bool-subtraction errors, and zero-dimensional bool never widens.
-            Scalar::Bool(value) => return Self::from_vec(vec![value], Vec::new()),
-            Scalar::Int(value) => (Self::from_vec(vec![value], Vec::new())?, 1),
-            Scalar::Float(value) => (Self::from_vec(vec![value], Vec::new())?, 2),
-        };
-        let dtype = if scalar_category <= category(self.dtype()) {
-            self.dtype()
-        } else if scalar_category == 1 {
-            DType::Int64
-        } else {
-            DType::Float32
-        };
-        operand.to(dtype)
+            Scalar::Bool(_) => scalar_tensor(scalar, DType::Bool),
+            _ => scalar_tensor(scalar, scalar_promoted(self.dtype(), scalar)),
+        }
     }
 
     fn binary_scalar(

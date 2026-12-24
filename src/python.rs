@@ -138,6 +138,47 @@ impl<F: Fn(&Tensor, &Tensor) -> Result<Tensor, TensorError>> TensorOp for F {}
 trait ScalarOp: Fn(&Tensor, Scalar) -> Result<Tensor, TensorError> {}
 impl<F: Fn(&Tensor, Scalar) -> Result<Tensor, TensorError>> ScalarOp for F {}
 
+/// A Tensor or a Python bool, int or float operand.
+enum Operand<'py> {
+    Tensor(PyRef<'py, Tensor>),
+    Scalar(Scalar),
+}
+
+/// Parse an operand; `None` for any other Python type.
+fn operand<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Operand<'py>>> {
+    if let Ok(tensor) = value.extract::<PyRef<'py, Tensor>>() {
+        return Ok(Some(Operand::Tensor(tensor)));
+    }
+    // bool is a subclass of int in Python, so it is checked first.
+    let scalar = if let Ok(flag) = value.downcast::<PyBool>() {
+        Scalar::Bool(flag.is_true())
+    } else if value.is_instance_of::<PyInt>() {
+        // shortcut: ints outside int64 raise OverflowError, where PyTorch wraps them.
+        Scalar::Int(value.extract()?)
+    } else if value.is_instance_of::<PyFloat>() {
+        Scalar::Float(value.extract()?)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Operand::Scalar(scalar)))
+}
+
+/// A clamp bound: absent or None, otherwise a Tensor or a number.
+fn optional_operand<'py>(bound: Option<&Bound<'py, PyAny>>) -> PyResult<Option<Operand<'py>>> {
+    bound
+        .filter(|value| !value.is_none())
+        .map(|value| required_operand(value, "clamp bound"))
+        .transpose()
+}
+
+fn required_operand<'py>(value: &Bound<'py, PyAny>, role: &str) -> PyResult<Operand<'py>> {
+    operand(value)?.ok_or_else(|| {
+        PyTypeError::new_err(format!(
+            "{role} must be a Tensor or a Python bool, int or float"
+        ))
+    })
+}
+
 /// Apply `tensor_op` to a Tensor operand or `scalar_op` to a Python bool, int
 /// or float; `None` for any other operand type.
 fn dispatch(
@@ -146,21 +187,49 @@ fn dispatch(
     tensor_op: impl TensorOp,
     scalar_op: impl ScalarOp,
 ) -> PyResult<Option<Tensor>> {
-    if let Ok(tensor) = other.extract::<PyRef<'_, Tensor>>() {
-        return Ok(Some(tensor_op(this, &tensor)?));
-    }
-    // bool is a subclass of int in Python, so it is checked first.
-    let scalar = if let Ok(flag) = other.downcast::<PyBool>() {
-        Scalar::Bool(flag.is_true())
-    } else if other.is_instance_of::<PyInt>() {
-        // shortcut: ints outside int64 raise OverflowError, where PyTorch wraps them.
-        Scalar::Int(other.extract()?)
-    } else if other.is_instance_of::<PyFloat>() {
-        Scalar::Float(other.extract()?)
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(scalar_op(this, scalar)?))
+    Ok(match operand(other)? {
+        Some(Operand::Tensor(tensor)) => Some(tensor_op(this, &tensor)?),
+        Some(Operand::Scalar(scalar)) => Some(scalar_op(this, scalar)?),
+        None => None,
+    })
+}
+
+/// `torch.where(condition, input, other)` where `input` and `other` may be numbers.
+fn where_any(condition: &Tensor, input: Operand<'_>, other: Operand<'_>) -> PyResult<Tensor> {
+    let number =
+        |scalar, dtype| crate::checked_scalar_tensor(scalar, crate::scalar_promoted(dtype, scalar));
+    Ok(match (input, other) {
+        (Operand::Tensor(input), Operand::Tensor(other)) => {
+            Tensor::where_cond(condition, &input, &other)?
+        }
+        (Operand::Tensor(input), Operand::Scalar(other)) => {
+            Tensor::where_cond(condition, &input, &number(other, input.dtype())?)?
+        }
+        (Operand::Scalar(input), Operand::Tensor(other)) => {
+            Tensor::where_cond(condition, &number(input, other.dtype())?, &other)?
+        }
+        // Two numbers take the default dtype of the higher category.
+        (Operand::Scalar(input), Operand::Scalar(other)) => Tensor::where_cond(
+            condition,
+            &number(input, DType::Bool)?,
+            &number(other, DType::Bool)?,
+        )?,
+    })
+}
+
+/// `torch.where(condition, input, other)`.
+#[pyfunction]
+#[pyo3(name = "where")]
+fn py_where(
+    condition: PyRef<'_, Tensor>,
+    input: &Bound<'_, PyAny>,
+    other: &Bound<'_, PyAny>,
+) -> PyResult<Tensor> {
+    where_any(
+        &condition,
+        required_operand(input, "input")?,
+        required_operand(other, "other")?,
+    )
 }
 
 /// Method form (`t.add(x)`): unsupported operand types raise TypeError.
@@ -361,6 +430,68 @@ impl Tensor {
     #[getter(T)]
     fn py_reversed_dims(&self) -> Result<Self, TensorError> {
         self.reversed_dims()
+    }
+
+    /// `t.where(condition, other)`, which is `torch.where(condition, t, other)`.
+    #[pyo3(name = "where")]
+    fn py_where_method(
+        slf: PyRef<'_, Self>,
+        condition: PyRef<'_, Tensor>,
+        other: &Bound<'_, PyAny>,
+    ) -> PyResult<Tensor> {
+        where_any(
+            &condition,
+            Operand::Tensor(slf),
+            required_operand(other, "other")?,
+        )
+    }
+
+    /// Bounds are both tensors (or None) or both numbers (or None), like PyTorch.
+    #[pyo3(name = "clamp", signature = (min = None, max = None))]
+    fn py_clamp(
+        &self,
+        min: Option<&Bound<'_, PyAny>>,
+        max: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let (min, max) = (optional_operand(min)?, optional_operand(max)?);
+        let as_scalar = |bound: &Option<Operand<'_>>| match bound {
+            Some(Operand::Scalar(scalar)) => Some(*scalar),
+            _ => None,
+        };
+        fn as_tensor<'a>(bound: &'a Option<Operand<'_>>) -> Option<&'a Tensor> {
+            match bound {
+                Some(Operand::Tensor(tensor)) => Some(tensor),
+                _ => None,
+            }
+        }
+        let any_tensor = as_tensor(&min).is_some() || as_tensor(&max).is_some();
+        let any_scalar = as_scalar(&min).is_some() || as_scalar(&max).is_some();
+        if any_tensor && any_scalar {
+            return Err(PyTypeError::new_err(
+                "clamp() received an invalid combination of arguments: min and max must both \
+                 be Tensors or both be numbers",
+            ));
+        }
+        Ok(if any_tensor {
+            self.clamp(as_tensor(&min), as_tensor(&max))?
+        } else {
+            self.clamp_scalar(as_scalar(&min), as_scalar(&max))?
+        })
+    }
+
+    #[pyo3(name = "exp")]
+    fn py_exp(&self) -> Result<Self, TensorError> {
+        self.exp()
+    }
+
+    #[pyo3(name = "log")]
+    fn py_log(&self) -> Result<Self, TensorError> {
+        self.log()
+    }
+
+    #[pyo3(name = "sqrt")]
+    fn py_sqrt(&self) -> Result<Self, TensorError> {
+        self.sqrt()
     }
 
     #[pyo3(name = "matmul")]
@@ -635,5 +766,6 @@ impl Tensor {
 #[pymodule]
 fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Tensor>()?;
+    module.add_function(wrap_pyfunction!(py_where, module)?)?;
     Ok(())
 }

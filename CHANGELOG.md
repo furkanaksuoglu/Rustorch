@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — where, clamp, exp, log and sqrt
+
+- Add `rustorch.where(condition, input, other)` and `t.where(condition, other)`. The condition must be bool, all three broadcast, and `input` and `other` can be tensors or Python numbers. In Rust: `Tensor::where_cond`.
+- Add `t.clamp(min, max)` with both bounds as tensors or both as numbers, either one optional. In Rust: `clamp` and `clamp_scalar`.
+- Add `t.exp()`, `t.log()` and `t.sqrt()`. Integer and bool input gives float32.
+- `where` and `clamp` reject numbers beyond float32's range for float32 results, as PyTorch does.
+- Known differences:
+  - In float32 tensors of 8 or more elements on ARM, PyTorch 2.9.1's vector loop propagates a single NaN number bound in `clamp` and picks between -0.0 and +0.0 by sign. Its scalar loop does neither, so its results depend on length and position. Rustorch follows the scalar loop everywhere: the NaN bound is ignored and ties keep the input.
+  - With tensor bounds, PyTorch also resolves -0.0/+0.0 ties by length and position. Rustorch keeps the input.
+  - `exp` and `log` use the platform math library and are compared within 4 ULP; everything else is exact.
+- Not supported yet: one-argument `where(condition)`, `clamp_min`/`clamp_max`/`clip`, module-level `clamp`/`exp`/`log`/`sqrt`, and NumPy integer or float32 scalars as operands.
+- Add native integration tests and 318 official PyTorch 2.9.1 checks.
+- Reviewed with the ECC `rust-reviewer` and `python-reviewer` agents before submission. Their findings led to these fixes:
+  - `where` returned infinity for numbers PyTorch rejects.
+  - The float32 range check let through values just above the maximum.
+  - `where` no longer builds offset tables (24 bytes per element), so it allocates only its output and any dtype-converted inputs.
+  - Tests for longer, empty and zero-dimensional tensors.
+
 ## Unreleased — Indexing and boolean masks
 
 - Add Python `t[...]` basic indexing and `len(t)`, so `for row in t` works, for every dtype. In Rust: `TensorIndex`, `Tensor::index` and `Tensor::index_mask`.

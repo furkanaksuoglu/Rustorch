@@ -128,9 +128,8 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, TensorError> 
 
 /// Dense tensor metadata and backend-owned storage.
 ///
-/// Storage is contiguous CPU memory of one `DType`. Construction, `to` and
-/// elementwise operations (with PyTorch type promotion) support every dtype;
-/// reductions and matmul currently require float32.
+/// Storage is contiguous CPU memory of one `DType`. Every operation supports
+/// every dtype, following PyTorch's type promotion and per-dtype rules.
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch"))]
 #[derive(Clone, Debug)]
 pub struct Tensor {
@@ -305,14 +304,27 @@ impl Tensor {
 
     fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
         self.validate()?;
+        let input = match (operation, self.dtype()) {
+            (ReduceOp::Mean, dtype @ (DType::Bool | DType::Int64)) => {
+                return Err(TensorError(format!(
+                    "mean(): could not infer output dtype. Input dtype must be either a \
+                     floating point or complex dtype. Got: {}",
+                    if dtype == DType::Bool { "Bool" } else { "Long" }
+                )))
+            }
+            // PyTorch accumulates bool sums and products in int64.
+            (ReduceOp::Sum | ReduceOp::Prod, DType::Bool) => self.storage_as(DType::Int64)?,
+            _ => Cow::Borrowed(&self.storage),
+        };
         Ok(Self {
-            storage: self.storage.reduce(operation)?,
+            storage: input.reduce(operation)?,
             shape: Vec::new(),
             strides: Vec::new(),
         })
     }
 
-    /// Return a zero-dimensional tensor holding the float32 pairwise sum of all elements.
+    /// Return a zero-dimensional tensor holding the sum of all elements: pairwise for
+    /// floats, wrapping for int64, and int64 for bool.
     pub fn sum(&self) -> Result<Self, TensorError> {
         self.reduce(ReduceOp::Sum)
     }
@@ -337,9 +349,10 @@ impl Tensor {
         self.reduce(ReduceOp::Amin)
     }
 
-    /// Matrix product of 1-D and 2-D CPU float32 tensors, following `torch.matmul`:
+    /// Matrix product of 1-D and 2-D CPU tensors of one dtype, following `torch.matmul`:
     /// 1-D x 1-D is a dot product, and a 1-D operand is treated as a row (left)
     /// or column (right) vector whose dimension is removed from the result.
+    /// Int64 wraps; bool is rejected unless the product is empty, like PyTorch.
     pub fn matmul(&self, other: &Self) -> Result<Self, TensorError> {
         self.validate()?;
         other.validate()?;
@@ -360,6 +373,23 @@ impl Tensor {
                 "matmul shapes cannot be multiplied ({:?} and {:?})",
                 self.shape, other.shape
             )));
+        }
+        if self.dtype() != other.dtype() {
+            return Err(TensorError(format!(
+                "expected m1 and m2 to have the same dtype, but got: {} != {}",
+                self.dtype(),
+                other.dtype()
+            )));
+        }
+        if self.dtype() == DType::Bool {
+            if self.ndim() == 1 && other.ndim() == 1 {
+                return Err(TensorError("\"dot\" not implemented for 'Bool'".into()));
+            }
+            if k > 0 && m * n > 0 {
+                return Err(TensorError(
+                    "\"addmm_impl_cpu_\" not implemented for 'Bool'".into(),
+                ));
+            }
         }
         let mut shape = Vec::with_capacity(2);
         if self.ndim() == 2 {

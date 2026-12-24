@@ -90,19 +90,14 @@ fn casting_follows_pytorch_cpu_rules() {
 }
 
 #[test]
-fn reductions_and_matmul_reject_non_float32_tensors() {
+fn matmul_requires_matching_dtypes() {
     let ints = Tensor::ones_dtype(vec![2], DType::Int64).unwrap();
     let floats = Tensor::ones(vec![2]).unwrap();
-    for result in [
-        ints.sum(),
-        ints.amax(),
-        ints.matmul(&floats),
-        floats.matmul(&ints),
-    ] {
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "This operation currently supports only float32 tensors, got int64"
-        );
+    for result in [ints.matmul(&floats), floats.matmul(&ints)] {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("to have the same dtype"));
     }
 }
 

@@ -52,10 +52,7 @@ fn neg_multidimensional_preserves_input_and_layout() {
     assert_eq!(input.cpu_data().unwrap(), values.as_slice());
     assert_eq!(input.shape, vec![2, 1, 3]);
     assert_eq!(input.strides, vec![3, 3, 1]);
-    assert_ne!(
-        input.cpu_data().unwrap().as_ptr(),
-        output.cpu_data().unwrap().as_ptr()
-    );
+    assert!(!input.shares_storage(&output));
     assert_eq!(output.neg().unwrap().cpu_data().unwrap(), values.as_slice());
 }
 

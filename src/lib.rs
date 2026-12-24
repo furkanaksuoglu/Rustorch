@@ -13,11 +13,11 @@
 //! }
 //! ```
 
-use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 
 mod backend;
-use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, Storage, UnaryOp};
+use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 
 #[cfg(feature = "python")]
@@ -281,9 +281,9 @@ struct IndexTarget {
 }
 
 /// One index tensor while an index is resolved: positions along the view dimension `dim`.
-struct IndexPositions<'a> {
+struct IndexPositions {
     dim: usize,
-    positions: Cow<'a, [i64]>,
+    positions: Vec<i64>,
     shape: Vec<usize>,
 }
 
@@ -345,11 +345,22 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, TensorError> 
 /// Storage is contiguous CPU memory of one `DType`. Every operation supports
 /// every dtype, following PyTorch's type promotion and per-dtype rules.
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch"))]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Tensor {
-    storage: Storage,
+    storage: SharedStorage,
     pub shape: Vec<usize>,
     pub strides: Vec<usize>,
+}
+
+/// Copies the data: changing the clone never changes the original.
+impl Clone for Tensor {
+    fn clone(&self) -> Self {
+        Self {
+            storage: Storage::clone(&self.storage.read()).into(),
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+        }
+    }
 }
 
 impl Tensor {
@@ -368,7 +379,7 @@ impl Tensor {
             )));
         }
         Ok(Self {
-            storage: Storage::from_host(data, Device::Cpu),
+            storage: Storage::from_host(data, Device::Cpu).into(),
             shape,
             strides,
         })
@@ -385,7 +396,7 @@ impl Tensor {
     pub fn zeros_dtype(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
         let (len, strides) = layout(&shape)?;
         Ok(Self {
-            storage: Storage::zeros(Device::Cpu, len, dtype)?,
+            storage: Storage::zeros(Device::Cpu, len, dtype)?.into(),
             shape,
             strides,
         })
@@ -400,7 +411,7 @@ impl Tensor {
             DType::Float64 => Storage::filled(Device::Cpu, len, 1f64),
         }?;
         Ok(Self {
-            storage,
+            storage: storage.into(),
             shape,
             strides,
         })
@@ -408,21 +419,21 @@ impl Tensor {
 
     /// The backend device that owns the tensor storage.
     pub fn device(&self) -> Device {
-        self.storage.device()
+        self.storage.read().device()
     }
 
     pub fn dtype(&self) -> DType {
         self.storage.dtype()
     }
 
-    /// Borrow float32 data only when it resides in host CPU storage.
-    pub fn cpu_data(&self) -> Option<&[f32]> {
+    /// Copy out float32 data in row-major order, only when it resides in host CPU storage.
+    pub fn cpu_data(&self) -> Option<Vec<f32>> {
         self.cpu_values()
     }
 
-    /// Borrow host CPU data when the tensor's dtype matches `T`.
-    pub fn cpu_values<T: Element>(&self) -> Option<&[T]> {
-        self.storage.cpu_values()
+    /// Copy out host CPU data in row-major order when the tensor's dtype matches `T`.
+    pub fn cpu_values<T: Element>(&self) -> Option<Vec<T>> {
+        self.storage.read().cpu_values().map(<[T]>::to_vec)
     }
 
     /// Return a new tensor converted to `dtype` with PyTorch CPU casting rules.
@@ -433,10 +444,15 @@ impl Tensor {
     pub fn to(&self, dtype: DType) -> Result<Self, TensorError> {
         self.validate()?;
         Ok(Self {
-            storage: self.storage.cast(dtype)?,
+            storage: self.storage.read().cast(dtype)?.into(),
             shape: self.shape.clone(),
             strides: self.strides.clone(),
         })
+    }
+
+    /// Whether the tensors use the same memory, so that writing to one can change the other.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        self.storage.is_same(&other.storage)
     }
 
     pub fn numel(&self) -> usize {
@@ -454,7 +470,7 @@ impl Tensor {
         };
         format!(
             "rustorch.Tensor(data={}, shape={:?}, strides={:?}{dtype})",
-            self.storage.preview(),
+            self.storage.read().preview(),
             self.shape,
             self.strides
         )
@@ -470,12 +486,12 @@ impl Tensor {
         Ok(())
     }
 
-    /// Borrow the storage when it already has `dtype`, otherwise convert a copy.
-    fn storage_as(&self, dtype: DType) -> Result<Cow<'_, Storage>, TensorError> {
+    /// Share the storage when it already has `dtype`, otherwise convert a copy.
+    fn storage_as(&self, dtype: DType) -> Result<Arc<Storage>, TensorError> {
         if self.dtype() == dtype {
-            Ok(Cow::Borrowed(&self.storage))
+            Ok(self.storage.read())
         } else {
-            Ok(Cow::Owned(self.storage.cast(dtype)?))
+            Ok(Arc::new(self.storage.read().cast(dtype)?))
         }
     }
 
@@ -502,10 +518,10 @@ impl Tensor {
             (UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt, DType::Bool | DType::Int64) => {
                 self.storage_as(DType::Float32)?
             }
-            _ => Cow::Borrowed(&self.storage),
+            _ => self.storage.read(),
         };
         Ok(Self {
-            storage: input.unary(operation)?,
+            storage: input.unary(operation)?.into(),
             shape: self.shape.clone(),
             strides: self.strides.clone(),
         })
@@ -557,12 +573,12 @@ impl Tensor {
         let other_storage = other.storage_as(dtype)?;
         let storage = input.storage_as(dtype)?.where_select(
             &other_storage,
-            &condition.storage,
+            &condition.storage.read(),
             &shape,
             [condition, input, other].map(|tensor| tensor.broadcast_strides(shape.len())),
         )?;
         Ok(Self {
-            storage,
+            storage: storage.into(),
             shape,
             strides,
         })
@@ -656,7 +672,7 @@ impl Tensor {
             })
             .collect::<Result<Vec<_>, TensorError>>()?;
         Ok(Self {
-            storage: Storage::concat(&parts, dtype, outer, len)?,
+            storage: Storage::concat(&parts, dtype, outer, len)?.into(),
             shape,
             strides,
         })
@@ -806,7 +822,7 @@ impl Tensor {
             }
             // PyTorch accumulates bool sums and products in int64.
             (ReduceOp::Sum | ReduceOp::Prod, DType::Bool) => self.storage_as(DType::Int64)?,
-            _ => Cow::Borrowed(&self.storage),
+            _ => self.storage.read(),
         };
         let shape: Vec<usize> = (0..self.ndim())
             .filter_map(|dim| match (reduced.contains(&dim), keepdim) {
@@ -835,7 +851,7 @@ impl Tensor {
             )?
         };
         Ok(Self {
-            storage,
+            storage: storage.into(),
             shape,
             strides,
         })
@@ -899,7 +915,7 @@ impl Tensor {
             return Err(TensorError("Inconsistent tensor storage or strides".into()));
         }
         Ok(Self {
-            storage: self.storage.clone(),
+            storage: Storage::clone(&self.storage.read()).into(),
             shape,
             strides,
         })
@@ -1023,7 +1039,7 @@ impl Tensor {
         let target = self.resolve_index(indices)?;
         let (_, strides) = layout(&target.shape)?;
         Ok(Self {
-            storage: self.storage.gather(&target.offsets)?,
+            storage: self.storage.read().gather(&target.offsets)?.into(),
             shape: target.shape,
             strides,
         })
@@ -1084,7 +1100,7 @@ impl Tensor {
         let dtype = self.dtype();
         let storage = match value.one_scalar() {
             Some(scalar) if target.rule == ValueRule::Mask => {
-                Cow::Owned(checked_scalar_tensor(scalar, dtype)?.storage)
+                checked_scalar_tensor(scalar, dtype)?.storage.read()
             }
             _ if target.rule != ValueRule::Convert && value.dtype() != dtype => {
                 return Err(TensorError(format!(
@@ -1104,21 +1120,23 @@ impl Tensor {
             .zip(strides)
             .collect();
         if !target.offsets.is_empty() {
+            let offsets = axis_offsets(&axes)?;
             self.storage
-                .scatter(&target.offsets, &storage, &axis_offsets(&axes)?)?;
+                .write(|output| output.scatter(&target.offsets, &storage, &offsets))?;
         }
         Ok(())
     }
 
     /// The value of a one-element tensor.
     fn one_scalar(&self) -> Option<Scalar> {
-        if let Some(&[value]) = self.cpu_values::<bool>() {
+        let storage = self.storage.read();
+        if let Some(&[value]) = storage.cpu_values::<bool>() {
             Some(Scalar::Bool(value))
-        } else if let Some(&[value]) = self.cpu_values::<i64>() {
+        } else if let Some(&[value]) = storage.cpu_values::<i64>() {
             Some(Scalar::Int(value))
-        } else if let Some(&[value]) = self.cpu_values::<f32>() {
+        } else if let Some(&[value]) = storage.cpu_values::<f32>() {
             Some(Scalar::Float(value.into()))
-        } else if let Some(&[value]) = self.cpu_values::<f64>() {
+        } else if let Some(&[value]) = storage.cpu_values::<f64>() {
             Some(Scalar::Float(value))
         } else {
             None
@@ -1198,7 +1216,7 @@ impl Tensor {
             )));
         }
         let (mut dim, mut base, mut axes) = (0, 0, Vec::with_capacity(rank + items.len()));
-        let mut selectors: Vec<IndexPositions<'_>> = Vec::new();
+        let mut selectors: Vec<IndexPositions> = Vec::new();
         for index in &items {
             match *index {
                 TensorIndex::Select(position) => {
@@ -1241,12 +1259,13 @@ impl Tensor {
                     selectors.push(IndexPositions {
                         dim: axes.len(),
                         shape: vec![positions.len()],
-                        positions: positions.into(),
+                        positions,
                     });
                     axes.push((1, 0));
                 }
                 TensorIndex::Tensor(tensor) => {
-                    if let Some(flags) = tensor.cpu_values::<bool>() {
+                    let storage = tensor.storage.read();
+                    if let Some(flags) = storage.cpu_values::<bool>() {
                         let covered = &self.shape[dim..dim + tensor.ndim()];
                         if let Some(axis) =
                             (0..tensor.ndim()).find(|&axis| tensor.shape[axis] != covered[axis])
@@ -1267,7 +1286,7 @@ impl Tensor {
                         selectors.push(IndexPositions {
                             dim: axes.len(),
                             shape: vec![positions.len()],
-                            positions: positions.into(),
+                            positions,
                         });
                         let stride = match tensor.ndim() {
                             0 => 0,
@@ -1279,7 +1298,7 @@ impl Tensor {
                         selectors.push(IndexPositions {
                             dim: axes.len(),
                             shape: tensor.shape.clone(),
-                            positions: positions.into(),
+                            positions,
                         });
                         axes.push((self.shape[dim], self.strides[dim]));
                         dim += 1;
@@ -1440,7 +1459,7 @@ impl Tensor {
         let (_, strides) = layout(&shape)?;
         Ok(Self {
             // shortcut: copies through an offset table; strided views would avoid the copy.
-            storage: self.storage.gather(&axis_offsets(&axes)?)?,
+            storage: self.storage.read().gather(&axis_offsets(&axes)?)?.into(),
             shape,
             strides,
         })
@@ -1525,7 +1544,11 @@ impl Tensor {
         }
         let (_, strides) = layout(&shape)?;
         Ok(Self {
-            storage: self.storage.matmul(&other.storage, m, k, n)?,
+            storage: self
+                .storage
+                .read()
+                .matmul(&other.storage.read(), m, k, n)?
+                .into(),
             shape,
             strides,
         })
@@ -1588,7 +1611,7 @@ impl Tensor {
         let (left, right) = (self.storage_as(dtype)?, other.storage_as(dtype)?);
         if check_same_shape(&self.shape, &other.shape).is_ok() {
             return Ok(Self {
-                storage: kernel(&left, &right, None)?,
+                storage: kernel(&left, &right, None)?.into(),
                 shape: self.shape.clone(),
                 strides: self.strides.clone(),
             });
@@ -1609,7 +1632,7 @@ impl Tensor {
             }),
         )?;
         Ok(Self {
-            storage,
+            storage: storage.into(),
             shape,
             strides,
         })

@@ -39,10 +39,7 @@ fn abs_multidimensional_preserves_input_and_layout() {
     assert_eq!(output.shape, vec![2, 1, 3]);
     assert_eq!(output.strides, vec![3, 3, 1]);
     assert_eq!(input.cpu_data().unwrap(), values.as_slice());
-    assert_ne!(
-        input.cpu_data().unwrap().as_ptr(),
-        output.cpu_data().unwrap().as_ptr()
-    );
+    assert!(!input.shares_storage(&output));
 }
 
 #[test]

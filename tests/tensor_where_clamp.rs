@@ -73,7 +73,7 @@ fn exp_log_sqrt_promote_integers_to_float32() {
     let ints = Tensor::from_vec(vec![0i64, 1, 4], vec![3]).unwrap();
     let roots = ints.sqrt().unwrap();
     assert_eq!(
-        (roots.dtype(), roots.cpu_data().unwrap()),
+        (roots.dtype(), roots.cpu_data().unwrap().as_slice()),
         (DType::Float32, &[0.0, 1.0, 2.0][..])
     );
     let specials = Tensor::new(vec![-0.0, -1.0, 0.0], vec![3]).unwrap();

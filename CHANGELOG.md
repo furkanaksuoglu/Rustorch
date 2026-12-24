@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased — Reductions along dimensions
+
+- `sum`, `mean`, `amax` and `amin` accept `dim` (an int, or a list or tuple of ints) and `keepdim`; `prod` accepts a single int `dim`, like PyTorch.
+  - In Rust: `sum_dims`, `mean_dims`, `prod_dim`, `amax_dims` and `amin_dims`. An empty dim list means every dimension, as `dim=()` does in PyTorch.
+  - Every existing per-dtype rule applies along dims: int64 accumulation for bool, wrapping int64, the `mean` error for integer input, NaN propagation and signed zeros.
+- Dims follow PyTorch's validation:
+  - Negative dims wrap.
+  - Out-of-range and repeated dims raise PyTorch's messages.
+  - A zero-dimensional tensor accepts dim `0` or `-1` and reduces nothing.
+  - `amax`/`amin` over an empty dimension raise "Expected reduction dim N to have non-zero size", naming the first such dim in the order given.
+  - `bool` and `float` dims raise `TypeError`.
+- Reducing every dimension keeps the existing whole-storage path. Other dim sets gather each output's elements through an offset table, which uses one machine word per element; a strided fast path is future work.
+- Add native integration tests and 664 official PyTorch 2.9.1 checks, all passing:
+  - All dtypes × 23 shape/dim combinations (negative, repeated, empty, `()`, zero-dimensional and zero-size).
+  - `keepdim` on `sum` and `amax`; keepdim's shape logic is shared by every op.
+  - NaN, infinities and signed zeros per slice.
+  - Random float32/float64 data within per-output rounding-error bounds.
+  - Invalid dim types.
+
+  The main dataset uses powers of two, so every slice result is exact in any order and is compared bit-exactly.
+- Not compared: string dims (PyTorch named dimensions, unsupported) and bools inside a dim list, which PyTorch's argument parser accepts after an int (`[0, True]`) but rejects first (`(False,)`). `sum(keepdim=True)` without `dim` is accepted (all dims), where PyTorch raises `TypeError`.
+- The scalar and dim-reduction suites no longer copy operands into the evidence log after the unchanged-operand check, since the inputs are already logged. The check itself still runs.
+
 ## Unreleased — Python number operands
 
 - `+`, `-`, `*` and `/` now accept Python `bool`, `int` and `float` operands on either side (`t + 1`, `2.5 * t`, `1 - t`, `2 / t`), and so do the `add`, `sub`, `mul` and `div` methods. In Rust: the `Scalar` enum, plus `add_scalar`, `sub_scalar`, `rsub_scalar`, `mul_scalar`, `div_scalar` and `rdiv_scalar`.

@@ -82,7 +82,8 @@ def test_matmul(request, scenario, shape_a, a, shape_b, b, syntax):
 
     def unchanged(record):
         after = [snapshot(ta), snapshot(tb), snapshot(ra), snapshot(rb)]
-        record["operands_after"] = after
+        if len(a) + len(b) <= 64:  # Large operands would exceed the CI evidence size bound.
+            record["operands_after"] = after
         assert repr(after) == repr(before)
 
     atol = tolerance(ta, tb)

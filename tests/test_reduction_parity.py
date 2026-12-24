@@ -114,7 +114,8 @@ def test_reduction(request, op, scenario, shape, values):
 
     def unchanged(record):
         after = [snapshot(reference), snapshot(candidate)]
-        record["operands_after"] = after
+        if len(values) <= 64:  # Large operands would exceed the CI evidence size bound.
+            record["operands_after"] = after
         # repr keeps the sign of zero and treats NaN consistently.
         assert repr(after) == repr(before)
 

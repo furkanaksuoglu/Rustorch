@@ -16,8 +16,8 @@
 use std::fmt;
 
 mod backend;
-pub use backend::Device;
 use backend::{BinaryOp, BroadcastLayout, ReduceOp, Storage};
+pub use backend::{DType, Device, Element};
 
 #[cfg(feature = "python")]
 mod python;
@@ -103,7 +103,8 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, TensorError> 
 
 /// Dense tensor metadata and backend-owned storage.
 ///
-/// The currently implemented backend is contiguous CPU float32.
+/// Storage is contiguous CPU memory of one `DType`. Construction and `to`
+/// support every dtype; the other operations currently require float32.
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch"))]
 #[derive(Clone, Debug)]
 pub struct Tensor {
@@ -113,7 +114,13 @@ pub struct Tensor {
 }
 
 impl Tensor {
+    /// Create a float32 tensor from row-major values.
     pub fn new(data: Vec<f32>, shape: Vec<usize>) -> Result<Self, TensorError> {
+        Self::from_vec(data, shape)
+    }
+
+    /// Create a tensor whose dtype follows the element type (`bool`, `i64`, `f32`, `f64`).
+    pub fn from_vec<T: Element>(data: Vec<T>, shape: Vec<usize>) -> Result<Self, TensorError> {
         let (expected_len, strides) = layout(&shape)?;
         if data.len() != expected_len {
             return Err(TensorError(format!(
@@ -129,17 +136,32 @@ impl Tensor {
     }
 
     pub fn zeros(shape: Vec<usize>) -> Result<Self, TensorError> {
-        Self::filled(shape, 0.0)
+        Self::zeros_dtype(shape, DType::Float32)
     }
 
     pub fn ones(shape: Vec<usize>) -> Result<Self, TensorError> {
-        Self::filled(shape, 1.0)
+        Self::ones_dtype(shape, DType::Float32)
     }
 
-    fn filled(shape: Vec<usize>, value: f32) -> Result<Self, TensorError> {
+    pub fn zeros_dtype(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
         let (len, strides) = layout(&shape)?;
         Ok(Self {
-            storage: Storage::filled(Device::Cpu, len, value)?,
+            storage: Storage::zeros(Device::Cpu, len, dtype)?,
+            shape,
+            strides,
+        })
+    }
+
+    pub fn ones_dtype(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
+        let (len, strides) = layout(&shape)?;
+        let storage = match dtype {
+            DType::Bool => Storage::filled(Device::Cpu, len, true),
+            DType::Int64 => Storage::filled(Device::Cpu, len, 1i64),
+            DType::Float32 => Storage::filled(Device::Cpu, len, 1f32),
+            DType::Float64 => Storage::filled(Device::Cpu, len, 1f64),
+        }?;
+        Ok(Self {
+            storage,
             shape,
             strides,
         })
@@ -150,9 +172,32 @@ impl Tensor {
         self.storage.device()
     }
 
-    /// Borrow data only when it resides in host CPU storage.
+    pub fn dtype(&self) -> DType {
+        self.storage.dtype()
+    }
+
+    /// Borrow float32 data only when it resides in host CPU storage.
     pub fn cpu_data(&self) -> Option<&[f32]> {
-        self.storage.cpu_slice()
+        self.cpu_values()
+    }
+
+    /// Borrow host CPU data when the tensor's dtype matches `T`.
+    pub fn cpu_values<T: Element>(&self) -> Option<&[T]> {
+        self.storage.cpu_values()
+    }
+
+    /// Return a new tensor converted to `dtype` with PyTorch CPU casting rules.
+    ///
+    /// Unlike `torch.Tensor.to`, converting to the same dtype returns a copy
+    /// rather than `self`. Float-to-int64 conversion of NaN, infinities and
+    /// out-of-range values is undefined in PyTorch; here it saturates and NaN becomes 0.
+    pub fn to(&self, dtype: DType) -> Result<Self, TensorError> {
+        self.validate()?;
+        Ok(Self {
+            storage: self.storage.cast(dtype)?,
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+        })
     }
 
     pub fn numel(&self) -> usize {
@@ -164,27 +209,15 @@ impl Tensor {
     }
 
     pub fn __repr__(&self) -> String {
-        let Some(data) = self.cpu_data() else {
-            return format!(
-                "rustorch.Tensor(shape={:?}, strides={:?}, device={})",
-                self.shape,
-                self.strides,
-                self.device()
-            );
-        };
-        let preview = if data.len() > 8 {
-            let head: Vec<String> = data
-                .iter()
-                .take(4)
-                .map(|value| format!("{value:.4}"))
-                .collect();
-            format!("[{}, ... ({} elem)]", head.join(", "), data.len())
-        } else {
-            format!("{data:?}")
+        let dtype = match self.dtype() {
+            DType::Float32 => String::new(),
+            other => format!(", dtype={other}"),
         };
         format!(
-            "rustorch.Tensor(data={}, shape={:?}, strides={:?})",
-            preview, self.shape, self.strides
+            "rustorch.Tensor(data={}, shape={:?}, strides={:?}{dtype})",
+            self.storage.preview(),
+            self.shape,
+            self.strides
         )
     }
 
@@ -311,7 +344,7 @@ impl Tensor {
 
         if check_same_shape(&self.shape, &other.shape).is_ok() {
             return Ok(Self {
-                storage: self.storage.binary_contiguous(&other.storage, operation),
+                storage: self.storage.binary_contiguous(&other.storage, operation)?,
                 shape: self.shape.clone(),
                 strides: self.strides.clone(),
             });

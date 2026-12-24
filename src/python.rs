@@ -1,6 +1,6 @@
 //! Optional Python adapter; tensor computation stays in the native core.
 
-use crate::{Tensor, TensorError};
+use crate::{DType, Tensor, TensorError};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -12,28 +12,58 @@ impl From<TensorError> for PyErr {
 
 #[pymethods]
 impl Tensor {
+    /// Values must already match `dtype`; element conversion raises TypeError.
     #[new]
-    fn py_new(data: Vec<f32>, shape: Vec<usize>) -> Result<Self, TensorError> {
-        Self::new(data, shape)
+    #[pyo3(signature = (data, shape, dtype = "float32"))]
+    fn py_new(data: &Bound<'_, PyAny>, shape: Vec<usize>, dtype: &str) -> PyResult<Self> {
+        Ok(match dtype.parse::<DType>()? {
+            DType::Bool => Self::from_vec(data.extract::<Vec<bool>>()?, shape),
+            DType::Int64 => Self::from_vec(data.extract::<Vec<i64>>()?, shape),
+            DType::Float32 => Self::from_vec(data.extract::<Vec<f32>>()?, shape),
+            DType::Float64 => Self::from_vec(data.extract::<Vec<f64>>()?, shape),
+        }?)
     }
 
     #[staticmethod]
-    #[pyo3(name = "zeros")]
-    fn py_zeros(shape: Vec<usize>) -> Result<Self, TensorError> {
-        Self::zeros(shape)
+    #[pyo3(name = "zeros", signature = (shape, dtype = "float32"))]
+    fn py_zeros(shape: Vec<usize>, dtype: &str) -> Result<Self, TensorError> {
+        Self::zeros_dtype(shape, dtype.parse()?)
     }
 
     #[staticmethod]
-    #[pyo3(name = "ones")]
-    fn py_ones(shape: Vec<usize>) -> Result<Self, TensorError> {
-        Self::ones(shape)
+    #[pyo3(name = "ones", signature = (shape, dtype = "float32"))]
+    fn py_ones(shape: Vec<usize>, dtype: &str) -> Result<Self, TensorError> {
+        Self::ones_dtype(shape, dtype.parse()?)
     }
 
+    #[pyo3(name = "to")]
+    fn py_to(&self, dtype: &str) -> Result<Self, TensorError> {
+        self.to(dtype.parse()?)
+    }
+
+    #[getter(dtype)]
+    fn py_dtype(&self) -> &'static str {
+        self.dtype().name()
+    }
+
+    /// Values as Python bool, int or float objects, matching `torch.Tensor.tolist()`.
     #[getter(data)]
-    fn py_data(&self) -> Result<Vec<f32>, TensorError> {
-        self.cpu_data()
-            .map(<[f32]>::to_vec)
-            .ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))
+    fn py_data(&self, py: Python<'_>) -> PyResult<PyObject> {
+        fn list<T: crate::Element + ToPyObject>(
+            tensor: &Tensor,
+            py: Python<'_>,
+        ) -> PyResult<PyObject> {
+            let values = tensor.cpu_values::<T>();
+            Ok(values
+                .ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))?
+                .to_object(py))
+        }
+        match self.dtype() {
+            DType::Bool => list::<bool>(self, py),
+            DType::Int64 => list::<i64>(self, py),
+            DType::Float32 => list::<f32>(self, py),
+            DType::Float64 => list::<f64>(self, py),
+        }
     }
 
     #[getter(device)]

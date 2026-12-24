@@ -23,7 +23,7 @@ Documented/explicit public symbols: 9,276; fully verified: 0.
 - [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
 <!-- RUSTORCH-DASHBOARD:END -->
 
-The production implementation currently covers dense contiguous float32 creation, metadata, tensor-to-tensor addition/subtraction/multiplication and broadcasting. Full API, overload, dtype, device and autograd parity remain in development.
+The production implementation currently covers dense contiguous CPU tensors: bool/int64/float32/float64 creation and dtype conversion, plus float32 broadcasting elementwise arithmetic (add, sub, mul, div, maximum, minimum), neg/abs/square, whole-tensor reductions (sum, mean, prod, amax, amin) and 1-D/2-D matmul. Full API, overload, dtype promotion, device and autograd parity remain in development.
 
 ## Local development
 

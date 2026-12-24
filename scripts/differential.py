@@ -104,7 +104,7 @@ def snapshot(tensor):
         "strides": tensor.strides,
         "numel": tensor.numel(),
         "ndim": tensor.ndim(),
-        "dtype": "float32 (implicit)",
+        "dtype": tensor.dtype,
         "device": tensor.device,
     }
 

@@ -163,6 +163,49 @@ impl From<f64> for Scalar {
     }
 }
 
+/// One item of a basic index, like the items of Python's `t[...]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorIndex {
+    /// An integer: selects one position and removes the dimension; negative counts from the end.
+    Select(isize),
+    /// `start:stop:step` with Python's clamping; `step` must be positive.
+    Slice {
+        start: Option<isize>,
+        stop: Option<isize>,
+        step: isize,
+    },
+    /// `None`: inserts a size-1 dimension.
+    NewAxis,
+    /// A Python bool: `true` inserts a size-1 dimension, `false` a size-0 one.
+    Bool(bool),
+    /// `...`: as many full slices as the other items leave.
+    Ellipsis,
+}
+
+/// Python's slice clamping for a positive step: the first position and the length.
+fn slice_range(
+    start: Option<isize>,
+    stop: Option<isize>,
+    step: isize,
+    size: usize,
+) -> (usize, usize) {
+    let size = size as i128;
+    let clamp = |value: Option<isize>, default: i128| match value {
+        None => default,
+        Some(value) => {
+            let value = value as i128;
+            (if value < 0 { value + size } else { value }).clamp(0, size)
+        }
+    };
+    let (first, end, step) = (clamp(start, 0), clamp(stop, size), step as i128);
+    let len = if end > first {
+        (end - first + step - 1) / step
+    } else {
+        0
+    };
+    (first as usize, len as usize)
+}
+
 const BOOL_MASK_HINT: &str =
     "If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.";
 
@@ -645,6 +688,155 @@ impl Tensor {
         let mut shape = self.shape.clone();
         shape.insert(dim, 1);
         self.with_shape(shape)
+    }
+
+    /// Basic indexing, like Python's `t[1, :, None, ...]`: integers, slices, new axes,
+    /// bools and one ellipsis. The result is a contiguous copy; PyTorch returns a view.
+    pub fn index(&self, indices: &[TensorIndex]) -> Result<Self, TensorError> {
+        self.validate()?;
+        let rank = self.ndim();
+        let consuming = indices
+            .iter()
+            .filter(|index| matches!(index, TensorIndex::Select(_) | TensorIndex::Slice { .. }))
+            .count();
+        if indices
+            .iter()
+            .filter(|index| **index == TensorIndex::Ellipsis)
+            .count()
+            > 1
+        {
+            // PyTorch 2.9.1 accepts several ellipses with inconsistent results.
+            return Err(TensorError(
+                "an index can only have a single ellipsis ('...')".into(),
+            ));
+        }
+        if rank == 0 {
+            match indices
+                .iter()
+                .find(|index| matches!(index, TensorIndex::Select(_) | TensorIndex::Slice { .. }))
+            {
+                Some(TensorIndex::Select(_)) => {
+                    return Err(TensorError(
+                        "invalid index of a 0-dim tensor. Use `tensor.item()` in Python or \
+                         `tensor.item<T>()` in C++ to convert a 0-dim tensor to a number"
+                            .into(),
+                    ))
+                }
+                Some(_) => {
+                    return Err(TensorError(
+                        "slice() cannot be applied to a 0-dim tensor.".into(),
+                    ))
+                }
+                None => {}
+            }
+        }
+        if consuming > rank {
+            return Err(TensorError(format!(
+                "too many indices for tensor of dimension {rank}"
+            )));
+        }
+        let (mut dim, mut base, mut axes) = (0, 0, Vec::with_capacity(rank + indices.len()));
+        for index in indices {
+            match *index {
+                TensorIndex::Select(position) => {
+                    let size = self.shape[dim];
+                    let wrapped = if position < 0 {
+                        position + size as isize
+                    } else {
+                        position
+                    };
+                    if wrapped < 0 || wrapped >= size as isize {
+                        return Err(TensorError(format!(
+                            "index {position} is out of bounds for dimension {dim} with size {size}"
+                        )));
+                    }
+                    base += wrapped as usize * self.strides[dim];
+                    dim += 1;
+                }
+                TensorIndex::Slice { start, stop, step } => {
+                    if step <= 0 {
+                        return Err(TensorError("step must be greater than zero".into()));
+                    }
+                    let (first, len) = slice_range(start, stop, step, self.shape[dim]);
+                    if len > 0 {
+                        base += first * self.strides[dim];
+                    }
+                    // The step only matters when more than one position is selected; then
+                    // step * (len - 1) < size, so the product cannot overflow.
+                    let stride = if len > 1 {
+                        self.strides[dim] * step as usize
+                    } else {
+                        0
+                    };
+                    axes.push((len, stride));
+                    dim += 1;
+                }
+                TensorIndex::NewAxis => axes.push((1, 0)),
+                TensorIndex::Bool(keep) => axes.push((usize::from(keep), 0)),
+                TensorIndex::Ellipsis => {
+                    let skipped = rank - consuming;
+                    axes.extend((dim..dim + skipped).map(|d| (self.shape[d], self.strides[d])));
+                    dim += skipped;
+                }
+            }
+        }
+        axes.extend((dim..rank).map(|d| (self.shape[d], self.strides[d])));
+        let shape: Vec<usize> = axes.iter().map(|&(size, _)| size).collect();
+        let offsets: Vec<usize> = if shape.contains(&0) {
+            Vec::new() // Skip building offsets for the dims before an empty one.
+        } else {
+            axis_offsets(&axes)
+                .into_iter()
+                .map(|offset| base + offset)
+                .collect()
+        };
+        let (_, strides) = layout(&shape)?;
+        Ok(Self {
+            storage: self.storage.gather(&offsets)?,
+            shape,
+            strides,
+        })
+    }
+
+    /// Boolean-mask indexing, like `t[mask]`: `mask` covers the leading dimensions and
+    /// the result stacks the selected sub-tensors along a new first dimension.
+    pub fn index_mask(&self, mask: &Self) -> Result<Self, TensorError> {
+        self.validate()?;
+        mask.validate()?;
+        let flags = mask.cpu_values::<bool>().ok_or_else(|| {
+            TensorError(format!(
+                "index_mask expects a bool mask, got {}",
+                mask.dtype()
+            ))
+        })?;
+        let rank = self.ndim();
+        if mask.ndim() > rank {
+            return Err(TensorError(format!(
+                "too many indices for tensor of dimension {rank}"
+            )));
+        }
+        if let Some(dim) = (0..mask.ndim()).find(|&dim| mask.shape[dim] != self.shape[dim]) {
+            return Err(TensorError(format!(
+                "The shape of the mask {:?} at index {dim} does not match the shape of the \
+                 indexed tensor {:?} at index {dim}",
+                mask.shape, self.shape
+            )));
+        }
+        let inner: usize = self.shape[mask.ndim()..].iter().product();
+        let offsets: Vec<usize> = flags
+            .iter()
+            .enumerate()
+            .filter(|(_, &keep)| keep)
+            .flat_map(|(position, _)| position * inner..(position + 1) * inner)
+            .collect();
+        let mut shape = vec![flags.iter().filter(|&&keep| keep).count()];
+        shape.extend_from_slice(&self.shape[mask.ndim()..]);
+        let (_, strides) = layout(&shape)?;
+        Ok(Self {
+            storage: self.storage.gather(&offsets)?,
+            shape,
+            strides,
+        })
     }
 
     /// Reorder dimensions, like `torch.permute`. Unlike PyTorch's strided view,

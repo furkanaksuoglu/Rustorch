@@ -3,11 +3,11 @@
 // PyResult, which current clippy flags; PyO3 0.23 removed the conversion.
 #![allow(clippy::useless_conversion)]
 
-use crate::{Comparison, DType, Scalar, Tensor, TensorError};
+use crate::{Comparison, DType, Scalar, Tensor, TensorError, TensorIndex};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyTuple};
+use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyList, PySlice, PyTuple};
 
 impl From<TensorError> for PyErr {
     fn from(error: TensorError) -> Self {
@@ -58,6 +58,78 @@ fn int_args(args: &Bound<'_, PyTuple>) -> PyResult<Vec<isize>> {
         }
     }
     args.iter().map(|item| int_dim(&item)).collect()
+}
+
+/// A slice bound: None, or an int clamped into `isize`, as Python clamps any size.
+fn slice_bound(value: Bound<'_, PyAny>) -> PyResult<Option<isize>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    match value.extract::<i128>() {
+        Ok(bound) => Ok(Some(
+            bound.clamp(isize::MIN as i128, isize::MAX as i128) as isize
+        )),
+        Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
+            Ok(Some(if value.lt(0)? { isize::MIN } else { isize::MAX }))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// An integer index, from a Python int or any object with `__index__` (such as NumPy ints).
+fn int_index(item: &Bound<'_, PyAny>) -> PyResult<isize> {
+    item.extract::<isize>().map_err(|error| {
+        if error.is_instance_of::<PyOverflowError>(item.py()) {
+            // PyTorch reports integer indices outside int64 as a ValueError.
+            PyValueError::new_err("Overflow when unpacking long long")
+        } else {
+            error
+        }
+    })
+}
+
+/// One item of a Python index, as PyTorch accepts it for basic indexing.
+fn index_item(item: &Bound<'_, PyAny>) -> PyResult<TensorIndex> {
+    if let Ok(flag) = item.downcast::<PyBool>() {
+        return Ok(TensorIndex::Bool(flag.is_true()));
+    }
+    if item.is_instance_of::<PyInt>() || item.hasattr("__index__")? {
+        return Ok(TensorIndex::Select(int_index(item)?));
+    }
+    if item.is_none() {
+        return Ok(TensorIndex::NewAxis);
+    }
+    if item.is_instance_of::<PyEllipsis>() {
+        return Ok(TensorIndex::Ellipsis);
+    }
+    if let Ok(slice) = item.downcast::<PySlice>() {
+        let step = match slice_bound(slice.getattr("step")?)? {
+            None => 1,
+            Some(0) => return Err(PyValueError::new_err("slice step cannot be zero")),
+            Some(step) if step < 0 => {
+                return Err(PyValueError::new_err("step must be greater than zero"))
+            }
+            Some(step) => step,
+        };
+        return Ok(TensorIndex::Slice {
+            start: slice_bound(slice.getattr("start")?)?,
+            stop: slice_bound(slice.getattr("stop")?)?,
+            step,
+        });
+    }
+    if item.is_instance_of::<PyFloat>() {
+        return Err(PyIndexError::new_err(
+            "only integers, slices (`:`), ellipsis (`...`), None and long or byte Variables are \
+             valid indices (got float)",
+        ));
+    }
+    Err(PyTypeError::new_err(format!(
+        "unsupported index type {}; integer-list and integer-tensor (advanced) indexing are not \
+         supported yet",
+        item.get_type()
+            .name()
+            .map_or_else(|_| "?".into(), |name| name.to_string())
+    )))
 }
 
 /// The tensor-tensor and tensor-number forms of one binary operation.
@@ -399,6 +471,38 @@ impl Tensor {
             |a, b| a.compare(b, comparison),
             |a, s| a.compare_scalar(s, comparison),
         )
+    }
+
+    /// `t[...]`: integers, slices, None, `...`, bools, or a single bool mask tensor.
+    /// Indexing errors raise IndexError, so `for row in t` stops like it does in PyTorch.
+    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let to_index_error = |error: TensorError| PyIndexError::new_err(error.to_string());
+        if let Ok(mask) = key.extract::<PyRef<'_, Tensor>>() {
+            if mask.dtype() != DType::Bool {
+                return Err(PyTypeError::new_err(
+                    "integer-tensor (advanced) indexing is not supported yet",
+                ));
+            }
+            return self.index_mask(&mask).map_err(to_index_error);
+        }
+        let items: Vec<Bound<'_, PyAny>> = match key.downcast::<PyTuple>() {
+            Ok(tuple) => tuple.iter().collect(),
+            Err(_) => vec![key.clone()],
+        };
+        if items.iter().any(|item| item.is_instance_of::<Tensor>()) {
+            return Err(PyTypeError::new_err(
+                "tensor indices inside a tuple are not supported yet",
+            ));
+        }
+        let indices = items.iter().map(index_item).collect::<PyResult<Vec<_>>>()?;
+        self.index(&indices).map_err(to_index_error)
+    }
+
+    fn __len__(&self) -> PyResult<usize> {
+        self.shape
+            .first()
+            .copied()
+            .ok_or_else(|| PyTypeError::new_err("len() of a 0-d tensor"))
     }
 
     /// Hash by identity, like `torch.Tensor`; defining `==` would otherwise remove it.

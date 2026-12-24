@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — Elementwise operations for every dtype
+
+- `add`, `sub`, `mul`, `div`, `maximum`, `minimum` and their operators, plus `neg`, `abs` and `square`, now work on bool, int64, float32 and float64 tensors.
+- Mixed dtypes follow `torch.result_type`. The wider dtype wins (bool < int64 < float32 < float64), except that a zero-dimensional operand decides the dtype only when its category (bool < integer < floating point) is higher than the dimensioned operand's. So `float32[n] + float64[]` stays float32, while `int64[n] + float64[]` is float64.
+- Per-dtype behavior:
+  - True division of int64 or bool inputs computes in float32.
+  - Int64 `+ - * neg abs square` wrap on overflow, like PyTorch.
+  - Bool `+` and `maximum` are logical OR; bool `*` and `minimum` are logical AND.
+  - `square(bool)` gives int64.
+  - Bool subtraction, negation and `abs` raise PyTorch's errors.
+- Operands are converted to the result dtype before the kernel runs. This costs a temporary copy for mixed-dtype inputs; same-dtype inputs are not copied.
+- Add native integration tests and 492 official PyTorch 2.9.1 differential checks, all bit-exact:
+  - Every binary op on all 16 dtype pairs, across same-shape, broadcast and zero-dimensional operand layouts.
+  - Every unary op on every dtype, including int64 extremes, NaN, infinities, subnormals and float32 overflow from float64 operands.
+  - The expected dtype comes from PyTorch's result, not from Rustorch's promotion rule.
+- Mixed-sign zero ties in `maximum`/`minimum` remain excluded, as in the float32 suites. Python scalar operands, other dtypes, `out=`, in-place variants, `rounding_mode`, reductions and matmul on non-float32 dtypes remain unsupported.
+
 ## Unreleased — Tensor dtypes: storage, construction and conversion
 
 - Add `DType` (`bool`, `int64`, `float32`, `float64`) and per-dtype CPU storage. In Rust: `Tensor::from_vec` for `Vec<bool | i64 | f32 | f64>`, `zeros_dtype`/`ones_dtype`, `dtype()`, `cpu_values::<T>()` and `to(dtype)`. In Python: a `dtype=` keyword on `Tensor(...)`, `zeros` and `ones` (default `"float32"`), a `.dtype` property, `.to(dtype)`, and `.data` returning Python `bool`/`int`/`float` values. `Tensor::new`, `zeros`, `ones` and `cpu_data()` keep their float32 behavior. `repr` adds `dtype=` for non-float32 tensors.

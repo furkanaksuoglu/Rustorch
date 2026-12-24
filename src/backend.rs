@@ -2,7 +2,8 @@
 
 use crate::TensorError;
 use std::alloc::{alloc_zeroed, Layout};
-use std::borrow::Cow;
+use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// A device on which Rustorch can allocate and execute tensors.
 ///
@@ -211,6 +212,61 @@ impl CpuData {
 #[derive(Clone, Debug)]
 pub(super) enum Storage {
     Cpu(CpuData),
+}
+
+/// Storage that several tensors can share; cloning shares it.
+///
+/// Readers take a snapshot and release the lock at once, so no operation ever holds two
+/// locks and none can deadlock. A writer changes the data in place, or first copies it if a
+/// snapshot is still in use, so a snapshot never changes under its reader.
+#[derive(Clone)]
+pub(super) struct SharedStorage {
+    data: Arc<RwLock<Arc<Storage>>>,
+    // Writes never change these, so reading them needs no lock.
+    dtype: DType,
+    len: usize,
+}
+
+impl SharedStorage {
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether writes to one are visible through the other.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+
+    pub fn read(&self) -> Arc<Storage> {
+        // A panicking writer cannot leave the snapshot pointer invalid, so poison is ignored.
+        Arc::clone(&self.data.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn write<R>(&self, change: impl FnOnce(&mut Storage) -> R) -> R {
+        change(Arc::make_mut(
+            &mut self.data.write().unwrap_or_else(PoisonError::into_inner),
+        ))
+    }
+}
+
+impl From<Storage> for SharedStorage {
+    fn from(storage: Storage) -> Self {
+        Self {
+            dtype: storage.dtype(),
+            len: storage.len(),
+            data: Arc::new(RwLock::new(Arc::new(storage))),
+        }
+    }
+}
+
+impl fmt::Debug for SharedStorage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.read().fmt(formatter)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -813,7 +869,7 @@ macro_rules! same_dtype {
 
 /// Interleave `outer` rounds of one block from each part, of that part's block length.
 fn concat_values<T: Element>(
-    parts: &[(Cow<'_, Storage>, usize)],
+    parts: &[(Arc<Storage>, usize)],
     outer: usize,
     len: usize,
 ) -> Result<Vec<T>, TensorError> {
@@ -834,7 +890,7 @@ fn concat_values<T: Element>(
 impl Storage {
     /// Join `parts`, all of `dtype`, as `outer` rounds of one block from each part.
     pub fn concat(
-        parts: &[(Cow<'_, Self>, usize)],
+        parts: &[(Arc<Self>, usize)],
         dtype: DType,
         outer: usize,
         len: usize,
@@ -1066,5 +1122,60 @@ mod tests {
             .unwrap()
             .iter()
             .all(|v| v.to_bits() == (-0.0f32).to_bits()));
+    }
+
+    fn storage(values: &[i64]) -> SharedStorage {
+        Storage::from_host(values.to_vec(), Device::Cpu).into()
+    }
+
+    fn values(storage: &SharedStorage) -> Vec<i64> {
+        storage.read().cpu_values::<i64>().unwrap().to_vec()
+    }
+
+    #[test]
+    fn clones_share_writes_but_snapshots_do_not_change() {
+        let original = storage(&[1, 2, 3]);
+        let (alias, snapshot) = (original.clone(), original.read());
+        let nines = storage(&[9]).read();
+        original
+            .write(|output| output.scatter(&[1], &nines, &[0]))
+            .unwrap();
+        assert_eq!(values(&alias), [1, 9, 3]);
+        assert!(alias.is_same(&original) && !alias.is_same(&storage(&[1, 9, 3])));
+        assert_eq!(snapshot.cpu_values::<i64>().unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn writes_without_snapshots_happen_in_place() {
+        let original = storage(&[1, 2, 3]);
+        let address = original.read().cpu_values::<i64>().unwrap().as_ptr();
+        original
+            .write(|output| output.scatter(&[0], &storage(&[7]).read(), &[0]))
+            .unwrap();
+        assert_eq!(values(&original), [7, 2, 3]);
+        assert_eq!(
+            original.read().cpu_values::<i64>().unwrap().as_ptr(),
+            address
+        );
+    }
+
+    #[test]
+    fn concurrent_writes_are_all_kept() {
+        let shared = storage(&[0; 8]);
+        std::thread::scope(|scope| {
+            for slot in 0..8 {
+                let shared = &shared;
+                scope.spawn(move || {
+                    for value in 1..=100 {
+                        let value = storage(&[value]).read();
+                        shared
+                            .write(|output| output.scatter(&[slot], &value, &[0]))
+                            .unwrap();
+                        assert_eq!(shared.read().len(), 8);
+                    }
+                });
+            }
+        });
+        assert_eq!(values(&shared), [100; 8]);
     }
 }

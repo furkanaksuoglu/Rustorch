@@ -532,7 +532,8 @@ impl Tensor {
             tensor: &Tensor,
             py: Python<'_>,
         ) -> PyResult<PyObject> {
-            let values = tensor.cpu_values::<T>();
+            let storage = tensor.storage.read();
+            let values = storage.cpu_values::<T>();
             Ok(values
                 .ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))?
                 .to_object(py))

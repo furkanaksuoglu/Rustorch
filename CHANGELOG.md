@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Shared storage
+
+- Tensor storage can now be shared between tensors, in preparation for views. Results do not change: every tensor still has its own storage, and the existing tests pass. Three Rust tests that compared data addresses now use `shares_storage`, and one needed a type adjustment.
+- Rust API change: `cpu_data` and `cpu_values` return an owned `Vec` instead of a borrowed slice, because shared data could change while borrowed. `Tensor::clone` still copies the data. The new `Tensor::shares_storage` tells whether two tensors use the same memory.
+- Uses only safe Rust. Operations read from snapshots and never hold two locks, so they cannot deadlock.
+
 ## Unreleased — Indexed assignment, list and tensor indexing
 
 - Add `t[...] = value` for a tensor or a Python bool, int or float, with every kind of index that reading supports. Values broadcast, and a failed assignment changes nothing. In Rust: `Tensor::set_index` and `set_index_scalar`.

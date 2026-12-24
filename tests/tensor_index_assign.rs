@@ -98,3 +98,11 @@ fn oversized_results_are_errors() {
     let indices: Vec<_> = shaped.iter().map(TensorIndex::Tensor).collect();
     assert!(ints(&[0], &[1; 6]).index(&indices).is_err());
 }
+
+#[test]
+fn clones_are_independent() {
+    let original = grid();
+    let mut copy = original.clone();
+    copy.set_index_scalar(&[ALL], 9i64).unwrap();
+    assert_eq!(original.cpu_values::<i64>(), grid().cpu_values::<i64>());
+}

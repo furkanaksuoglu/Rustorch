@@ -89,7 +89,7 @@ class MockGithub:
                 else:
                     archive.writestr("summary.json",json.dumps({"status":"PASS","backend":"cpu","reference_version":"2.9.1",
                                                                "differential_count":1,"test_count":1}))
-                    archive.writestr("pytest.xml",'<testsuite><testcase name="mock"/></testsuite>')
+                    archive.writestr("pytest.xml.gz",gzip.compress(b'<testsuite><testcase name="mock"/></testsuite>'))
                     archive.writestr("parity.jsonl.gz",gzip.compress(json.dumps({"test_id":"mock","status":"PASS",
                         "torch_version":"2.9.1","backend":"cpu","purpose":"native_differential"}).encode()+b"\n"))
             return 200,data.getvalue()

@@ -31,9 +31,11 @@ def collect(junit, parity, output, *, backend="cpu", minimum=99):
                 if node.tail:
                     node.tail=redactor.text(node.tail)
             data=ElementTree.tostring(xml.getroot(),encoding="utf-8",xml_declaration=True)
-            if len(data)>MAX_UPLOAD_BYTES:
+            if len(data)>MAX_ARTIFACT_BYTES:
                 raise ValueError("JUnit exceeds approved artifact bound")
-            (output/"pytest.xml").write_bytes(data)
+            # JUnit is compressed like the parity log; the upload bound applies to both compressed files.
+            junit_compressed=gzip.compress(data,mtime=0)
+            (output/"pytest.xml.gz").write_bytes(junit_compressed)
         else:
             raise ValueError("JUnit evidence missing")
         if not parity.is_file() or parity.stat().st_size>MAX_ARTIFACT_BYTES:
@@ -44,7 +46,7 @@ def collect(junit, parity, output, *, backend="cpu", minimum=99):
                 rows.append(json.loads(line))
         sanitized="".join(json.dumps(redactor.value(row),ensure_ascii=False,allow_nan=False)+"\n" for row in rows)
         compressed=gzip.compress(sanitized.encode(),mtime=0)
-        if len(compressed)+(output/"pytest.xml").stat().st_size>MAX_UPLOAD_BYTES:
+        if len(compressed)+len(junit_compressed)>MAX_UPLOAD_BYTES:
             raise ValueError("Combined CI artifact exceeds the approved 1 MiB upload bound")
         (output/"parity.jsonl.gz").write_bytes(compressed)
         identities={row["test_id"] for row in rows}

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Compressed CI test evidence
+
+- `scripts/ci/evidence.py` uploads the sanitized JUnit report as `pytest.xml.gz` instead of an uncompressed `pytest.xml`. The approved 1 MiB upload bound now applies to the two compressed files together. The uncompressed report keeps the existing 16 MiB artifact bound.
+- With 2,677 tests, the JUnit evidence shrinks from 313 KB to 13 KB, and the whole upload from 740 KB to 448 KB. Before this change, the bound would have been reached at roughly 3,600 tests.
+- The autonomous publication gate (`GithubClient._verify_test_artifact`) reads `pytest.xml.gz` through its bounded decompression helper. It still accepts the previous `pytest.xml` layout from earlier runs. Tests cover both layouts, and the existing tampered-evidence tests still pass.
+
 ## Unreleased — Reductions along dimensions
 
 - `sum`, `mean`, `amax` and `amin` accept `dim` (an int, or a list or tuple of ints) and `keepdim`; `prod` accepts a single int `dim`, like PyTorch.

@@ -97,6 +97,36 @@ fn result_type(left: &Tensor, right: &Tensor) -> DType {
     }
 }
 
+/// A plain number operand, like a Python `bool`, `int` or `float` in PyTorch.
+///
+/// As a PyTorch "wrapped number" it never widens a tensor of the same or a
+/// higher category (bool < integer < floating point); when it outranks the
+/// tensor, the result takes that category's default dtype (int64 or float32).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scalar {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+}
+
+impl From<bool> for Scalar {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<i64> for Scalar {
+    fn from(value: i64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<f64> for Scalar {
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
 const BOOL_MASK_HINT: &str =
     "If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.";
 
@@ -500,6 +530,72 @@ impl Tensor {
     /// Return the NaN-propagating elementwise minimum of two broadcast-compatible tensors.
     pub fn minimum(&self, other: &Self) -> Result<Self, TensorError> {
         self.binary(other, BinaryOp::Minimum)
+    }
+
+    /// The zero-dimensional operand that gives `scalar` its PyTorch promotion behavior.
+    fn scalar_operand(&self, scalar: Scalar) -> Result<Self, TensorError> {
+        let (operand, scalar_category) = match scalar {
+            // A bool never outranks a tensor; keeping it bool preserves the
+            // bool-subtraction errors, and zero-dimensional bool never widens.
+            Scalar::Bool(value) => return Self::from_vec(vec![value], Vec::new()),
+            Scalar::Int(value) => (Self::from_vec(vec![value], Vec::new())?, 1),
+            Scalar::Float(value) => (Self::from_vec(vec![value], Vec::new())?, 2),
+        };
+        let dtype = if scalar_category <= category(self.dtype()) {
+            self.dtype()
+        } else if scalar_category == 1 {
+            DType::Int64
+        } else {
+            DType::Float32
+        };
+        operand.to(dtype)
+    }
+
+    fn binary_scalar(
+        &self,
+        scalar: Scalar,
+        operation: BinaryOp,
+        reversed: bool,
+    ) -> Result<Self, TensorError> {
+        let operand = self.scalar_operand(scalar)?;
+        if reversed {
+            operand.binary(self, operation)
+        } else {
+            self.binary(&operand, operation)
+        }
+    }
+
+    /// `self + scalar` with PyTorch's wrapped-number type promotion.
+    pub fn add_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::Add, false)
+    }
+
+    /// `self - scalar`.
+    pub fn sub_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::Sub, false)
+    }
+
+    /// `scalar - self`.
+    pub fn rsub_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::Sub, true)
+    }
+
+    /// `self * scalar`.
+    pub fn mul_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::Mul, false)
+    }
+
+    /// `self / scalar` (true division).
+    pub fn div_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::Div, false)
+    }
+
+    /// `scalar / self`, computed like PyTorch's `Tensor.__rtruediv__` as
+    /// `self.reciprocal() * scalar`. That rounds twice, so it can differ by one
+    /// ulp from the correctly rounded quotient that `torch.div(scalar, self)` gives.
+    pub fn rdiv_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(Scalar::Int(1), BinaryOp::Div, true)?
+            .mul_scalar(scalar)
     }
 
     pub fn __add__(&self, other: &Self) -> Result<Self, TensorError> {

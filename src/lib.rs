@@ -18,7 +18,7 @@ use std::fmt;
 
 mod backend;
 use backend::{BinaryOp, BroadcastLayout, ReduceOp, Storage, UnaryOp};
-pub use backend::{DType, Device, Element};
+pub use backend::{Comparison, DType, Device, Element};
 
 #[cfg(feature = "python")]
 mod python;
@@ -100,6 +100,16 @@ fn axis_offsets(axes: &[(usize, usize)]) -> Vec<usize> {
             .collect();
     }
     offsets
+}
+
+/// The C++ scalar type name PyTorch uses in kernel error messages.
+fn torch_type_name(dtype: DType) -> &'static str {
+    match dtype {
+        DType::Bool => "Bool",
+        DType::Int64 => "Long",
+        DType::Float32 => "Float",
+        DType::Float64 => "Double",
+    }
 }
 
 /// Kind used by PyTorch type promotion: bool < integer < floating point.
@@ -332,6 +342,12 @@ impl Tensor {
             (UnaryOp::Abs, DType::Bool) => {
                 return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()))
             }
+            (UnaryOp::BitNot, dtype @ (DType::Float32 | DType::Float64)) => {
+                return Err(TensorError(format!(
+                    "\"bitwise_not_cpu\" not implemented for '{}'",
+                    torch_type_name(dtype)
+                )))
+            }
             // torch.square computes pow(x, 2), which promotes bool to int64.
             (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
             _ => Cow::Borrowed(&self.storage),
@@ -351,6 +367,11 @@ impl Tensor {
     /// Return a new tensor with each absolute value; int64 wraps and bool is rejected.
     pub fn abs(&self) -> Result<Self, TensorError> {
         self.unary(UnaryOp::Abs)
+    }
+
+    /// Logical NOT for bool, bitwise NOT for int64; floats are rejected, like PyTorch.
+    pub fn bitwise_not(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::BitNot)
     }
 
     /// Return a new tensor with each element squared; bool promotes to int64.
@@ -410,7 +431,7 @@ impl Tensor {
                 return Err(TensorError(format!(
                     "mean(): could not infer output dtype. Input dtype must be either a \
                      floating point or complex dtype. Got: {}",
-                    if dtype == DType::Bool { "Bool" } else { "Long" }
+                    torch_type_name(dtype)
                 )))
             }
             // PyTorch accumulates bool sums and products in int64.
@@ -772,38 +793,125 @@ impl Tensor {
             // True division promotes integer and bool inputs to the default float32.
             dtype = DType::Float32;
         }
+        if category(dtype) == 2 {
+            let name = match operation {
+                BinaryOp::BitAnd => Some("bitwise_and"),
+                BinaryOp::BitOr => Some("bitwise_or"),
+                BinaryOp::BitXor => Some("bitwise_xor"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                return Err(TensorError(format!(
+                    "\"{name}_cpu\" not implemented for '{}'",
+                    torch_type_name(dtype)
+                )));
+            }
+        }
+        self.elementwise(other, dtype, |left, right, layout| match layout {
+            None => left.binary_contiguous(right, operation),
+            Some(layout) => left.binary_broadcast(right, operation, layout),
+        })
+    }
+
+    /// Convert both operands to `dtype`, then run `kernel` on them, either without a
+    /// layout (equal shapes) or with the broadcast layout of the result.
+    fn elementwise(
+        &self,
+        other: &Self,
+        dtype: DType,
+        kernel: impl Fn(&Storage, &Storage, Option<BroadcastLayout<'_>>) -> Result<Storage, TensorError>,
+    ) -> Result<Self, TensorError> {
         // shortcut: operands are converted to a full copy first; fuse the cast into
         // the kernel if mixed-dtype performance matters.
         let (left, right) = (self.storage_as(dtype)?, other.storage_as(dtype)?);
-
         if check_same_shape(&self.shape, &other.shape).is_ok() {
             return Ok(Self {
-                storage: left.binary_contiguous(&right, operation)?,
+                storage: kernel(&left, &right, None)?,
                 shape: self.shape.clone(),
                 strides: self.strides.clone(),
             });
         }
-
         let shape = broadcast_shape(&self.shape, &other.shape)?;
         let (len, strides) = layout(&shape)?;
         let left_strides = self.broadcast_strides(shape.len());
         let right_strides = other.broadcast_strides(shape.len());
-        let storage = left.binary_broadcast(
+        let storage = kernel(
+            &left,
             &right,
-            operation,
-            BroadcastLayout {
+            Some(BroadcastLayout {
                 shape: &shape,
                 strides: &strides,
                 left_strides: &left_strides,
                 right_strides: &right_strides,
                 len,
-            },
+            }),
         )?;
         Ok(Self {
             storage,
             shape,
             strides,
         })
+    }
+
+    /// Elementwise comparison with type promotion and broadcasting, giving a bool tensor.
+    pub fn compare(&self, other: &Self, comparison: Comparison) -> Result<Self, TensorError> {
+        self.validate()?;
+        other.validate()?;
+        self.elementwise(other, result_type(self, other), |left, right, layout| {
+            left.compare(right, comparison, layout)
+        })
+    }
+
+    /// Compare with a plain number, using PyTorch's wrapped-number promotion.
+    pub fn compare_scalar(
+        &self,
+        scalar: impl Into<Scalar>,
+        comparison: Comparison,
+    ) -> Result<Self, TensorError> {
+        self.compare(&self.scalar_operand(scalar.into())?, comparison)
+    }
+
+    /// Logical AND for bool, bitwise AND for int64; floats are rejected.
+    pub fn bitwise_and(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::BitAnd)
+    }
+
+    /// Logical OR for bool, bitwise OR for int64; floats are rejected.
+    pub fn bitwise_or(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::BitOr)
+    }
+
+    /// Logical XOR for bool, bitwise XOR for int64; floats are rejected.
+    pub fn bitwise_xor(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::BitXor)
+    }
+
+    pub fn bitwise_and_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::BitAnd, false)
+    }
+
+    pub fn bitwise_or_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::BitOr, false)
+    }
+
+    pub fn bitwise_xor_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(scalar.into(), BinaryOp::BitXor, false)
+    }
+
+    /// The truth value of a one-element tensor, like Python's `bool(tensor)`.
+    pub fn is_truthy(&self) -> Result<bool, TensorError> {
+        match self.numel() {
+            0 => Err(TensorError(
+                "Boolean value of Tensor with no values is ambiguous".into(),
+            )),
+            1 => Ok(self
+                .to(DType::Bool)?
+                .cpu_values::<bool>()
+                .is_some_and(|v| v[0])),
+            _ => Err(TensorError(
+                "Boolean value of Tensor with more than one value is ambiguous".into(),
+            )),
+        }
     }
 
     fn broadcast_strides(&self, rank: usize) -> Vec<usize> {

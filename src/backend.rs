@@ -220,6 +220,9 @@ pub(super) enum BinaryOp {
     Div,
     Maximum,
     Minimum,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 impl BinaryOp {
@@ -231,6 +234,34 @@ impl BinaryOp {
             Self::Div => left.div(right),
             Self::Maximum => left.maximum(right),
             Self::Minimum => left.minimum(right),
+            Self::BitAnd => left.bitand(right),
+            Self::BitOr => left.bitor(right),
+            Self::BitXor => left.bitxor(right),
+        }
+    }
+}
+
+/// An elementwise comparison producing a bool tensor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    /// IEEE comparison: NaN is unequal to everything and unordered, and -0.0 == +0.0.
+    fn apply<T: PartialOrd>(self, left: T, right: T) -> bool {
+        match self {
+            Self::Eq => left == right,
+            Self::Ne => left != right,
+            Self::Lt => left < right,
+            Self::Le => left <= right,
+            Self::Gt => left > right,
+            Self::Ge => left >= right,
         }
     }
 }
@@ -240,14 +271,15 @@ pub(super) enum UnaryOp {
     Neg,
     Abs,
     Square,
+    BitNot,
 }
 
 /// Elementwise arithmetic with PyTorch CPU semantics for one element type.
 ///
-/// `Tensor` rejects bool subtraction, negation and absolute value and
-/// computes true division in floating point before reaching these kernels,
-/// as PyTorch does; those combinations are therefore unreachable here.
-pub(super) trait Arith: Element {
+/// `Tensor` rejects bool subtraction, negation and absolute value and bitwise
+/// operations on floats, and computes true division in floating point before
+/// reaching these kernels, as PyTorch does; those combinations are unreachable here.
+pub(super) trait Arith: Element + PartialOrd {
     const ZERO: Self;
     const ONE: Self;
     /// Divide by an element count (the last step of `mean`); floating point only.
@@ -260,6 +292,10 @@ pub(super) trait Arith: Element {
     fn minimum(self, other: Self) -> Self;
     fn neg(self) -> Self;
     fn abs(self) -> Self;
+    fn bitand(self, other: Self) -> Self;
+    fn bitor(self, other: Self) -> Self;
+    fn bitxor(self, other: Self) -> Self;
+    fn bitnot(self) -> Self;
 }
 
 /// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
@@ -293,6 +329,18 @@ impl Arith for bool {
     fn abs(self) -> Self {
         unreachable!("bool abs is rejected by Tensor")
     }
+    fn bitand(self, other: Self) -> Self {
+        self & other
+    }
+    fn bitor(self, other: Self) -> Self {
+        self | other
+    }
+    fn bitxor(self, other: Self) -> Self {
+        self ^ other
+    }
+    fn bitnot(self) -> Self {
+        !self
+    }
 }
 
 /// Int64 arithmetic wraps on overflow, like PyTorch's two's-complement kernels.
@@ -325,6 +373,18 @@ impl Arith for i64 {
     }
     fn abs(self) -> Self {
         self.wrapping_abs()
+    }
+    fn bitand(self, other: Self) -> Self {
+        self & other
+    }
+    fn bitor(self, other: Self) -> Self {
+        self | other
+    }
+    fn bitxor(self, other: Self) -> Self {
+        self ^ other
+    }
+    fn bitnot(self) -> Self {
+        !self
     }
 }
 
@@ -382,6 +442,18 @@ macro_rules! float_arith {
             }
             fn abs(self) -> Self {
                 <$type>::abs(self)
+            }
+            fn bitand(self, _: Self) -> Self {
+                unreachable!("bitwise operations on floats are rejected by Tensor")
+            }
+            fn bitor(self, _: Self) -> Self {
+                unreachable!("bitwise operations on floats are rejected by Tensor")
+            }
+            fn bitxor(self, _: Self) -> Self {
+                unreachable!("bitwise operations on floats are rejected by Tensor")
+            }
+            fn bitnot(self) -> Self {
+                unreachable!("bitwise operations on floats are rejected by Tensor")
             }
         }
     )*};
@@ -540,6 +612,7 @@ fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, Ten
         UnaryOp::Neg => convert(input, T::neg),
         UnaryOp::Abs => convert(input, T::abs),
         UnaryOp::Square => convert(input, |value| value.mul(value)),
+        UnaryOp::BitNot => convert(input, T::bitnot),
     }
 }
 
@@ -560,6 +633,9 @@ fn contiguous_values<T: Arith>(left: &[T], right: &[T], operation: BinaryOp) -> 
             .zip(right)
             .map(|(&x, &y)| x.minimum(y))
             .collect(),
+        BinaryOp::BitAnd => left.iter().zip(right).map(|(&x, &y)| x.bitand(y)).collect(),
+        BinaryOp::BitOr => left.iter().zip(right).map(|(&x, &y)| x.bitor(y)).collect(),
+        BinaryOp::BitXor => left.iter().zip(right).map(|(&x, &y)| x.bitxor(y)).collect(),
     }
 }
 
@@ -569,6 +645,16 @@ fn broadcast_values<T: Arith>(
     operation: BinaryOp,
     layout: &BroadcastLayout<'_>,
 ) -> Result<Vec<T>, TensorError> {
+    broadcast_map(left, right, layout, |x, y| operation.apply(x, y))
+}
+
+/// Apply `function` to each pair of broadcast operand elements, in output order.
+fn broadcast_map<T: Copy, U>(
+    left: &[T],
+    right: &[T],
+    layout: &BroadcastLayout<'_>,
+    function: impl Fn(T, T) -> U,
+) -> Result<Vec<U>, TensorError> {
     let mut data = reserve(layout.len)?;
     for flat_index in 0..layout.len {
         let mut left_offset = 0;
@@ -578,9 +664,29 @@ fn broadcast_values<T: Arith>(
             left_offset += coordinate * layout.left_strides[axis];
             right_offset += coordinate * layout.right_strides[axis];
         }
-        data.push(operation.apply(left[left_offset], right[right_offset]));
+        data.push(function(left[left_offset], right[right_offset]));
     }
     Ok(data)
+}
+
+fn compare_values<T: Arith>(
+    left: &[T],
+    right: &[T],
+    comparison: Comparison,
+    layout: Option<&BroadcastLayout<'_>>,
+) -> Result<Vec<bool>, TensorError> {
+    match layout {
+        Some(layout) => broadcast_map(left, right, layout, |x, y| comparison.apply(x, y)),
+        None => {
+            let mut data = reserve(left.len())?;
+            data.extend(
+                left.iter()
+                    .zip(right)
+                    .map(|(&x, &y)| comparison.apply(x, y)),
+            );
+            Ok(data)
+        }
+    }
 }
 
 /// Run a generic kernel on two storages that share a dtype, keeping that dtype.
@@ -705,6 +811,37 @@ impl Storage {
         operation: BinaryOp,
     ) -> Result<Self, TensorError> {
         same_dtype!(self, other, (left, right) => contiguous_values(left, right, operation))
+    }
+
+    /// Compare two same-dtype storages elementwise into bool storage.
+    pub fn compare(
+        &self,
+        other: &Self,
+        comparison: Comparison,
+        layout: Option<BroadcastLayout<'_>>,
+    ) -> Result<Self, TensorError> {
+        let compare = |left: &CpuData, right: &CpuData| -> Result<Vec<bool>, TensorError> {
+            match (left, right) {
+                (CpuData::Bool(l), CpuData::Bool(r)) => {
+                    compare_values(l, r, comparison, layout.as_ref())
+                }
+                (CpuData::Int64(l), CpuData::Int64(r)) => {
+                    compare_values(l, r, comparison, layout.as_ref())
+                }
+                (CpuData::Float32(l), CpuData::Float32(r)) => {
+                    compare_values(l, r, comparison, layout.as_ref())
+                }
+                (CpuData::Float64(l), CpuData::Float64(r)) => {
+                    compare_values(l, r, comparison, layout.as_ref())
+                }
+                _ => Err(TensorError("Binary operands must share a dtype".into())),
+            }
+        };
+        match (self, other) {
+            (Self::Cpu(left), Self::Cpu(right)) => {
+                Ok(Self::Cpu(CpuData::Bool(compare(left, right)?)))
+            }
+        }
     }
 
     pub fn binary_broadcast(

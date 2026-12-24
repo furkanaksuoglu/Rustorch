@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — Reshape and dimension reordering
+
+- Add `reshape`, `view`, `flatten`, `squeeze`, `unsqueeze`, `transpose`, `permute`, `t()` and `.T` for every dtype.
+  - In Rust: `reshape`, `view`, `flatten`, `squeeze`, `squeeze_dims`, `unsqueeze`, `transpose`, `permute`, `t` and `reversed_dims`.
+  - In Python, shapes and dims are accepted as separate ints or as one list/tuple (`t.reshape(2, 3)` and `t.reshape((2, 3))`).
+- Follows PyTorch's rules and messages:
+  - One inferred `-1` dimension; "invalid for input of size" errors.
+  - The ambiguous `-1` with zero elements is rejected.
+  - Negative dims wrap; out-of-range and repeated dims raise errors.
+  - Zero-dimensional tensors are handled (flatten gives `[1]`; dim 0/-1 is accepted).
+  - `t()` rejects more than two dimensions.
+  - Missing, bool and float sizes raise `TypeError`.
+- `reshape`, `view`, `flatten`, `squeeze` and `unsqueeze` produce the same contiguous shape and strides as PyTorch.
+- Known difference: PyTorch returns `transpose`, `permute`, `t()` and `.T` as strided views sharing storage. Rustorch storage is contiguous-only, so these return a contiguous copy with the same values, shape and dtype; for example, `t()` of a 2×3 tensor has strides `[2, 1]` where PyTorch's view has `(1, 3)`. Without in-place operations the copy is not observable except through `strides`. Strided views are future work.
+- Add native integration tests and 272 official PyTorch 2.9.1 checks, all passing. They cover every dtype × 68 operation/shape/argument cases, including errors and zero-size and zero-dimensional tensors. The reordering operations are compared against a fresh contiguous clone (`.contiguous()` keeps view strides for empty tensors).
+- Not supported: `view` on non-contiguous storage (there is none yet), `reshape` with `torch.Size`, named dimensions, `movedim`/`swapaxes` aliases, `mT`/`H`, and autograd.
 ## Unreleased — Compressed CI test evidence
 
 - `scripts/ci/evidence.py` uploads the sanitized JUnit report as `pytest.xml.gz` instead of an uncompressed `pytest.xml`. The approved 1 MiB upload bound now applies to the two compressed files together. The uncompressed report keeps the existing 16 MiB artifact bound.

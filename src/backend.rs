@@ -675,6 +675,15 @@ impl Storage {
         Ok(keep_dtype!(self, input => vec![operation.apply(input)?]))
     }
 
+    /// A new storage holding the elements at `offsets`, in order.
+    pub fn gather(&self, offsets: &[usize]) -> Result<Self, TensorError> {
+        Ok(keep_dtype!(self, input => {
+            let mut output = reserve(offsets.len())?;
+            output.extend(offsets.iter().map(|&offset| input[offset]));
+            output
+        }))
+    }
+
     /// Reduce, for each output base offset, the elements at `base + offset`.
     pub fn reduce_gathered(
         &self,

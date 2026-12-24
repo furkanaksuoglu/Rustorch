@@ -23,7 +23,7 @@ Documented/explicit public symbols: 9,276; fully verified: 0.
 - [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
 <!-- RUSTORCH-DASHBOARD:END -->
 
-The production implementation currently covers dense contiguous CPU tensors: bool/int64/float32/float64 creation and dtype conversion, broadcasting elementwise arithmetic with PyTorch type promotion (add, sub, mul, div, maximum, minimum, neg, abs, square), including Python number operands, reductions over all or selected dimensions with keepdim (sum, mean, prod, amax, amin) 1-D/2-D matmul, and reshape/view/flatten/squeeze/unsqueeze/transpose/permute (reordering returns contiguous copies), all for every dtype. Full API, overload, device and autograd parity remain in development.
+The production implementation currently covers dense contiguous CPU tensors: bool/int64/float32/float64 creation and dtype conversion, broadcasting elementwise arithmetic with PyTorch type promotion (add, sub, mul, div, maximum, minimum, neg, abs, square), including Python number operands; comparisons and bitwise operations; reductions over all or selected dimensions with keepdim (sum, mean, prod, amax, amin) 1-D/2-D matmul, and reshape/view/flatten/squeeze/unsqueeze/transpose/permute (reordering returns contiguous copies), all for every dtype. Full API, overload, device and autograd parity remain in development.
 
 ## Local development
 

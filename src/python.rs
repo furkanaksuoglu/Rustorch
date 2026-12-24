@@ -3,7 +3,8 @@
 // PyResult, which current clippy flags; PyO3 0.23 removed the conversion.
 #![allow(clippy::useless_conversion)]
 
-use crate::{DType, Scalar, Tensor, TensorError};
+use crate::{Comparison, DType, Scalar, Tensor, TensorError};
+use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyTuple};
@@ -59,16 +60,19 @@ fn int_args(args: &Bound<'_, PyTuple>) -> PyResult<Vec<isize>> {
     args.iter().map(|item| int_dim(&item)).collect()
 }
 
-type TensorOp = fn(&Tensor, &Tensor) -> Result<Tensor, TensorError>;
-type ScalarOp = fn(&Tensor, Scalar) -> Result<Tensor, TensorError>;
+/// The tensor-tensor and tensor-number forms of one binary operation.
+trait TensorOp: Fn(&Tensor, &Tensor) -> Result<Tensor, TensorError> {}
+impl<F: Fn(&Tensor, &Tensor) -> Result<Tensor, TensorError>> TensorOp for F {}
+trait ScalarOp: Fn(&Tensor, Scalar) -> Result<Tensor, TensorError> {}
+impl<F: Fn(&Tensor, Scalar) -> Result<Tensor, TensorError>> ScalarOp for F {}
 
 /// Apply `tensor_op` to a Tensor operand or `scalar_op` to a Python bool, int
 /// or float; `None` for any other operand type.
 fn dispatch(
     this: &Tensor,
     other: &Bound<'_, PyAny>,
-    tensor_op: TensorOp,
-    scalar_op: ScalarOp,
+    tensor_op: impl TensorOp,
+    scalar_op: impl ScalarOp,
 ) -> PyResult<Option<Tensor>> {
     if let Ok(tensor) = other.extract::<PyRef<'_, Tensor>>() {
         return Ok(Some(tensor_op(this, &tensor)?));
@@ -91,8 +95,8 @@ fn dispatch(
 fn method(
     this: &Tensor,
     other: &Bound<'_, PyAny>,
-    tensor_op: TensorOp,
-    scalar_op: ScalarOp,
+    tensor_op: impl TensorOp,
+    scalar_op: impl ScalarOp,
 ) -> PyResult<Tensor> {
     dispatch(this, other, tensor_op, scalar_op)?.ok_or_else(|| {
         PyTypeError::new_err(format!(
@@ -105,13 +109,26 @@ fn method(
     })
 }
 
+fn compare_method(
+    this: &Tensor,
+    other: &Bound<'_, PyAny>,
+    comparison: Comparison,
+) -> PyResult<Tensor> {
+    method(
+        this,
+        other,
+        |a, b| a.compare(b, comparison),
+        |a, s| a.compare_scalar(s, comparison),
+    )
+}
+
 /// Operator form (`t + x`): unsupported operand types return NotImplemented,
 /// so Python raises its usual TypeError.
 fn operator(
     this: &Tensor,
     other: &Bound<'_, PyAny>,
-    tensor_op: TensorOp,
-    scalar_op: ScalarOp,
+    tensor_op: impl TensorOp,
+    scalar_op: impl ScalarOp,
 ) -> PyResult<PyObject> {
     let py = other.py();
     Ok(match dispatch(this, other, tensor_op, scalar_op)? {
@@ -363,6 +380,130 @@ impl Tensor {
     #[pyo3(name = "__truediv__")]
     fn py_dunder_truediv(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
         operator(self, other, Self::div, Self::div_scalar)
+    }
+
+    /// `==`, `!=`, `<`, `<=`, `>`, `>=` against a Tensor or a Python number.
+    /// Other operand types return NotImplemented, so `t == "a"` is False as in PyTorch.
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
+        let comparison = match op {
+            CompareOp::Eq => Comparison::Eq,
+            CompareOp::Ne => Comparison::Ne,
+            CompareOp::Lt => Comparison::Lt,
+            CompareOp::Le => Comparison::Le,
+            CompareOp::Gt => Comparison::Gt,
+            CompareOp::Ge => Comparison::Ge,
+        };
+        operator(
+            self,
+            other,
+            |a, b| a.compare(b, comparison),
+            |a, s| a.compare_scalar(s, comparison),
+        )
+    }
+
+    /// Hash by identity, like `torch.Tensor`; defining `==` would otherwise remove it.
+    fn __hash__(slf: &Bound<'_, Self>) -> isize {
+        slf.as_ptr() as isize
+    }
+
+    /// Truth value of a one-element tensor; other sizes raise, like PyTorch.
+    fn __bool__(&self) -> Result<bool, TensorError> {
+        self.is_truthy()
+    }
+
+    #[pyo3(name = "eq")]
+    fn py_eq(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        compare_method(self, other, Comparison::Eq)
+    }
+
+    #[pyo3(name = "ne")]
+    fn py_ne(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        compare_method(self, other, Comparison::Ne)
+    }
+
+    #[pyo3(name = "lt")]
+    fn py_lt(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        compare_method(self, other, Comparison::Lt)
+    }
+
+    #[pyo3(name = "le")]
+    fn py_le(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        compare_method(self, other, Comparison::Le)
+    }
+
+    #[pyo3(name = "gt")]
+    fn py_gt(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        compare_method(self, other, Comparison::Gt)
+    }
+
+    #[pyo3(name = "ge")]
+    fn py_ge(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        compare_method(self, other, Comparison::Ge)
+    }
+
+    #[pyo3(name = "bitwise_and")]
+    fn py_bitwise_and(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, other, Self::bitwise_and, Self::bitwise_and_scalar)
+    }
+
+    #[pyo3(name = "bitwise_or")]
+    fn py_bitwise_or(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, other, Self::bitwise_or, Self::bitwise_or_scalar)
+    }
+
+    #[pyo3(name = "bitwise_xor")]
+    fn py_bitwise_xor(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, other, Self::bitwise_xor, Self::bitwise_xor_scalar)
+    }
+
+    #[pyo3(name = "bitwise_not")]
+    fn py_bitwise_not(&self) -> Result<Self, TensorError> {
+        self.bitwise_not()
+    }
+
+    /// `~t`: like PyTorch, floats raise TypeError here (the method raises ValueError).
+    fn __invert__(&self) -> PyResult<Self> {
+        if matches!(self.dtype(), DType::Float32 | DType::Float64) {
+            return Err(PyTypeError::new_err(
+                "~ (operator.invert) is only implemented on integer and Boolean-type tensors",
+            ));
+        }
+        Ok(self.bitwise_not()?)
+    }
+
+    fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, Self::bitwise_and, Self::bitwise_and_scalar)
+    }
+
+    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, Self::bitwise_or, Self::bitwise_or_scalar)
+    }
+
+    fn __xor__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, Self::bitwise_xor, Self::bitwise_xor_scalar)
+    }
+
+    // Bitwise operations are commutative, so `1 & t` equals `t & 1`.
+    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(
+            self,
+            other,
+            |a, b| b.bitwise_and(a),
+            Self::bitwise_and_scalar,
+        )
+    }
+
+    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, |a, b| b.bitwise_or(a), Self::bitwise_or_scalar)
+    }
+
+    fn __rxor__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(
+            self,
+            other,
+            |a, b| b.bitwise_xor(a),
+            Self::bitwise_xor_scalar,
+        )
     }
 
     // Reflected operators (`2 - t`) have the other operand on the left.

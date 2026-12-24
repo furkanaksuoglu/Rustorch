@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — Comparisons, bitwise operations and truth values
+
+- Add `==`, `!=`, `<`, `<=`, `>`, `>=` and the `eq`/`ne`/`lt`/`le`/`gt`/`ge` methods. They take tensors or Python numbers on either side and return bool tensors.
+  - In Rust: the `Comparison` enum with `compare` and `compare_scalar`.
+  - Operands promote like arithmetic, including wrapped-number and zero-dimensional rules, and broadcast. An int64 tensor compared with a Python float is compared in float32, so `tensor([2**24 + 1]) == 16777216.0` is True, as in PyTorch.
+  - Comparisons follow IEEE rules: NaN is unequal to everything and unordered, and -0.0 equals +0.0.
+- Add `&`, `|`, `^`, `~` (with reflected forms) and `bitwise_and`/`bitwise_or`/`bitwise_xor`/`bitwise_not`, plus `*_scalar` variants in Rust.
+  - They are logical for bool and two's-complement bitwise for int64, with the same promotion (`bool_tensor & 1` is int64).
+  - Float results raise PyTorch's `"bitwise_and_cpu" not implemented for 'Float'`-style errors, and `~` on a float tensor raises `TypeError`.
+- Add `bool(tensor)` (`is_truthy` in Rust) for one-element tensors, with PyTorch's "ambiguous" errors for zero or several elements. Without it, every Python tensor was truthy, so `if t > 0:` silently passed.
+- Tensors hash by identity, like `torch.Tensor`. Comparing with unsupported types follows Python's fallback: `t == "a"` is False, `t < "a"` raises `TypeError`.
+- Elementwise kernels now share one broadcasting map, so comparisons and arithmetic use the same layout code.
+- Add native integration tests and 1,002 official PyTorch 2.9.1 checks, all exact:
+  - All 16 dtype pairs for every comparison, across same-shape, broadcast and zero-dimensional layouts.
+  - 8 scalars, including 2^24+1, ±0.0, NaN and infinity, in both operand orders.
+  - Bitwise operators and methods for all dtype pairs and scalars, including the float errors.
+  - `~`/`bitwise_not` on every dtype.
+  - Truth values.
+- Not supported: `logical_and`/`logical_or`/`logical_xor`/`logical_not`, shifts (`<<`, `>>`), in-place operators, `torch.eq`-style functions and `equal`/`allclose`.
+
 ## Unreleased — Reshape and dimension reordering
 
 - Add `reshape`, `view`, `flatten`, `squeeze`, `unsqueeze`, `transpose`, `permute`, `t()` and `.T` for every dtype.

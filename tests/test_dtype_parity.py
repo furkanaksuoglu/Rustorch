@@ -108,12 +108,10 @@ def test_construction_does_not_convert_element_types():
 
 
 @pytest.mark.parametrize("dtype", ["bool", "int64", "float64"])
-def test_other_operations_are_explicitly_float32_only(dtype):
+def test_reductions_and_matmul_are_explicitly_float32_only(dtype):
     tensor = rustorch.Tensor.ones([2, 2], dtype=dtype)
     float32 = rustorch.Tensor.ones([2, 2])
-    for call in (tensor.neg, tensor.abs, tensor.square, tensor.sum, tensor.mean, tensor.prod,
-                 tensor.amax, tensor.amin, lambda: tensor.add(float32),
-                 lambda: float32.mul(tensor),
+    for call in (tensor.sum, tensor.mean, tensor.prod, tensor.amax, tensor.amin,
                  lambda: tensor.matmul(float32), lambda: float32 @ tensor):
         with pytest.raises(ValueError, match=f"only float32 tensors, got {dtype}"):
             call()

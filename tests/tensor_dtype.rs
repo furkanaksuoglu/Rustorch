@@ -90,15 +90,14 @@ fn casting_follows_pytorch_cpu_rules() {
 }
 
 #[test]
-fn other_operations_reject_non_float32_tensors() {
+fn reductions_and_matmul_reject_non_float32_tensors() {
     let ints = Tensor::ones_dtype(vec![2], DType::Int64).unwrap();
     let floats = Tensor::ones(vec![2]).unwrap();
     for result in [
-        ints.neg(),
         ints.sum(),
-        ints.add(&floats),
-        floats.mul(&ints),
+        ints.amax(),
         ints.matmul(&floats),
+        floats.matmul(&ints),
     ] {
         assert_eq!(
             result.unwrap_err().to_string(),

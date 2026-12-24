@@ -13,10 +13,11 @@
 //! }
 //! ```
 
+use std::borrow::Cow;
 use std::fmt;
 
 mod backend;
-use backend::{BinaryOp, BroadcastLayout, ReduceOp, Storage};
+use backend::{BinaryOp, BroadcastLayout, ReduceOp, Storage, UnaryOp};
 pub use backend::{DType, Device, Element};
 
 #[cfg(feature = "python")]
@@ -75,6 +76,30 @@ fn matmul_batched_error() -> TensorError {
     TensorError("matmul currently supports only 1-D and 2-D operands".to_string())
 }
 
+/// Kind used by PyTorch type promotion: bool < integer < floating point.
+fn category(dtype: DType) -> u8 {
+    match dtype {
+        DType::Bool => 0,
+        DType::Int64 => 1,
+        DType::Float32 | DType::Float64 => 2,
+    }
+}
+
+/// `torch.result_type` for two tensors. A zero-dimensional operand decides
+/// the dtype only when its category is higher than the dimensioned operand's.
+fn result_type(left: &Tensor, right: &Tensor) -> DType {
+    let (a, b) = (left.dtype(), right.dtype());
+    let wider = if a as u8 >= b as u8 { a } else { b };
+    match (left.ndim() == 0, right.ndim() == 0) {
+        (false, true) if category(b) <= category(a) => a,
+        (true, false) if category(a) <= category(b) => b,
+        _ => wider,
+    }
+}
+
+const BOOL_MASK_HINT: &str =
+    "If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.";
+
 fn check_same_shape(a: &[usize], b: &[usize]) -> Result<(), String> {
     if a != b {
         return Err(format!("Shape mismatch: {a:?} and {b:?}"));
@@ -103,8 +128,9 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, TensorError> 
 
 /// Dense tensor metadata and backend-owned storage.
 ///
-/// Storage is contiguous CPU memory of one `DType`. Construction and `to`
-/// support every dtype; the other operations currently require float32.
+/// Storage is contiguous CPU memory of one `DType`. Construction, `to` and
+/// elementwise operations (with PyTorch type promotion) support every dtype;
+/// reductions and matmul currently require float32.
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch"))]
 #[derive(Clone, Debug)]
 pub struct Tensor {
@@ -231,34 +257,50 @@ impl Tensor {
         Ok(())
     }
 
-    /// Return a new contiguous CPU float32 tensor with each element negated.
+    /// Borrow the storage when it already has `dtype`, otherwise convert a copy.
+    fn storage_as(&self, dtype: DType) -> Result<Cow<'_, Storage>, TensorError> {
+        if self.dtype() == dtype {
+            Ok(Cow::Borrowed(&self.storage))
+        } else {
+            Ok(Cow::Owned(self.storage.cast(dtype)?))
+        }
+    }
+
+    fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
+        self.validate()?;
+        let input = match (operation, self.dtype()) {
+            (UnaryOp::Neg, DType::Bool) => {
+                return Err(TensorError(format!(
+                "Negation, the `-` operator, on a bool tensor is not supported. {BOOL_MASK_HINT}"
+            )))
+            }
+            (UnaryOp::Abs, DType::Bool) => {
+                return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()))
+            }
+            // torch.square computes pow(x, 2), which promotes bool to int64.
+            (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
+            _ => Cow::Borrowed(&self.storage),
+        };
+        Ok(Self {
+            storage: input.unary(operation)?,
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+        })
+    }
+
+    /// Return a new tensor with each element negated; int64 wraps and bool is rejected.
     pub fn neg(&self) -> Result<Self, TensorError> {
-        self.validate()?;
-        Ok(Self {
-            storage: self.storage.neg_contiguous()?,
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
-        })
+        self.unary(UnaryOp::Neg)
     }
 
-    /// Return a new contiguous CPU float32 tensor with the absolute value of each element.
+    /// Return a new tensor with each absolute value; int64 wraps and bool is rejected.
     pub fn abs(&self) -> Result<Self, TensorError> {
-        self.validate()?;
-        Ok(Self {
-            storage: self.storage.abs_contiguous()?,
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
-        })
+        self.unary(UnaryOp::Abs)
     }
 
-    /// Return a new contiguous CPU float32 tensor with each element squared.
+    /// Return a new tensor with each element squared; bool promotes to int64.
     pub fn square(&self) -> Result<Self, TensorError> {
-        self.validate()?;
-        Ok(Self {
-            storage: self.storage.square_contiguous()?,
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
-        })
+        self.unary(UnaryOp::Square)
     }
 
     fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
@@ -341,10 +383,30 @@ impl Tensor {
     fn binary(&self, other: &Self, operation: BinaryOp) -> Result<Self, TensorError> {
         self.validate()?;
         other.validate()?;
+        let bools = (self.dtype() == DType::Bool, other.dtype() == DType::Bool);
+        if operation == BinaryOp::Sub && bools != (false, false) {
+            return Err(TensorError(if bools == (true, true) {
+                "Subtraction, the `-` operator, with two bool tensors is not supported. \
+                 Use the `^` or `logical_xor()` operator instead."
+                    .into()
+            } else {
+                format!(
+                    "Subtraction, the `-` operator, with a bool tensor is not supported. {BOOL_MASK_HINT}"
+                )
+            }));
+        }
+        let mut dtype = result_type(self, other);
+        if operation == BinaryOp::Div && category(dtype) < 2 {
+            // True division promotes integer and bool inputs to the default float32.
+            dtype = DType::Float32;
+        }
+        // shortcut: operands are converted to a full copy first; fuse the cast into
+        // the kernel if mixed-dtype performance matters.
+        let (left, right) = (self.storage_as(dtype)?, other.storage_as(dtype)?);
 
         if check_same_shape(&self.shape, &other.shape).is_ok() {
             return Ok(Self {
-                storage: self.storage.binary_contiguous(&other.storage, operation)?,
+                storage: left.binary_contiguous(&right, operation)?,
                 shape: self.shape.clone(),
                 strides: self.strides.clone(),
             });
@@ -354,8 +416,8 @@ impl Tensor {
         let (len, strides) = layout(&shape)?;
         let left_strides = self.broadcast_strides(shape.len());
         let right_strides = other.broadcast_strides(shape.len());
-        let storage = self.storage.binary_broadcast(
-            &other.storage,
+        let storage = left.binary_broadcast(
+            &right,
             operation,
             BroadcastLayout {
                 shape: &shape,
@@ -395,7 +457,7 @@ impl Tensor {
         self.binary(other, BinaryOp::Mul)
     }
 
-    /// Return the IEEE-754 true quotient of two broadcast-compatible CPU float32 tensors.
+    /// Return the true quotient; integer and bool inputs are divided in float32.
     pub fn div(&self, other: &Self) -> Result<Self, TensorError> {
         self.binary(other, BinaryOp::Div)
     }

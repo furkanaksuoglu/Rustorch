@@ -218,7 +218,7 @@ fn unsupported(dtype: DType) -> TensorError {
     ))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum BinaryOp {
     Add,
     Sub,
@@ -229,48 +229,152 @@ pub(super) enum BinaryOp {
 }
 
 impl BinaryOp {
-    fn apply(self, left: f32, right: f32) -> f32 {
+    fn apply<T: Arith>(self, left: T, right: T) -> T {
         match self {
-            Self::Add => left + right,
-            Self::Sub => left - right,
-            Self::Mul => left * right,
-            Self::Div => left / right,
-            Self::Maximum => maximum(left, right),
-            Self::Minimum => minimum(left, right),
+            Self::Add => left.add(right),
+            Self::Sub => left.sub(right),
+            Self::Mul => left.mul(right),
+            Self::Div => left.div(right),
+            Self::Maximum => left.maximum(right),
+            Self::Minimum => left.minimum(right),
         }
     }
 }
 
-/// IEEE 754-2019 maximum: NaN-propagating and ordering -0.0 below +0.0.
-fn maximum(left: f32, right: f32) -> f32 {
-    if left.is_nan() || right.is_nan() {
-        f32::NAN
-    } else if left == right {
-        // Only signed zeros compare equal with different bits.
-        if left.is_sign_negative() {
-            right
-        } else {
-            left
-        }
-    } else {
-        left.max(right)
+#[derive(Clone, Copy)]
+pub(super) enum UnaryOp {
+    Neg,
+    Abs,
+    Square,
+}
+
+/// Elementwise arithmetic with PyTorch CPU semantics for one element type.
+///
+/// `Tensor` rejects bool subtraction, negation and absolute value and
+/// computes true division in floating point before reaching these kernels,
+/// as PyTorch does; those combinations are therefore unreachable here.
+pub(super) trait Arith: Element {
+    fn add(self, other: Self) -> Self;
+    fn sub(self, other: Self) -> Self;
+    fn mul(self, other: Self) -> Self;
+    fn div(self, other: Self) -> Self;
+    fn maximum(self, other: Self) -> Self;
+    fn minimum(self, other: Self) -> Self;
+    fn neg(self) -> Self;
+    fn abs(self) -> Self;
+}
+
+/// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
+impl Arith for bool {
+    fn add(self, other: Self) -> Self {
+        self | other
+    }
+    fn sub(self, _: Self) -> Self {
+        unreachable!("bool subtraction is rejected by Tensor")
+    }
+    fn mul(self, other: Self) -> Self {
+        self & other
+    }
+    fn div(self, _: Self) -> Self {
+        unreachable!("true division is computed in floating point")
+    }
+    fn maximum(self, other: Self) -> Self {
+        self | other
+    }
+    fn minimum(self, other: Self) -> Self {
+        self & other
+    }
+    fn neg(self) -> Self {
+        unreachable!("bool negation is rejected by Tensor")
+    }
+    fn abs(self) -> Self {
+        unreachable!("bool abs is rejected by Tensor")
     }
 }
 
-/// IEEE 754-2019 minimum: NaN-propagating and ordering -0.0 below +0.0.
-fn minimum(left: f32, right: f32) -> f32 {
-    if left.is_nan() || right.is_nan() {
-        f32::NAN
-    } else if left == right {
-        if left.is_sign_negative() {
-            left
-        } else {
-            right
-        }
-    } else {
-        left.min(right)
+/// Int64 arithmetic wraps on overflow, like PyTorch's two's-complement kernels.
+impl Arith for i64 {
+    fn add(self, other: Self) -> Self {
+        self.wrapping_add(other)
+    }
+    fn sub(self, other: Self) -> Self {
+        self.wrapping_sub(other)
+    }
+    fn mul(self, other: Self) -> Self {
+        self.wrapping_mul(other)
+    }
+    fn div(self, _: Self) -> Self {
+        unreachable!("true division is computed in floating point")
+    }
+    fn maximum(self, other: Self) -> Self {
+        self.max(other)
+    }
+    fn minimum(self, other: Self) -> Self {
+        self.min(other)
+    }
+    fn neg(self) -> Self {
+        self.wrapping_neg()
+    }
+    fn abs(self) -> Self {
+        self.wrapping_abs()
     }
 }
+
+macro_rules! float_arith {
+    ($($type:ty),*) => {$(
+        impl Arith for $type {
+            fn add(self, other: Self) -> Self {
+                self + other
+            }
+            fn sub(self, other: Self) -> Self {
+                self - other
+            }
+            fn mul(self, other: Self) -> Self {
+                self * other
+            }
+            fn div(self, other: Self) -> Self {
+                self / other
+            }
+            /// IEEE 754-2019 maximum: NaN-propagating and ordering -0.0 below +0.0.
+            fn maximum(self, other: Self) -> Self {
+                if self.is_nan() || other.is_nan() {
+                    <$type>::NAN
+                } else if self == other {
+                    // Only signed zeros compare equal with different bits.
+                    if self.is_sign_negative() {
+                        other
+                    } else {
+                        self
+                    }
+                } else {
+                    self.max(other)
+                }
+            }
+            /// IEEE 754-2019 minimum: NaN-propagating and ordering -0.0 below +0.0.
+            fn minimum(self, other: Self) -> Self {
+                if self.is_nan() || other.is_nan() {
+                    <$type>::NAN
+                } else if self == other {
+                    if self.is_sign_negative() {
+                        self
+                    } else {
+                        other
+                    }
+                } else {
+                    self.min(other)
+                }
+            }
+            fn neg(self) -> Self {
+                -self
+            }
+            fn abs(self) -> Self {
+                <$type>::abs(self)
+            }
+        }
+    )*};
+}
+
+float_arith!(f32, f64);
 
 /// Whole-tensor reductions producing one float32 value.
 #[derive(Clone, Copy)]
@@ -291,8 +395,8 @@ impl ReduceOp {
             Self::Prod => values.iter().product(),
             Self::Amax | Self::Amin => {
                 let (name, fold): (_, fn(f32, f32) -> f32) = match self {
-                    Self::Amax => ("amax", maximum),
-                    _ => ("amin", minimum),
+                    Self::Amax => ("amax", Arith::maximum),
+                    _ => ("amin", Arith::minimum),
                 };
                 let (&first, rest) = values.split_first().ok_or_else(|| {
                     TensorError(format!(
@@ -352,20 +456,89 @@ fn reserve_zeroed<T: Element>(len: usize) -> Result<Vec<T>, TensorError> {
     Ok(unsafe { Vec::from_raw_parts(pointer, len, len) })
 }
 
-pub(super) fn ew_add(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b).map(|(x, y)| x + y).collect()
+pub(super) fn ew_add<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
+    a.iter().zip(b).map(|(&x, &y)| x.add(y)).collect()
 }
 
-pub(super) fn ew_sub(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b).map(|(x, y)| x - y).collect()
+pub(super) fn ew_sub<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
+    a.iter().zip(b).map(|(&x, &y)| x.sub(y)).collect()
 }
 
-pub(super) fn ew_mul(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b).map(|(x, y)| x * y).collect()
+pub(super) fn ew_mul<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
+    a.iter().zip(b).map(|(&x, &y)| x.mul(y)).collect()
 }
 
-pub(super) fn ew_div(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b).map(|(x, y)| x / y).collect()
+pub(super) fn ew_div<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
+    a.iter().zip(b).map(|(&x, &y)| x.div(y)).collect()
+}
+
+fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, TensorError> {
+    match operation {
+        UnaryOp::Neg => convert(input, T::neg),
+        UnaryOp::Abs => convert(input, T::abs),
+        UnaryOp::Square => convert(input, |value| value.mul(value)),
+    }
+}
+
+// Matching the operation outside the loop keeps each kernel monomorphic and vectorizable.
+fn contiguous_values<T: Arith>(left: &[T], right: &[T], operation: BinaryOp) -> Vec<T> {
+    match operation {
+        BinaryOp::Add => ew_add(left, right),
+        BinaryOp::Sub => ew_sub(left, right),
+        BinaryOp::Mul => ew_mul(left, right),
+        BinaryOp::Div => ew_div(left, right),
+        BinaryOp::Maximum => left
+            .iter()
+            .zip(right)
+            .map(|(&x, &y)| x.maximum(y))
+            .collect(),
+        BinaryOp::Minimum => left
+            .iter()
+            .zip(right)
+            .map(|(&x, &y)| x.minimum(y))
+            .collect(),
+    }
+}
+
+fn broadcast_values<T: Arith>(
+    left: &[T],
+    right: &[T],
+    operation: BinaryOp,
+    layout: &BroadcastLayout<'_>,
+) -> Result<Vec<T>, TensorError> {
+    let mut data = reserve(layout.len)?;
+    for flat_index in 0..layout.len {
+        let mut left_offset = 0;
+        let mut right_offset = 0;
+        for (axis, &stride) in layout.strides.iter().enumerate() {
+            let coordinate = flat_index / stride % layout.shape[axis];
+            left_offset += coordinate * layout.left_strides[axis];
+            right_offset += coordinate * layout.right_strides[axis];
+        }
+        data.push(operation.apply(left[left_offset], right[right_offset]));
+    }
+    Ok(data)
+}
+
+/// Run a generic kernel on two storages that share a dtype, keeping that dtype.
+macro_rules! same_dtype {
+    ($left:expr, $right:expr, ($l:ident, $r:ident) => $body:expr) => {
+        match ($left, $right) {
+            (Storage::Cpu(CpuData::Bool($l)), Storage::Cpu(CpuData::Bool($r))) => {
+                Ok(Storage::Cpu(CpuData::Bool($body)))
+            }
+            (Storage::Cpu(CpuData::Int64($l)), Storage::Cpu(CpuData::Int64($r))) => {
+                Ok(Storage::Cpu(CpuData::Int64($body)))
+            }
+            (Storage::Cpu(CpuData::Float32($l)), Storage::Cpu(CpuData::Float32($r))) => {
+                Ok(Storage::Cpu(CpuData::Float32($body)))
+            }
+            (Storage::Cpu(CpuData::Float64($l)), Storage::Cpu(CpuData::Float64($r))) => {
+                Ok(Storage::Cpu(CpuData::Float64($body)))
+            }
+            _ => Err(TensorError("Binary operands must share a dtype".into())),
+        }
+    };
 }
 
 impl Storage {
@@ -443,16 +616,21 @@ impl Storage {
         Self::Cpu(CpuData::Float32(data))
     }
 
-    pub fn neg_contiguous(&self) -> Result<Self, TensorError> {
-        Ok(Self::cpu_f32(convert(self.f32()?, |value| -value)?))
-    }
-
-    pub fn abs_contiguous(&self) -> Result<Self, TensorError> {
-        Ok(Self::cpu_f32(convert(self.f32()?, f32::abs)?))
-    }
-
-    pub fn square_contiguous(&self) -> Result<Self, TensorError> {
-        Ok(Self::cpu_f32(convert(self.f32()?, |value| value * value)?))
+    pub fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
+        Ok(match self {
+            Self::Cpu(CpuData::Bool(input)) => {
+                Self::Cpu(CpuData::Bool(unary_values(input, operation)?))
+            }
+            Self::Cpu(CpuData::Int64(input)) => {
+                Self::Cpu(CpuData::Int64(unary_values(input, operation)?))
+            }
+            Self::Cpu(CpuData::Float32(input)) => {
+                Self::Cpu(CpuData::Float32(unary_values(input, operation)?))
+            }
+            Self::Cpu(CpuData::Float64(input)) => {
+                Self::Cpu(CpuData::Float64(unary_values(input, operation)?))
+            }
+        })
     }
 
     pub fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
@@ -482,18 +660,7 @@ impl Storage {
         other: &Self,
         operation: BinaryOp,
     ) -> Result<Self, TensorError> {
-        let (left, right) = (self.f32()?, other.f32()?);
-        Ok(Self::cpu_f32(match operation {
-            BinaryOp::Add => ew_add(left, right),
-            BinaryOp::Sub => ew_sub(left, right),
-            BinaryOp::Mul => ew_mul(left, right),
-            BinaryOp::Div => ew_div(left, right),
-            BinaryOp::Maximum | BinaryOp::Minimum => left
-                .iter()
-                .zip(right)
-                .map(|(&x, &y)| operation.apply(x, y))
-                .collect(),
-        }))
+        same_dtype!(self, other, (left, right) => contiguous_values(left, right, operation))
     }
 
     pub fn binary_broadcast(
@@ -502,19 +669,7 @@ impl Storage {
         operation: BinaryOp,
         layout: BroadcastLayout<'_>,
     ) -> Result<Self, TensorError> {
-        let (left, right) = (self.f32()?, other.f32()?);
-        let mut data = reserve(layout.len)?;
-        for flat_index in 0..layout.len {
-            let mut left_offset = 0;
-            let mut right_offset = 0;
-            for (axis, &stride) in layout.strides.iter().enumerate() {
-                let coordinate = flat_index / stride % layout.shape[axis];
-                left_offset += coordinate * layout.left_strides[axis];
-                right_offset += coordinate * layout.right_strides[axis];
-            }
-            data.push(operation.apply(left[left_offset], right[right_offset]));
-        }
-        Ok(Self::cpu_f32(data))
+        same_dtype!(self, other, (left, right) => broadcast_values(left, right, operation, &layout)?)
     }
 }
 

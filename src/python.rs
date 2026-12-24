@@ -15,18 +15,37 @@ impl From<TensorError> for PyErr {
     }
 }
 
+fn type_name(value: &Bound<'_, PyAny>) -> String {
+    value
+        .get_type()
+        .name()
+        .map_or_else(|_| "?".into(), |name| name.to_string())
+}
+
 /// One reduction dim: a Python int, but not a bool (as in PyTorch).
 fn int_dim(value: &Bound<'_, PyAny>) -> PyResult<isize> {
     if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
         return Err(PyTypeError::new_err(format!(
             "dim must be an int or a sequence of ints, not {}",
-            value
-                .get_type()
-                .name()
-                .map_or_else(|_| "?".into(), |name| name.to_string())
+            type_name(value)
         )));
     }
     value.extract()
+}
+
+/// The `dim` of `cat` and `stack`: one int, so None and sequences are rejected.
+struct JoinDim(isize);
+
+impl<'py> FromPyObject<'py> for JoinDim {
+    fn extract_bound(value: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(format!(
+                "must be int, not {}",
+                type_name(value)
+            )));
+        }
+        value.extract().map(Self)
+    }
 }
 
 /// Reduction dims from None (every dim), an int, or a list or tuple of ints.
@@ -230,6 +249,50 @@ fn py_where(
         required_operand(input, "input")?,
         required_operand(other, "other")?,
     )
+}
+
+/// The tensors of a list or tuple, with PyTorch's errors for anything else.
+fn tensor_list<'py>(
+    tensors: &Bound<'py, PyAny>,
+    function: &str,
+) -> PyResult<Vec<PyRef<'py, Tensor>>> {
+    if !tensors.is_instance_of::<PyList>() && !tensors.is_instance_of::<PyTuple>() {
+        return Err(PyTypeError::new_err(format!(
+            "{function}(): argument 'tensors' (position 1) must be tuple of Tensors, not {}",
+            type_name(tensors)
+        )));
+    }
+    tensors
+        .iter()?
+        .enumerate()
+        .map(|(position, item)| {
+            let item = item?;
+            item.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "expected Tensor as element {position} in argument 0, but got {}",
+                    type_name(&item)
+                ))
+            })
+        })
+        .collect()
+}
+
+/// `torch.cat(tensors, dim=0)`.
+#[pyfunction]
+#[pyo3(name = "cat", signature = (tensors, dim = JoinDim(0)))]
+fn py_cat(tensors: &Bound<'_, PyAny>, dim: JoinDim) -> PyResult<Tensor> {
+    let tensors = tensor_list(tensors, "cat")?;
+    let tensors: Vec<&Tensor> = tensors.iter().map(|tensor| &**tensor).collect();
+    Ok(Tensor::cat(&tensors, dim.0)?)
+}
+
+/// `torch.stack(tensors, dim=0)`.
+#[pyfunction]
+#[pyo3(name = "stack", signature = (tensors, dim = JoinDim(0)))]
+fn py_stack(tensors: &Bound<'_, PyAny>, dim: JoinDim) -> PyResult<Tensor> {
+    let tensors = tensor_list(tensors, "stack")?;
+    let tensors: Vec<&Tensor> = tensors.iter().map(|tensor| &**tensor).collect();
+    Ok(Tensor::stack(&tensors, dim.0)?)
 }
 
 /// Method form (`t.add(x)`): unsupported operand types raise TypeError.
@@ -767,5 +830,7 @@ impl Tensor {
 fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Tensor>()?;
     module.add_function(wrap_pyfunction!(py_where, module)?)?;
+    module.add_function(wrap_pyfunction!(py_cat, module)?)?;
+    module.add_function(wrap_pyfunction!(py_stack, module)?)?;
     Ok(())
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — cat and stack
+
+- Add `rustorch.cat(tensors, dim=0)` and `rustorch.stack(tensors, dim=0)` for a list or tuple of tensors of any dtype. In Rust: `Tensor::cat` and `Tensor::stack`.
+  - Tensors of different dtypes promote together.
+  - As in PyTorch, `cat` skips tensors of shape `(0,)`, though they still count for the result dtype.
+- Error messages match PyTorch's, except for arguments of the wrong Python type and dims outside int64, which raise `OverflowError`. Errors PyTorch raises as `RuntimeError` or `IndexError` are `ValueError`, as in Rustorch's other functions.
+- Not supported yet: `out=`, `axis=`, the `concat`/`concatenate` aliases, `hstack`/`vstack`, and NumPy integers as `dim`.
+- Add native integration tests and 184 exact official PyTorch 2.9.1 checks, plus 30 error cases.
+- Reviewed with the ECC `rust-reviewer` and `python-reviewer` agents before submission. Following their findings, `dim=None` is rejected instead of meaning 0, and a wrong `dim` type gets a clearer error.
+
 ## Unreleased — where, clamp, exp, log and sqrt
 
 - Add `rustorch.where(condition, input, other)` and `t.where(condition, other)`. The condition must be bool, all three broadcast, and `input` and `other` can be tensors or Python numbers. In Rust: `Tensor::where_cond`.

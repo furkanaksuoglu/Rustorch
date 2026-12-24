@@ -2,6 +2,7 @@
 
 use crate::TensorError;
 use std::alloc::{alloc_zeroed, Layout};
+use std::borrow::Cow;
 
 /// A device on which Rustorch can allocate and execute tensors.
 ///
@@ -809,7 +810,42 @@ macro_rules! same_dtype {
     };
 }
 
+/// Interleave `outer` rounds of one block from each part, of that part's block length.
+fn concat_values<T: Element>(
+    parts: &[(Cow<'_, Storage>, usize)],
+    outer: usize,
+    len: usize,
+) -> Result<Vec<T>, TensorError> {
+    let parts = parts
+        .iter()
+        .map(|(storage, block)| storage.cpu_values::<T>().map(|values| (values, *block)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| TensorError("Concatenated storages must share a dtype".into()))?;
+    let mut data = reserve(len)?;
+    for round in 0..outer {
+        for &(values, block) in &parts {
+            data.extend_from_slice(&values[round * block..(round + 1) * block]);
+        }
+    }
+    Ok(data)
+}
+
 impl Storage {
+    /// Join `parts`, all of `dtype`, as `outer` rounds of one block from each part.
+    pub fn concat(
+        parts: &[(Cow<'_, Self>, usize)],
+        dtype: DType,
+        outer: usize,
+        len: usize,
+    ) -> Result<Self, TensorError> {
+        Ok(Self::Cpu(match dtype {
+            DType::Bool => CpuData::Bool(concat_values(parts, outer, len)?),
+            DType::Int64 => CpuData::Int64(concat_values(parts, outer, len)?),
+            DType::Float32 => CpuData::Float32(concat_values(parts, outer, len)?),
+            DType::Float64 => CpuData::Float64(concat_values(parts, outer, len)?),
+        }))
+    }
+
     pub fn from_host<T: Element>(data: Vec<T>, device: Device) -> Self {
         match device {
             Device::Cpu => Self::Cpu(T::wrap(data)),

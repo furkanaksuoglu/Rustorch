@@ -1,13 +1,78 @@
 //! Optional Python adapter; tensor computation stays in the native core.
+// PyO3 0.22's generated wrappers convert PyErr into PyErr for methods returning
+// PyResult, which current clippy flags; PyO3 0.23 removed the conversion.
+#![allow(clippy::useless_conversion)]
 
-use crate::{DType, Tensor, TensorError};
-use pyo3::exceptions::PyValueError;
+use crate::{DType, Scalar, Tensor, TensorError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyFloat, PyInt};
 
 impl From<TensorError> for PyErr {
     fn from(error: TensorError) -> Self {
         PyValueError::new_err(error.to_string())
     }
+}
+
+type TensorOp = fn(&Tensor, &Tensor) -> Result<Tensor, TensorError>;
+type ScalarOp = fn(&Tensor, Scalar) -> Result<Tensor, TensorError>;
+
+/// Apply `tensor_op` to a Tensor operand or `scalar_op` to a Python bool, int
+/// or float; `None` for any other operand type.
+fn dispatch(
+    this: &Tensor,
+    other: &Bound<'_, PyAny>,
+    tensor_op: TensorOp,
+    scalar_op: ScalarOp,
+) -> PyResult<Option<Tensor>> {
+    if let Ok(tensor) = other.extract::<PyRef<'_, Tensor>>() {
+        return Ok(Some(tensor_op(this, &tensor)?));
+    }
+    // bool is a subclass of int in Python, so it is checked first.
+    let scalar = if let Ok(flag) = other.downcast::<PyBool>() {
+        Scalar::Bool(flag.is_true())
+    } else if other.is_instance_of::<PyInt>() {
+        // shortcut: ints outside int64 raise OverflowError, where PyTorch wraps them.
+        Scalar::Int(other.extract()?)
+    } else if other.is_instance_of::<PyFloat>() {
+        Scalar::Float(other.extract()?)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(scalar_op(this, scalar)?))
+}
+
+/// Method form (`t.add(x)`): unsupported operand types raise TypeError.
+fn method(
+    this: &Tensor,
+    other: &Bound<'_, PyAny>,
+    tensor_op: TensorOp,
+    scalar_op: ScalarOp,
+) -> PyResult<Tensor> {
+    dispatch(this, other, tensor_op, scalar_op)?.ok_or_else(|| {
+        PyTypeError::new_err(format!(
+            "unsupported operand type: {}",
+            other
+                .get_type()
+                .name()
+                .map_or_else(|_| "?".into(), |name| name.to_string())
+        ))
+    })
+}
+
+/// Operator form (`t + x`): unsupported operand types return NotImplemented,
+/// so Python raises its usual TypeError.
+fn operator(
+    this: &Tensor,
+    other: &Bound<'_, PyAny>,
+    tensor_op: TensorOp,
+    scalar_op: ScalarOp,
+) -> PyResult<PyObject> {
+    let py = other.py();
+    Ok(match dispatch(this, other, tensor_op, scalar_op)? {
+        Some(result) => result.into_py(py),
+        None => py.NotImplemented(),
+    })
 }
 
 #[pymethods]
@@ -152,23 +217,23 @@ impl Tensor {
     }
 
     #[pyo3(name = "add")]
-    fn py_add(&self, other: &Self) -> Result<Self, TensorError> {
-        self.add(other)
+    fn py_add(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, other, Self::add, Self::add_scalar)
     }
 
     #[pyo3(name = "sub")]
-    fn py_sub(&self, other: &Self) -> Result<Self, TensorError> {
-        self.sub(other)
+    fn py_sub(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, other, Self::sub, Self::sub_scalar)
     }
 
     #[pyo3(name = "mul")]
-    fn py_mul(&self, other: &Self) -> Result<Self, TensorError> {
-        self.mul(other)
+    fn py_mul(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, other, Self::mul, Self::mul_scalar)
     }
 
     #[pyo3(name = "div")]
-    fn py_div(&self, other: &Self) -> Result<Self, TensorError> {
-        self.div(other)
+    fn py_div(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, other, Self::div, Self::div_scalar)
     }
 
     #[pyo3(name = "maximum")]
@@ -182,23 +247,44 @@ impl Tensor {
     }
 
     #[pyo3(name = "__add__")]
-    fn py_dunder_add(&self, other: &Self) -> Result<Self, TensorError> {
-        self.__add__(other)
+    fn py_dunder_add(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, Self::add, Self::add_scalar)
     }
 
     #[pyo3(name = "__sub__")]
-    fn py_dunder_sub(&self, other: &Self) -> Result<Self, TensorError> {
-        self.__sub__(other)
+    fn py_dunder_sub(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, Self::sub, Self::sub_scalar)
     }
 
     #[pyo3(name = "__mul__")]
-    fn py_dunder_mul(&self, other: &Self) -> Result<Self, TensorError> {
-        self.__mul__(other)
+    fn py_dunder_mul(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, Self::mul, Self::mul_scalar)
     }
 
     #[pyo3(name = "__truediv__")]
-    fn py_dunder_truediv(&self, other: &Self) -> Result<Self, TensorError> {
-        self.__truediv__(other)
+    fn py_dunder_truediv(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, Self::div, Self::div_scalar)
+    }
+
+    // Reflected operators (`2 - t`) have the other operand on the left.
+    #[pyo3(name = "__radd__")]
+    fn py_dunder_radd(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, |a, b| b.add(a), Self::add_scalar)
+    }
+
+    #[pyo3(name = "__rsub__")]
+    fn py_dunder_rsub(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, |a, b| b.sub(a), Self::rsub_scalar)
+    }
+
+    #[pyo3(name = "__rmul__")]
+    fn py_dunder_rmul(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, |a, b| b.mul(a), Self::mul_scalar)
+    }
+
+    #[pyo3(name = "__rtruediv__")]
+    fn py_dunder_rtruediv(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        operator(self, other, |a, b| b.div(a), Self::rdiv_scalar)
     }
 }
 

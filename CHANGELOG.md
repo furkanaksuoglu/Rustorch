@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — Python number operands
+
+- `+`, `-`, `*` and `/` now accept Python `bool`, `int` and `float` operands on either side (`t + 1`, `2.5 * t`, `1 - t`, `2 / t`), and so do the `add`, `sub`, `mul` and `div` methods. In Rust: the `Scalar` enum, plus `add_scalar`, `sub_scalar`, `rsub_scalar`, `mul_scalar`, `div_scalar` and `rdiv_scalar`.
+- Type promotion follows PyTorch's "wrapped number" rules:
+  - A number never widens a tensor of the same or a higher category (bool < integer < floating point). `float64_tensor + 0.1` stays float64 and keeps the full-precision `0.1`; `float32_tensor + 2**60` stays float32. This holds for zero-dimensional tensors too.
+  - When the number outranks the tensor, the result takes that category's default dtype: `int64_tensor * 2.5` is float32, and `bool_tensor + 2` is int64.
+  - `True`/`False` keep PyTorch's bool-subtraction errors.
+- `number / tensor` is computed like PyTorch's `Tensor.__rtruediv__`, as `tensor.reciprocal() * number`. In PyTorch 2.9.1 this rounds twice and can differ by one ulp from the correctly rounded `torch.div(number, tensor)`: for example `-3 / tensor([1e300])` is `-3e-300`, not `-2.9999999999999996e-300`. Rustorch matches the operator.
+- Unsupported operand types raise `TypeError`: operators return `NotImplemented`, and methods raise directly.
+- Add native integration tests and 816 official PyTorch 2.9.1 checks, all bit-exact. They cover every tensor dtype × 12 scalars (bools, ints including 2^62+1, floats including ±0.0, 1e300, infinity and NaN) × 4 operators × both operand orders × one- and zero-dimensional tensors, plus the method forms.
+- Not compared: Python ints outside the int64 range. PyTorch wraps them (`t + 2**63` adds -2^63); Rustorch raises `OverflowError`. `torch.add(..., alpha=)`, `rounding_mode`, in-place operators, complex numbers and NumPy scalars remain unsupported.
+- `src/python.rs` allows `clippy::useless_conversion`, a false positive in PyO3 0.22's generated method wrappers.
+
 ## Unreleased — Reductions and matmul for every dtype
 
 - `sum`, `mean`, `prod`, `amax`, `amin` and `matmul` now accept bool, int64, float32 and float64 tensors. Every operation in Rustorch now supports every implemented dtype.

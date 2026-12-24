@@ -46,6 +46,7 @@ def test_registered_safety_difference_is_independently_verified(difference, tmp_
     assert summary["exact_differential_count"] == 0
     assert summary["known_difference_count"] == 1
     files = {file.name: file.read_bytes() for file in output.iterdir()}
+    assert set(files) == {"summary.json", "pytest.xml.gz", "parity.jsonl.gz"}
     GithubClient._verify_test_artifact(files, summary, "verification-windows-latest")
     with pytest.raises(RepositoryBlocked):
         GithubClient._verify_test_artifact(files, summary, "verification-ubuntu-latest")

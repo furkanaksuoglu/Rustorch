@@ -107,8 +107,119 @@ fn int_index(item: &Bound<'_, PyAny>) -> PyResult<isize> {
     })
 }
 
-/// One item of a Python index, as PyTorch accepts it for basic indexing.
-fn index_item(item: &Bound<'_, PyAny>) -> PyResult<TensorIndex> {
+/// The value of a Python or NumPy bool. NumPy's converts to an integer, but only means one.
+fn bool_value(item: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+    if let Ok(flag) = item.downcast::<PyBool>() {
+        return Ok(Some(flag.is_true()));
+    }
+    let numpy = matches!(type_name(item).as_str(), "bool" | "bool_")
+        && item.get_type().module()? == "numpy";
+    numpy.then(|| item.is_truthy()).transpose()
+}
+
+/// One parsed item of a Python index. Index tensors are copied, so that they stay valid
+/// when the indexed tensor itself is assigned to.
+enum IndexItem {
+    Basic(TensorIndex<'static>),
+    Tensor(Tensor),
+}
+
+impl IndexItem {
+    fn as_index(&self) -> TensorIndex<'_> {
+        match self {
+            Self::Basic(index) => *index,
+            Self::Tensor(tensor) => TensorIndex::Tensor(tensor),
+        }
+    }
+}
+
+/// The items of a Python index: those of a tuple, or the single key.
+fn index_items(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
+    if let Ok(tuple) = key.downcast::<PyTuple>() {
+        return tuple.iter().map(|item| index_item(&item)).collect();
+    }
+    if let Ok(list) = key.downcast::<PyList>() {
+        if list.iter().any(|item| is_sequence(&item)) {
+            // PyTorch 2.9.1 reads this as a tuple, but warns that it will change.
+            return Err(PyTypeError::new_err(
+                "a nested list is ambiguous as an index: use a tuple of lists to index several \
+                 dimensions, or an int64 or bool tensor to index one",
+            ));
+        }
+    }
+    Ok(vec![index_item(key)?])
+}
+
+fn is_sequence(value: &Bound<'_, PyAny>) -> bool {
+    value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>()
+}
+
+/// Collect the leaves of a nested list and its shape, rejecting ragged lists.
+fn list_leaves<'py>(
+    value: &Bound<'py, PyAny>,
+    depth: usize,
+    shape: &mut Vec<usize>,
+    leaves: &mut Vec<Bound<'py, PyAny>>,
+) -> PyResult<()> {
+    let ragged = || PyValueError::new_err("an index list must not be ragged");
+    if !is_sequence(value) {
+        if depth != shape.len() {
+            return Err(ragged());
+        }
+        leaves.push(value.clone());
+        return Ok(());
+    }
+    if depth == 64 {
+        return Err(PyValueError::new_err(
+            "too many dimensions in an index list",
+        ));
+    }
+    let len = value.len()?;
+    if depth == shape.len() && leaves.is_empty() {
+        shape.push(len);
+    } else if shape.get(depth) != Some(&len) {
+        return Err(ragged());
+    }
+    value
+        .iter()?
+        .try_for_each(|item| list_leaves(&item?, depth + 1, shape, leaves))
+}
+
+/// A (nested) list as an index tensor: bool if every item is a bool, otherwise int64.
+fn list_index(list: &Bound<'_, PyAny>) -> PyResult<Tensor> {
+    let (mut shape, mut leaves) = (Vec::new(), Vec::new());
+    list_leaves(list, 0, &mut shape, &mut leaves)?;
+    let flags = leaves
+        .iter()
+        .map(bool_value)
+        .collect::<PyResult<Option<Vec<bool>>>>()?;
+    if let Some(flags) = flags.filter(|flags| !flags.is_empty()) {
+        return Ok(Tensor::from_vec(flags, shape)?);
+    }
+    let positions = leaves
+        .iter()
+        .map(|item| match bool_value(item)? {
+            Some(flag) => Ok(i64::from(flag)),
+            None => Ok(int_index(item)? as i64),
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(Tensor::from_vec(positions, shape)?)
+}
+
+/// One item of a Python index, as PyTorch accepts it.
+fn index_item(item: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
+    if let Ok(tensor) = item.extract::<Tensor>() {
+        return Ok(IndexItem::Tensor(tensor));
+    }
+    if is_sequence(item) {
+        return list_index(item).map(IndexItem::Tensor);
+    }
+    basic_index(item).map(IndexItem::Basic)
+}
+
+/// An integer, slice, None, ellipsis or bool index.
+fn basic_index(item: &Bound<'_, PyAny>) -> PyResult<TensorIndex<'static>> {
+    // PyTorch reads a NumPy bool as a bool in a list, but as an integer on its own.
     if let Ok(flag) = item.downcast::<PyBool>() {
         return Ok(TensorIndex::Bool(flag.is_true()));
     }
@@ -143,11 +254,9 @@ fn index_item(item: &Bound<'_, PyAny>) -> PyResult<TensorIndex> {
         ));
     }
     Err(PyTypeError::new_err(format!(
-        "unsupported index type {}; integer-list and integer-tensor (advanced) indexing are not \
-         supported yet",
-        item.get_type()
-            .name()
-            .map_or_else(|_| "?".into(), |name| name.to_string())
+        "unsupported index type {}; use integers, slices, None, `...`, bools, lists, or int64 \
+         or bool tensors",
+        type_name(item)
     )))
 }
 
@@ -339,6 +448,45 @@ fn operator(
         Some(result) => result.into_py(py),
         None => py.NotImplemented(),
     })
+}
+
+/// In-place form (`t += x`): the result must fit the shape and dtype kind of `t`.
+fn in_place(
+    slf: &Bound<'_, Tensor>,
+    other: &Bound<'_, PyAny>,
+    symbol: &str,
+    tensor_op: impl TensorOp,
+    scalar_op: impl ScalarOp,
+) -> PyResult<()> {
+    let result = {
+        let this = slf.borrow();
+        let Some(result) = dispatch(&this, other, tensor_op, scalar_op)? else {
+            return Err(PyTypeError::new_err(format!(
+                "unsupported operand type(s) for {symbol}: 'Tensor' and '{}'",
+                type_name(other)
+            )));
+        };
+        if crate::category(result.dtype()) > crate::category(this.dtype()) {
+            return Err(PyValueError::new_err(format!(
+                "result type {} can't be cast to the desired output type {}",
+                crate::torch_type_name(result.dtype()),
+                crate::torch_type_name(this.dtype())
+            )));
+        }
+        if result.shape != this.shape {
+            return Err(PyValueError::new_err(format!(
+                "output with shape {:?} doesn't match the broadcast shape {:?}",
+                this.shape, result.shape
+            )));
+        }
+        if result.dtype() == this.dtype() {
+            result
+        } else {
+            result.to(this.dtype())?
+        }
+    };
+    *slf.try_borrow_mut()? = result;
+    Ok(())
 }
 
 #[pymethods]
@@ -667,29 +815,66 @@ impl Tensor {
         )
     }
 
-    /// `t[...]`: integers, slices, None, `...`, bools, or a single bool mask tensor.
+    /// `t[...]`: integers, slices, None, `...`, bools, integer or bool lists, and int64 or
+    /// bool tensors. The result is a copy, so assigning to `t[0][1]` does not change `t`.
     /// Indexing errors raise IndexError, so `for row in t` stops like it does in PyTorch.
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let to_index_error = |error: TensorError| PyIndexError::new_err(error.to_string());
-        if let Ok(mask) = key.extract::<PyRef<'_, Tensor>>() {
-            if mask.dtype() != DType::Bool {
-                return Err(PyTypeError::new_err(
-                    "integer-tensor (advanced) indexing is not supported yet",
-                ));
-            }
-            return self.index_mask(&mask).map_err(to_index_error);
-        }
-        let items: Vec<Bound<'_, PyAny>> = match key.downcast::<PyTuple>() {
-            Ok(tuple) => tuple.iter().collect(),
-            Err(_) => vec![key.clone()],
+        let items = index_items(key)?;
+        let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
+        self.index(&indices)
+            .map_err(|error| PyIndexError::new_err(error.to_string()))
+    }
+
+    /// `t[...] = value` for a Tensor or a Python bool, int or float.
+    fn __setitem__(
+        slf: &Bound<'_, Self>,
+        key: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let dtype = slf.borrow().dtype();
+        let number = |scalar| -> PyResult<PyRef<'_, Self>> {
+            let tensor = crate::checked_scalar_tensor(scalar, dtype)?;
+            Ok(Bound::new(slf.py(), tensor)?.borrow())
         };
-        if items.iter().any(|item| item.is_instance_of::<Tensor>()) {
-            return Err(PyTypeError::new_err(
-                "tensor indices inside a tuple are not supported yet",
-            ));
+        let source = match operand(value)? {
+            Some(Operand::Tensor(source)) => source,
+            Some(Operand::Scalar(scalar)) => number(scalar)?,
+            // A NumPy integer; arrays also have `__index__`, but are not numbers.
+            None if value.hasattr("__index__")?
+                && !value.hasattr("__len__")?
+                && bool_value(value)?.is_none() =>
+            {
+                number(Scalar::Int(value.extract()?))?
+            }
+            None => {
+                return Err(PyTypeError::new_err(format!(
+                    "can't assign a {} to a torch.{}Tensor",
+                    type_name(value),
+                    crate::torch_type_name(dtype)
+                )))
+            }
+        };
+        let items = match key.downcast::<PyBool>() {
+            // PyTorch special-cases a bare bool: `t[False] = x` does nothing, whatever the
+            // shape of `x`, and `t[True] = x` converts `x` as basic indexing does.
+            Ok(flag) if !flag.is_true() => return Ok(()),
+            Ok(_) => vec![IndexItem::Basic(TensorIndex::NewAxis)],
+            Err(_) => index_items(key)?,
+        };
+        let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
+        let target = slf
+            .borrow()
+            .resolve_index(&indices)
+            .map_err(|error| PyIndexError::new_err(error.to_string()))?;
+        if value.is(slf) {
+            // `t[:] = t`: release the borrow of the value before writing to it.
+            let copy = Self::clone(&source);
+            drop(source);
+            slf.try_borrow_mut()?.assign(&target, &copy)?;
+        } else {
+            slf.try_borrow_mut()?.assign(&target, &source)?;
         }
-        let indices = items.iter().map(index_item).collect::<PyResult<Vec<_>>>()?;
-        self.index(&indices).map_err(to_index_error)
+        Ok(())
     }
 
     fn __len__(&self) -> PyResult<usize> {
@@ -767,6 +952,46 @@ impl Tensor {
             ));
         }
         Ok(self.bitwise_not()?)
+    }
+
+    fn __iadd__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        in_place(slf, other, "+=", Self::add, Self::add_scalar)
+    }
+
+    fn __isub__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        in_place(slf, other, "-=", Self::sub, Self::sub_scalar)
+    }
+
+    fn __imul__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        in_place(slf, other, "*=", Self::mul, Self::mul_scalar)
+    }
+
+    fn __itruediv__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        in_place(slf, other, "/=", Self::div, Self::div_scalar)
+    }
+
+    fn __iand__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        in_place(
+            slf,
+            other,
+            "&=",
+            Self::bitwise_and,
+            Self::bitwise_and_scalar,
+        )
+    }
+
+    fn __ior__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        in_place(slf, other, "|=", Self::bitwise_or, Self::bitwise_or_scalar)
+    }
+
+    fn __ixor__(slf: &Bound<'_, Self>, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        in_place(
+            slf,
+            other,
+            "^=",
+            Self::bitwise_xor,
+            Self::bitwise_xor_scalar,
+        )
     }
 
     fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {

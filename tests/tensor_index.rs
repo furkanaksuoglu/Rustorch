@@ -4,7 +4,7 @@ fn cube() -> Tensor {
     Tensor::new((0..24).map(|v| v as f32).collect(), vec![2, 3, 4]).unwrap()
 }
 
-fn all() -> TensorIndex {
+fn all() -> TensorIndex<'static> {
     TensorIndex::Slice {
         start: None,
         stop: None,

@@ -6,8 +6,8 @@ results are compared against a fresh contiguous clone. Error classes are compare
 directly, because `for row in t` relies on IndexError.
 
 Not compared: several ellipses (PyTorch 2.9.1 accepts them inconsistently, e.g.
-`x[..., ..., 1]` fails with "dimension 2 with size 0"; Rustorch rejects them) and
-advanced indexing with integer lists or tensors, which Rustorch does not support yet.
+`x[..., ..., 1]` fails with "dimension 2 with size 0"; Rustorch rejects them).
+Lists, index tensors and assignment are covered by test_index_assign_parity.py.
 """
 
 import math
@@ -167,13 +167,7 @@ def test_len_and_iteration_match_torch():
     assert [v.data for v in rustorch.Tensor([], [0])] == []
 
 
-def test_advanced_and_multiple_ellipsis_indexing_are_rejected():
+def test_multiple_ellipsis_indexing_is_rejected():
     tensor = rustorch.Tensor([float(v) for v in range(6)], [2, 3])
-    with pytest.raises(TypeError, match="advanced"):
-        tensor[[0, 1]]
-    with pytest.raises(TypeError, match="advanced"):
-        tensor[rustorch.Tensor([1, 0], [2], dtype="int64")]
-    with pytest.raises(TypeError, match="inside a tuple"):
-        tensor[0, rustorch.Tensor([True, False, True], [3], dtype="bool")]
     with pytest.raises(IndexError, match="single ellipsis"):
         tensor[..., ...]

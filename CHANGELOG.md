@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — Indexed assignment, list and tensor indexing
+
+- Add `t[...] = value` for a tensor or a Python bool, int or float, with every kind of index that reading supports. Values broadcast, and a failed assignment changes nothing. In Rust: `Tensor::set_index` and `set_index_scalar`.
+- Add indexing with integer lists, bool lists, int64 tensors, and bool masks combined with other items: `t[[0, 2]]`, `t[:, [2, 0]]`, `t[rows, columns]`, `t[:, mask]`. In Rust: `TensorIndex::Tensor`, which gives `TensorIndex` a lifetime parameter; it no longer implements `PartialEq` and `Eq`.
+- Add the in-place operators `+=`, `-=`, `*=`, `/=`, `&=`, `|=` and `^=`, which change the tensor itself (every name for it sees the change) and also work on `t[1:] += 10`. As in PyTorch, a result that does not fit the shape or dtype kind raises: `int_tensor += 0.5` is an error.
+- Dtypes follow PyTorch: basic indexing converts the assigned tensor, while index tensors require the same dtype, except for a one-element value assigned through a single mask. Numbers outside the dtype's range are rejected.
+- Fix several bools in one index: `t[True, True]` adds one dimension, as in PyTorch, not two.
+- Known differences:
+  - **Chained assignment does not change the tensor.** Indexing returns copies, so `t[0][1] = 5` changes a temporary copy; write `t[0, 1] = 5`.
+  - For the same reason, `t[1:] = t[:-1]` works, where PyTorch asks for `clone()`.
+  - `reshape`, `transpose`, `to` with the same dtype and similar functions also return copies, so changing their result never changes the original tensor.
+  - A list as the whole index is rejected if it contains lists, slices, `None` or `...` (`t[[[0, 1], [1, 0]]]`). PyTorch 2.9.1 reads it as a tuple, with a warning that this will change.
+  - Floats inside index lists are rejected; PyTorch truncates them.
+  - Assigning a value that is invalid in two ways can raise the other error first.
+  - Shape errors for assigned values use one message for every kind of index.
+- An indexing result too large to allocate raises an error instead of aborting the process.
+- Not supported yet: NumPy arrays and ranges as indices, tensors inside index lists, uint8 masks, and NumPy float32 values.
+- Add native integration tests and 700 exact official PyTorch 2.9.1 checks.
+- Reviewed with the ECC `rust-reviewer` and `python-reviewer` agents before submission. Their findings led to the in-place operators (`t[1:] += 0.5` silently truncated on an int64 tensor), NumPy bools in index lists read as bools, NumPy integers as values, and the allocation error.
+
 ## Unreleased — Reliable process-group cleanup on macOS
 
 - Fix a race when a timed-out or cancelled command is killed on macOS. If its last process had exited but was not yet reaped, `killpg` returned "Operation not permitted" and the command was recorded as `SPAWN_ERROR` instead of `TIMEOUT` or `CANCELLED`. The scheduler now waits up to one second for the group to disappear. A permission error that lasts longer is still reported.

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Tensor dtypes: storage, construction and conversion
+
+- Add `DType` (`bool`, `int64`, `float32`, `float64`) and per-dtype CPU storage. In Rust: `Tensor::from_vec` for `Vec<bool | i64 | f32 | f64>`, `zeros_dtype`/`ones_dtype`, `dtype()`, `cpu_values::<T>()` and `to(dtype)`. In Python: a `dtype=` keyword on `Tensor(...)`, `zeros` and `ones` (default `"float32"`), a `.dtype` property, `.to(dtype)`, and `.data` returning Python `bool`/`int`/`float` values. `Tensor::new`, `zeros`, `ones` and `cpu_data()` keep their float32 behavior. `repr` adds `dtype=` for non-float32 tensors.
+- `to` follows PyTorch CPU conversion rules: round-to-nearest-even narrowing (float64 overflow becomes infinity), truncation toward zero for float-to-int64, and `x != 0` for bool, so NaN is `True` and `-0.0` is `False`. Converting to the same dtype returns a copy, where PyTorch returns `self`; this is not observable without in-place operations.
+- All other operations reject non-float32 tensors, and mixed-dtype operands, with an explicit "supports only float32 tensors" error. Type promotion and per-dtype kernels are the next step.
+- The differential harness now records each Rustorch tensor's real dtype instead of an implicit float32. Int64 and bool results are compared exactly, including the Python element type.
+- Add native integration tests and 62 official PyTorch 2.9.1 checks, all bit-exact: construction, `zeros`/`ones` for 4 shapes, and all 16 source/target `to` pairs. These include the int64 extremes, 2^24+1 and 2^53+1 rounding, float64 values that overflow or underflow float32, subnormals, signed zeros, infinities and NaN.
+- Not compared: float-to-int64 conversion of NaN, infinities and out-of-range values, which PyTorch leaves undefined and which differs between x86 and ARM. Rustorch saturates, and NaN becomes 0. Python construction does not convert element types: `Tensor([1.5], [1], dtype="int64")` raises `TypeError`, where `torch.tensor` truncates. Other dtypes (float16, bfloat16, int8–int32, uint8, complex), `torch.dtype` objects as arguments, `to(device)`, `copy=`, `non_blocking=` and autograd remain unsupported.
+
 ## Unreleased — Matrix multiplication
 
 - Add native `Tensor::matmul()` and `__matmul__`, and Python `Tensor.matmul()` and `@`, for 1-D and 2-D contiguous CPU float32 tensors with `torch.matmul` shape rules: vector-vector dot product (zero-dimensional result), matrix-vector, vector-matrix and matrix-matrix. Zero-size inner dimensions produce zeros. Zero-dimensional operands and mismatched inner dimensions raise errors like PyTorch. Batched (3-D and higher) operands are rejected with an explicit unsupported error instead of being broadcast.

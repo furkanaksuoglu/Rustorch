@@ -76,6 +76,20 @@ fn matmul_batched_error() -> TensorError {
     TensorError("matmul currently supports only 1-D and 2-D operands".to_string())
 }
 
+/// Wrap a possibly negative dim into `0..bound`, with PyTorch's out-of-range message.
+/// Zero-dimensional tensors use a bound of 1, accepting dim 0 and -1.
+fn wrap_dim(dim: isize, bound: usize) -> Result<usize, TensorError> {
+    let bound = bound as isize;
+    if dim < -bound || dim >= bound {
+        return Err(TensorError(format!(
+            "Dimension out of range (expected to be in range of [{}, {}], but got {dim})",
+            -bound,
+            bound - 1
+        )));
+    }
+    Ok(if dim < 0 { dim + bound } else { dim } as usize)
+}
+
 /// Flat storage offsets of every coordinate over `axes` (size, stride), in row-major order.
 fn axis_offsets(axes: &[(usize, usize)]) -> Vec<usize> {
     let mut offsets = vec![0];
@@ -349,17 +363,9 @@ impl Tensor {
     /// zero-dimensional tensor accepts dim 0 or -1 but has nothing to reduce.
     fn reduction_dims(&self, dims: &[isize]) -> Result<Vec<usize>, TensorError> {
         let rank = self.ndim();
-        let bound = rank.max(1) as isize;
         let mut selected = Vec::with_capacity(dims.len());
         for &dim in dims {
-            if dim < -bound || dim >= bound {
-                return Err(TensorError(format!(
-                    "Dimension out of range (expected to be in range of [{}, {}], but got {dim})",
-                    -bound,
-                    bound - 1
-                )));
-            }
-            let dim = if dim < 0 { dim + bound } else { dim } as usize;
+            let dim = wrap_dim(dim, rank.max(1))?;
             if selected.contains(&dim) {
                 return Err(TensorError(format!(
                     "dim {dim} appears multiple times in the list of dims"
@@ -493,6 +499,196 @@ impl Tensor {
     /// Return a zero-dimensional tensor holding the NaN-propagating minimum; empty input errors.
     pub fn amin(&self) -> Result<Self, TensorError> {
         self.reduce(ReduceOp::Amin)
+    }
+
+    /// The same values with a new contiguous shape.
+    fn with_shape(&self, shape: Vec<usize>) -> Result<Self, TensorError> {
+        let (len, strides) = layout(&shape)?;
+        if len != self.numel() {
+            return Err(TensorError("Inconsistent tensor storage or strides".into()));
+        }
+        Ok(Self {
+            storage: self.storage.clone(),
+            shape,
+            strides,
+        })
+    }
+
+    /// Return the same values with a new shape, inferring at most one `-1`
+    /// dimension, like `torch.reshape`. The result is a contiguous copy.
+    pub fn reshape(&self, shape: &[isize]) -> Result<Self, TensorError> {
+        self.validate()?;
+        let numel = self.numel();
+        let invalid = || {
+            TensorError(format!(
+                "shape '{shape:?}' is invalid for input of size {numel}"
+            ))
+        };
+        let mut inferred = None;
+        let mut known = 1usize;
+        let mut resolved = Vec::with_capacity(shape.len());
+        for (index, &dim) in shape.iter().enumerate() {
+            if dim == -1 {
+                if inferred.replace(index).is_some() {
+                    return Err(TensorError("only one dimension can be inferred".into()));
+                }
+                resolved.push(0);
+            } else if dim < 0 {
+                return Err(TensorError(format!(
+                    "invalid shape dimension {dim} at index {index} of shape {shape:?}"
+                )));
+            } else {
+                known = known.checked_mul(dim as usize).ok_or_else(invalid)?;
+                resolved.push(dim as usize);
+            }
+        }
+        match inferred {
+            None if known != numel => return Err(invalid()),
+            None => {}
+            Some(_) if known == 0 && numel == 0 => {
+                return Err(TensorError(format!(
+                    "cannot reshape tensor of 0 elements into shape {shape:?} because the \
+                     unspecified dimension size -1 can be any value and is ambiguous"
+                )))
+            }
+            Some(index) => {
+                if known == 0 || numel % known != 0 {
+                    return Err(invalid());
+                }
+                resolved[index] = numel / known;
+            }
+        }
+        self.with_shape(resolved)
+    }
+
+    /// `torch.Tensor.view` for contiguous tensors, which is the same as `reshape`.
+    pub fn view(&self, shape: &[isize]) -> Result<Self, TensorError> {
+        self.reshape(shape)
+    }
+
+    /// Merge dims `start..=end` into one; a zero-dimensional tensor becomes shape `[1]`.
+    pub fn flatten(&self, start: isize, end: isize) -> Result<Self, TensorError> {
+        self.validate()?;
+        let rank = self.ndim();
+        let (start, end) = (wrap_dim(start, rank.max(1))?, wrap_dim(end, rank.max(1))?);
+        if start > end {
+            return Err(TensorError(
+                "flatten() has invalid args: start_dim cannot come after end_dim".into(),
+            ));
+        }
+        if rank == 0 {
+            return self.with_shape(vec![1]);
+        }
+        let mut shape = self.shape[..start].to_vec();
+        shape.push(self.shape[start..=end].iter().product());
+        shape.extend_from_slice(&self.shape[end + 1..]);
+        self.with_shape(shape)
+    }
+
+    /// Remove every size-1 dimension.
+    pub fn squeeze(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        self.with_shape(
+            self.shape
+                .iter()
+                .copied()
+                .filter(|&size| size != 1)
+                .collect(),
+        )
+    }
+
+    /// Remove the listed dimensions that have size 1; others are left unchanged.
+    pub fn squeeze_dims(&self, dims: &[isize]) -> Result<Self, TensorError> {
+        self.validate()?;
+        let mut selected = Vec::with_capacity(dims.len());
+        for &dim in dims {
+            let dim = wrap_dim(dim, self.ndim().max(1))?;
+            if selected.contains(&dim) {
+                return Err(TensorError(format!(
+                    "dim {dim} appears multiple times in the list of dims"
+                )));
+            }
+            selected.push(dim);
+        }
+        let shape = (0..self.ndim())
+            .filter(|dim| !(selected.contains(dim) && self.shape[*dim] == 1))
+            .map(|dim| self.shape[dim])
+            .collect();
+        self.with_shape(shape)
+    }
+
+    /// Insert a size-1 dimension at `dim`, which may be `-(ndim + 1)..=ndim`.
+    pub fn unsqueeze(&self, dim: isize) -> Result<Self, TensorError> {
+        self.validate()?;
+        let dim = wrap_dim(dim, self.ndim() + 1)?;
+        let mut shape = self.shape.clone();
+        shape.insert(dim, 1);
+        self.with_shape(shape)
+    }
+
+    /// Reorder dimensions, like `torch.permute`. Unlike PyTorch's strided view,
+    /// the result is a contiguous copy with the same values, shape and dtype.
+    pub fn permute(&self, dims: &[isize]) -> Result<Self, TensorError> {
+        self.validate()?;
+        let rank = self.ndim();
+        if dims.len() != rank {
+            return Err(TensorError(format!(
+                "permute(sparse_coo): number of dimensions in the tensor input does not match \
+                 the length of the desired ordering of dimensions i.e. input.dim() = {rank} is \
+                 not equal to len(dims) = {}",
+                dims.len()
+            )));
+        }
+        let mut order = Vec::with_capacity(rank);
+        for &dim in dims {
+            let dim = wrap_dim(dim, rank.max(1))?;
+            if order.contains(&dim) {
+                return Err(TensorError(
+                    "permute(): duplicate dims are not allowed.".into(),
+                ));
+            }
+            order.push(dim);
+        }
+        let shape: Vec<usize> = order.iter().map(|&dim| self.shape[dim]).collect();
+        let axes: Vec<(usize, usize)> = order
+            .iter()
+            .map(|&dim| (self.shape[dim], self.strides[dim]))
+            .collect();
+        let (_, strides) = layout(&shape)?;
+        Ok(Self {
+            // shortcut: copies through an offset table; strided views would avoid the copy.
+            storage: self.storage.gather(&axis_offsets(&axes))?,
+            shape,
+            strides,
+        })
+    }
+
+    /// Swap two dimensions (a contiguous copy; PyTorch returns a strided view).
+    pub fn transpose(&self, dim0: isize, dim1: isize) -> Result<Self, TensorError> {
+        let rank = self.ndim();
+        let (dim0, dim1) = (wrap_dim(dim0, rank.max(1))?, wrap_dim(dim1, rank.max(1))?);
+        let mut order: Vec<isize> = (0..rank as isize).collect();
+        if rank > 0 {
+            order.swap(dim0, dim1);
+        }
+        self.permute(&order)
+    }
+
+    /// Transpose a 2-D tensor; tensors with fewer dimensions are returned unchanged.
+    pub fn t(&self) -> Result<Self, TensorError> {
+        if self.ndim() > 2 {
+            return Err(TensorError(format!(
+                "t() expects a tensor with <= 2 dimensions, but self is {}D",
+                self.ndim()
+            )));
+        }
+        self.transpose(0, -1)
+    }
+
+    /// Reverse the order of all dimensions, like `torch.Tensor.T`.
+    pub fn reversed_dims(&self) -> Result<Self, TensorError> {
+        let order: Vec<isize> = (0..self.ndim() as isize).rev().collect();
+        self.permute(&order)
     }
 
     /// Matrix product of 1-D and 2-D CPU tensors of one dtype, following `torch.matmul`:

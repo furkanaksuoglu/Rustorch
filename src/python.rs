@@ -42,6 +42,23 @@ fn dims(dim: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<isize>> {
     Ok(vec![int_dim(dim)?])
 }
 
+/// Sizes or dims given either as separate ints (`t.reshape(2, 3)`) or as one
+/// list or tuple (`t.reshape((2, 3))`), like PyTorch.
+fn int_args(args: &Bound<'_, PyTuple>) -> PyResult<Vec<isize>> {
+    if args.is_empty() {
+        return Err(PyTypeError::new_err(
+            "missing required shape or dims arguments",
+        ));
+    }
+    if args.len() == 1 {
+        let first = args.get_item(0)?;
+        if first.is_instance_of::<PyList>() || first.is_instance_of::<PyTuple>() {
+            return first.iter()?.map(|item| int_dim(&item?)).collect();
+        }
+    }
+    args.iter().map(|item| int_dim(&item)).collect()
+}
+
 type TensorOp = fn(&Tensor, &Tensor) -> Result<Tensor, TensorError>;
 type ScalarOp = fn(&Tensor, Scalar) -> Result<Tensor, TensorError>;
 
@@ -207,6 +224,54 @@ impl Tensor {
     #[pyo3(name = "square")]
     fn py_square(&self) -> Result<Self, TensorError> {
         self.square()
+    }
+
+    #[pyo3(name = "reshape", signature = (*shape))]
+    fn py_reshape(&self, shape: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        Ok(self.reshape(&int_args(shape)?)?)
+    }
+
+    #[pyo3(name = "view", signature = (*shape))]
+    fn py_view(&self, shape: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        Ok(self.view(&int_args(shape)?)?)
+    }
+
+    #[pyo3(name = "flatten", signature = (start_dim = 0, end_dim = -1))]
+    fn py_flatten(&self, start_dim: isize, end_dim: isize) -> Result<Self, TensorError> {
+        self.flatten(start_dim, end_dim)
+    }
+
+    #[pyo3(name = "squeeze", signature = (dim = None))]
+    fn py_squeeze(&self, dim: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        Ok(match dim {
+            None => self.squeeze()?,
+            Some(_) => self.squeeze_dims(&dims(dim)?)?,
+        })
+    }
+
+    #[pyo3(name = "unsqueeze")]
+    fn py_unsqueeze(&self, dim: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(self.unsqueeze(int_dim(dim)?)?)
+    }
+
+    #[pyo3(name = "permute", signature = (*dims))]
+    fn py_permute(&self, dims: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        Ok(self.permute(&int_args(dims)?)?)
+    }
+
+    #[pyo3(name = "transpose")]
+    fn py_transpose(&self, dim0: &Bound<'_, PyAny>, dim1: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(self.transpose(int_dim(dim0)?, int_dim(dim1)?)?)
+    }
+
+    #[pyo3(name = "t")]
+    fn py_t(&self) -> Result<Self, TensorError> {
+        self.t()
+    }
+
+    #[getter(T)]
+    fn py_reversed_dims(&self) -> Result<Self, TensorError> {
+        self.reversed_dims()
     }
 
     #[pyo3(name = "matmul")]

@@ -1,7 +1,8 @@
 """Official PyTorch 2.9.1 comparisons for where, clamp, exp, log and sqrt on every dtype.
 
-where and clamp are compared bit-exactly. sqrt is correctly rounded everywhere and is
-bit-exact too. PyTorch computes exp and log with its own vectorized library, while
+where and clamp are compared bit-exactly. Rust's sqrt is correctly rounded, which
+test_sqrt_is_correctly_rounded checks exactly; PyTorch's x86 builds can be 1 ULP off,
+so sqrt is compared with PyTorch within 1 ULP. PyTorch computes exp and log with its own vectorized library, while
 Rust uses the platform libm. Measured on macOS arm64 over 200,000 random inputs,
 they differ by at most 1 ULP in float32 and not at all in float64. They are compared
 within 4 ULP (relative), plus 4 of the smallest subnormal steps for subnormal results.
@@ -15,6 +16,7 @@ PyTorch's ARM vector loop propagates that NaN, while its scalar, float64 and x86
 loops ignore it, as Rustorch does everywhere.
 """
 
+import math
 import random
 
 import pytest
@@ -242,8 +244,8 @@ TOLERANCE = {"float32": (4 * 1.401298464324817e-45, 4 * 2.0**-23),
 
 
 def tolerance(function, reference):
-    if function == "sqrt":
-        return 0.0, 0.0  # correctly rounded everywhere
+    if function == "sqrt":  # PyTorch's x86 math library is not always correctly rounded.
+        return 0.0, 2.0**-52 if reference.dtype == torch.float64 else 2.0**-23
     return TOLERANCE.get(str(reference.dtype).removeprefix("torch."), (0.0, 0.0))
 
 
@@ -275,3 +277,14 @@ def test_math_random(request, function, dtype):
     atol, rtol = tolerance(function, tt)
     check(request, f"{function}.random.{dtype}", {"data_seed": SEED + 31, "atol": atol, "rtol": rtol},
           lambda: getattr(tt, function)(), lambda: getattr(rt, function)(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_sqrt_is_correctly_rounded(dtype):
+    # math.sqrt is correctly rounded in float64, and rounding that to float32 is exact too.
+    rng = random.Random(SEED + 32)
+    exponent = (-40, 38) if dtype == "float32" else (-300, 300)
+    values = torch.tensor([10 ** rng.uniform(*exponent) for _ in range(20_000)],
+                          dtype=getattr(torch, dtype)).tolist()
+    expected = torch.tensor([math.sqrt(v) for v in values], dtype=getattr(torch, dtype)).tolist()
+    assert rustorch.Tensor(values, [len(values)], dtype=dtype).sqrt().data == expected

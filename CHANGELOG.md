@@ -9,7 +9,7 @@
 - Known differences:
   - In float32 tensors of 8 or more elements on ARM, PyTorch 2.9.1's vector loop propagates a single NaN number bound in `clamp` and picks between -0.0 and +0.0 by sign. Its scalar loop does neither, so its results depend on length and position. Rustorch follows the scalar loop everywhere: the NaN bound is ignored and ties keep the input.
   - With tensor bounds, PyTorch also resolves -0.0/+0.0 ties by length and position. Rustorch keeps the input.
-  - `exp` and `log` use the platform math library and are compared within 4 ULP; everything else is exact.
+  - `exp` and `log` use the platform math library and are compared within 4 ULP. `sqrt` is correctly rounded, while PyTorch's x86 builds can be 1 ULP off. `where` and `clamp` are compared exactly.
 - Not supported yet: one-argument `where(condition)`, `clamp_min`/`clamp_max`/`clip`, module-level `clamp`/`exp`/`log`/`sqrt`, and NumPy integer or float32 scalars as operands.
 - Add native integration tests and 318 official PyTorch 2.9.1 checks.
 - Reviewed with the ECC `rust-reviewer` and `python-reviewer` agents before submission. Their findings led to these fixes:

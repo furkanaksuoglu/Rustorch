@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — Indexing and boolean masks
+
+- Add Python `t[...]` basic indexing and `len(t)`, so `for row in t` works, for every dtype. In Rust: `TensorIndex`, `Tensor::index` and `Tensor::index_mask`.
+  - Indices can be integers (negative from the end), `start:stop:step` slices with Python clamping, `None`, `...`, Python bools (`True` adds a size-1 dimension, `False` a size-0 one) and combinations of these.
+  - A single bool mask tensor can index the leading dimensions: `t[t > 0]`.
+  - NumPy integers and other `__index__` objects are accepted as integers.
+- Errors follow PyTorch's messages and exception classes, which `for` loops rely on:
+  - `IndexError` for out-of-range, too-many and 0-dim indices, mismatched masks and float indices.
+  - `ValueError` for zero or negative steps and integers outside int64.
+  - `TypeError` for unsupported index types.
+  - Slice bounds of any size are clamped.
+- Known differences:
+  - PyTorch returns indexing results as strided views sharing storage. Rustorch returns contiguous copies with the same values, shape and dtype; tests compare against a fresh contiguous clone.
+  - PyTorch 2.9.1 accepts several ellipses inconsistently (`x[..., 0, ...]` works, `x[..., ..., 1]` fails with "dimension 2 with size 0"). Rustorch rejects more than one ellipsis.
+- Not supported yet: advanced indexing with integer lists or integer tensors, bool masks combined with other items in a tuple, and `__setitem__` (assignment).
+- Add native integration tests and 308 official PyTorch 2.9.1 checks, all exact:
+  - Every dtype × 77 index forms: mixed orders, zero-size and zero-dimensional tensors, huge steps and bounds, NumPy integers, masks of every rank, and 17 error cases.
+  - Each error case asserts the exception class PyTorch must raise, and the source tensor is checked unchanged on error paths too.
+- Reviewed with the ECC `rust-reviewer` and `python-reviewer` agents before submission. Their findings led to these fixes:
+  - A slice stride that could overflow for huge steps (a debug-build panic, now covered by a regression test).
+  - Skipping offset tables for empty results.
+  - Clamping slice bounds beyond 128 bits.
+  - `ValueError` for integers outside int64, as PyTorch raises.
+  - Explicit expected-error assertions, plus 20 added index cases.
+
 ## Unreleased — Python package license metadata
 
 - `pyproject.toml` declares `license = "MIT OR Apache-2.0"` and both license files. Built wheels now carry `License-Expression: MIT OR Apache-2.0` in their metadata; previously the wheel included the license files but declared no license.

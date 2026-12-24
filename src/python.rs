@@ -6,12 +6,40 @@
 use crate::{DType, Scalar, Tensor, TensorError};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyTuple};
 
 impl From<TensorError> for PyErr {
     fn from(error: TensorError) -> Self {
         PyValueError::new_err(error.to_string())
     }
+}
+
+/// One reduction dim: a Python int, but not a bool (as in PyTorch).
+fn int_dim(value: &Bound<'_, PyAny>) -> PyResult<isize> {
+    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!(
+            "dim must be an int or a sequence of ints, not {}",
+            value
+                .get_type()
+                .name()
+                .map_or_else(|_| "?".into(), |name| name.to_string())
+        )));
+    }
+    value.extract()
+}
+
+/// Reduction dims from None (every dim), an int, or a list or tuple of ints.
+fn dims(dim: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<isize>> {
+    let Some(dim) = dim else {
+        return Ok(Vec::new());
+    };
+    if let Ok(list) = dim.downcast::<PyList>() {
+        return list.iter().map(|item| int_dim(&item)).collect();
+    }
+    if let Ok(tuple) = dim.downcast::<PyTuple>() {
+        return tuple.iter().map(|item| int_dim(&item)).collect();
+    }
+    Ok(vec![int_dim(dim)?])
 }
 
 type TensorOp = fn(&Tensor, &Tensor) -> Result<Tensor, TensorError>;
@@ -191,29 +219,35 @@ impl Tensor {
         self.__matmul__(other)
     }
 
-    #[pyo3(name = "sum")]
-    fn py_sum(&self) -> Result<Self, TensorError> {
-        self.sum()
+    /// `dim=None` reduces every dimension; an int or a list/tuple of ints selects dims.
+    #[pyo3(name = "sum", signature = (dim = None, keepdim = false))]
+    fn py_sum(&self, dim: Option<&Bound<'_, PyAny>>, keepdim: bool) -> PyResult<Self> {
+        Ok(self.sum_dims(&dims(dim)?, keepdim)?)
     }
 
-    #[pyo3(name = "mean")]
-    fn py_mean(&self) -> Result<Self, TensorError> {
-        self.mean()
+    #[pyo3(name = "mean", signature = (dim = None, keepdim = false))]
+    fn py_mean(&self, dim: Option<&Bound<'_, PyAny>>, keepdim: bool) -> PyResult<Self> {
+        Ok(self.mean_dims(&dims(dim)?, keepdim)?)
     }
 
-    #[pyo3(name = "prod")]
-    fn py_prod(&self) -> Result<Self, TensorError> {
-        self.prod()
+    /// Like `torch.prod`, `dim` is a single int.
+    #[pyo3(name = "prod", signature = (dim = None, keepdim = false))]
+    fn py_prod(&self, dim: Option<&Bound<'_, PyAny>>, keepdim: bool) -> PyResult<Self> {
+        match dim {
+            None if keepdim => Err(PyTypeError::new_err("prod(): keepdim requires dim")),
+            None => Ok(self.prod()?),
+            Some(dim) => Ok(self.prod_dim(int_dim(dim)?, keepdim)?),
+        }
     }
 
-    #[pyo3(name = "amax")]
-    fn py_amax(&self) -> Result<Self, TensorError> {
-        self.amax()
+    #[pyo3(name = "amax", signature = (dim = None, keepdim = false))]
+    fn py_amax(&self, dim: Option<&Bound<'_, PyAny>>, keepdim: bool) -> PyResult<Self> {
+        Ok(self.amax_dims(&dims(dim)?, keepdim)?)
     }
 
-    #[pyo3(name = "amin")]
-    fn py_amin(&self) -> Result<Self, TensorError> {
-        self.amin()
+    #[pyo3(name = "amin", signature = (dim = None, keepdim = false))]
+    fn py_amin(&self, dim: Option<&Bound<'_, PyAny>>, keepdim: bool) -> PyResult<Self> {
+        Ok(self.amin_dims(&dims(dim)?, keepdim)?)
     }
 
     #[pyo3(name = "add")]

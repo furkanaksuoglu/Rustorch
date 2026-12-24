@@ -76,6 +76,18 @@ fn matmul_batched_error() -> TensorError {
     TensorError("matmul currently supports only 1-D and 2-D operands".to_string())
 }
 
+/// Flat storage offsets of every coordinate over `axes` (size, stride), in row-major order.
+fn axis_offsets(axes: &[(usize, usize)]) -> Vec<usize> {
+    let mut offsets = vec![0];
+    for &(size, stride) in axes {
+        offsets = offsets
+            .iter()
+            .flat_map(|&base| (0..size).map(move |index| base + index * stride))
+            .collect();
+    }
+    offsets
+}
+
 /// Kind used by PyTorch type promotion: bool < integer < floating point.
 fn category(dtype: DType) -> u8 {
     match dtype {
@@ -332,8 +344,61 @@ impl Tensor {
         self.unary(UnaryOp::Square)
     }
 
+    /// Normalize reduction dims like PyTorch: wrap negative dims and reject
+    /// out-of-range or repeated ones. An empty list selects every dimension, and a
+    /// zero-dimensional tensor accepts dim 0 or -1 but has nothing to reduce.
+    fn reduction_dims(&self, dims: &[isize]) -> Result<Vec<usize>, TensorError> {
+        let rank = self.ndim();
+        let bound = rank.max(1) as isize;
+        let mut selected = Vec::with_capacity(dims.len());
+        for &dim in dims {
+            if dim < -bound || dim >= bound {
+                return Err(TensorError(format!(
+                    "Dimension out of range (expected to be in range of [{}, {}], but got {dim})",
+                    -bound,
+                    bound - 1
+                )));
+            }
+            let dim = if dim < 0 { dim + bound } else { dim } as usize;
+            if selected.contains(&dim) {
+                return Err(TensorError(format!(
+                    "dim {dim} appears multiple times in the list of dims"
+                )));
+            }
+            selected.push(dim);
+        }
+        if rank == 0 {
+            selected.clear();
+        } else if dims.is_empty() {
+            selected = (0..rank).collect();
+        }
+        Ok(selected)
+    }
+
     fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
+        self.reduce_dims(operation, &[], false)
+    }
+
+    fn reduce_dims(
+        &self,
+        operation: ReduceOp,
+        dims: &[isize],
+        keepdim: bool,
+    ) -> Result<Self, TensorError> {
         self.validate()?;
+        let reduced = self.reduction_dims(dims)?;
+        if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty()) {
+            if let Some(dim) = reduced.iter().find(|&&dim| self.shape[dim] == 0) {
+                let name = if matches!(operation, ReduceOp::Amax) {
+                    "amax"
+                } else {
+                    "amin"
+                };
+                return Err(TensorError(format!(
+                    "{name}(): Expected reduction dim {dim} to have non-zero size."
+                )));
+            }
+        }
         let input = match (operation, self.dtype()) {
             (ReduceOp::Mean, dtype @ (DType::Bool | DType::Int64)) => {
                 return Err(TensorError(format!(
@@ -346,11 +411,62 @@ impl Tensor {
             (ReduceOp::Sum | ReduceOp::Prod, DType::Bool) => self.storage_as(DType::Int64)?,
             _ => Cow::Borrowed(&self.storage),
         };
+        let shape: Vec<usize> = (0..self.ndim())
+            .filter_map(|dim| match (reduced.contains(&dim), keepdim) {
+                (false, _) => Some(self.shape[dim]),
+                (true, true) => Some(1),
+                (true, false) => None,
+            })
+            .collect();
+        let (_, strides) = layout(&shape)?;
+        let storage = if reduced.len() == self.ndim() {
+            // Every dimension is reduced: one output over the whole contiguous storage.
+            input.reduce(operation)?
+        } else {
+            let axes = |keep: bool| -> Vec<(usize, usize)> {
+                (0..self.ndim())
+                    .filter(|dim| reduced.contains(dim) != keep)
+                    .map(|dim| (self.shape[dim], self.strides[dim]))
+                    .collect()
+            };
+            // shortcut: gathers each output's elements through an offset table (one
+            // usize per element); add a strided fast path if large reductions matter.
+            input.reduce_gathered(
+                operation,
+                &axis_offsets(&axes(true)),
+                &axis_offsets(&axes(false)),
+            )?
+        };
         Ok(Self {
-            storage: input.reduce(operation)?,
-            shape: Vec::new(),
-            strides: Vec::new(),
+            storage,
+            shape,
+            strides,
         })
+    }
+
+    /// Sum over `dims` (all dimensions when empty), optionally keeping them as size 1.
+    pub fn sum_dims(&self, dims: &[isize], keepdim: bool) -> Result<Self, TensorError> {
+        self.reduce_dims(ReduceOp::Sum, dims, keepdim)
+    }
+
+    /// Mean over `dims` (all dimensions when empty); NaN for an empty slice.
+    pub fn mean_dims(&self, dims: &[isize], keepdim: bool) -> Result<Self, TensorError> {
+        self.reduce_dims(ReduceOp::Mean, dims, keepdim)
+    }
+
+    /// Product over one dimension, like `torch.prod(dim=...)`.
+    pub fn prod_dim(&self, dim: isize, keepdim: bool) -> Result<Self, TensorError> {
+        self.reduce_dims(ReduceOp::Prod, &[dim], keepdim)
+    }
+
+    /// NaN-propagating maximum over `dims` (all dimensions when empty).
+    pub fn amax_dims(&self, dims: &[isize], keepdim: bool) -> Result<Self, TensorError> {
+        self.reduce_dims(ReduceOp::Amax, dims, keepdim)
+    }
+
+    /// NaN-propagating minimum over `dims` (all dimensions when empty).
+    pub fn amin_dims(&self, dims: &[isize], keepdim: bool) -> Result<Self, TensorError> {
+        self.reduce_dims(ReduceOp::Amin, dims, keepdim)
     }
 
     /// Return a zero-dimensional tensor holding the sum of all elements: pairwise for

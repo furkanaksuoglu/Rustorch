@@ -434,6 +434,22 @@ fn pairwise_sum<T: Arith>(values: &[T]) -> T {
     }
 }
 
+fn gather_reduce<T: Arith>(
+    input: &[T],
+    operation: ReduceOp,
+    bases: &[usize],
+    offsets: &[usize],
+) -> Result<Vec<T>, TensorError> {
+    let mut output = reserve(bases.len())?;
+    let mut slice = reserve(offsets.len())?;
+    for &base in bases {
+        slice.clear();
+        slice.extend(offsets.iter().map(|&offset| input[base + offset]));
+        output.push(operation.apply(&slice)?);
+    }
+    Ok(output)
+}
+
 /// Multiply row-major `m x k` and `k x n` matrices into a new `m x n` matrix.
 fn matmul_values<T: Arith>(
     left: &[T],
@@ -657,6 +673,16 @@ impl Storage {
 
     pub fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
         Ok(keep_dtype!(self, input => vec![operation.apply(input)?]))
+    }
+
+    /// Reduce, for each output base offset, the elements at `base + offset`.
+    pub fn reduce_gathered(
+        &self,
+        operation: ReduceOp,
+        bases: &[usize],
+        offsets: &[usize],
+    ) -> Result<Self, TensorError> {
+        Ok(keep_dtype!(self, input => gather_reduce(input, operation, bases, offsets)?))
     }
 
     /// Multiply row-major `m x k` and `k x n` matrices of the same dtype.

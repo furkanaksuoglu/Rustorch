@@ -59,8 +59,8 @@ def test_operator(request, dtype, scalar, name, reflected, shape):
     before = [snapshot(reference_tensor), snapshot(candidate_tensor)]
 
     def unchanged(record):
+        # Inputs are already logged; only the comparison is kept to bound CI evidence size.
         after = [snapshot(reference_tensor), snapshot(candidate_tensor)]
-        record["operands_after"] = after
         assert repr(after) == repr(before)
 
     run_case(Case(test_id=request.node.nodeid,

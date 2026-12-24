@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — Python package license metadata
+
+- `pyproject.toml` declares `license = "MIT OR Apache-2.0"` and both license files. Built wheels now carry `License-Expression: MIT OR Apache-2.0` in their metadata; previously the wheel included the license files but declared no license.
+- License audit:
+  - `LICENSE-APACHE` is byte-identical to <https://www.apache.org/licenses/LICENSE-2.0.txt>, and `LICENSE-MIT` is the standard MIT text.
+  - The core crate has no runtime dependencies. The optional Python bindings' dependencies (PyO3 and its build tooling) are MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception or Unicode-3.0.
+  - No third-party source is vendored. PyTorch is used only as a test-time reference and is not distributed.
+
 ## Unreleased — Comparisons, bitwise operations and truth values
 
 - Add `==`, `!=`, `<`, `<=`, `>`, `>=` and the `eq`/`ne`/`lt`/`le`/`gt`/`ge` methods. They take tensors or Python numbers on either side and return bool tensors.

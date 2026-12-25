@@ -2342,7 +2342,7 @@ mod tests {
         assert_eq!(empty.numel(), 0);
         assert_eq!(empty.ndim(), 3);
         let scalar = Tensor::ones(vec![]).unwrap();
-        assert_eq!(scalar.strides, vec![]);
+        assert_eq!(scalar.strides, Vec::<usize>::new());
         assert_eq!(scalar.numel(), 1);
         assert_eq!(scalar.ndim(), 0);
         assert_eq!(scalar.device(), Device::Cpu);

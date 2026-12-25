@@ -1,7 +1,4 @@
 //! Optional Python adapter; tensor computation stays in the native core.
-// PyO3 0.22's generated wrappers convert PyErr into PyErr for methods returning
-// PyResult, which current clippy flags; PyO3 0.23 removed the conversion.
-#![allow(clippy::useless_conversion)]
 
 use crate::{
     Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd, SgdOptions, Tensor,
@@ -15,7 +12,9 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyDict, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PyMapping, PySlice, PyTuple,
 };
+use pyo3::IntoPyObjectExt;
 use std::cell::RefCell;
+use std::ffi::CString;
 use std::path::PathBuf;
 
 mod nn;
@@ -61,12 +60,14 @@ fn two_settings(values: &Bound<'_, PyAny>) -> PyResult<[f64; 2]> {
 /// The `dim` of `cat` and `stack`: one int, so None and sequences are rejected.
 struct JoinDim(isize);
 
-impl<'py> FromPyObject<'py> for JoinDim {
-    fn extract_bound(value: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'py> FromPyObject<'_, 'py> for JoinDim {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
             return Err(PyTypeError::new_err(format!(
-                "must be int, not {}",
-                type_name(value)
+                "argument 'dim': must be int, not {}",
+                type_name(&value)
             )));
         }
         value.extract().map(Self)
@@ -78,10 +79,10 @@ fn dims(dim: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<isize>> {
     let Some(dim) = dim else {
         return Ok(Vec::new());
     };
-    if let Ok(list) = dim.downcast::<PyList>() {
+    if let Ok(list) = dim.cast::<PyList>() {
         return list.iter().map(|item| int_dim(&item)).collect();
     }
-    if let Ok(tuple) = dim.downcast::<PyTuple>() {
+    if let Ok(tuple) = dim.cast::<PyTuple>() {
         return tuple.iter().map(|item| int_dim(&item)).collect();
     }
     Ok(vec![int_dim(dim)?])
@@ -98,7 +99,7 @@ fn int_args(args: &Bound<'_, PyTuple>) -> PyResult<Vec<isize>> {
     if args.len() == 1 {
         let first = args.get_item(0)?;
         if first.is_instance_of::<PyList>() || first.is_instance_of::<PyTuple>() {
-            return first.iter()?.map(|item| int_dim(&item?)).collect();
+            return first.try_iter()?.map(|item| int_dim(&item?)).collect();
         }
     }
     args.iter().map(|item| int_dim(&item)).collect()
@@ -134,7 +135,7 @@ fn int_index(item: &Bound<'_, PyAny>) -> PyResult<isize> {
 
 /// The value of a Python or NumPy bool. NumPy's converts to an integer, but only means one.
 fn bool_value(item: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
-    if let Ok(flag) = item.downcast::<PyBool>() {
+    if let Ok(flag) = item.cast::<PyBool>() {
         return Ok(Some(flag.is_true()));
     }
     let numpy = matches!(type_name(item).as_str(), "bool" | "bool_")
@@ -160,10 +161,10 @@ impl IndexItem {
 
 /// The items of a Python index: those of a tuple, or the single key.
 fn index_items(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
-    if let Ok(tuple) = key.downcast::<PyTuple>() {
+    if let Ok(tuple) = key.cast::<PyTuple>() {
         return tuple.iter().map(|item| index_item(&item)).collect();
     }
-    if let Ok(list) = key.downcast::<PyList>() {
+    if let Ok(list) = key.cast::<PyList>() {
         if list.iter().any(|item| is_sequence(&item)) {
             // PyTorch 2.9.1 reads this as a tuple, but warns that it will change.
             return Err(PyTypeError::new_err(
@@ -206,7 +207,7 @@ fn list_leaves<'py>(
         return Err(ragged());
     }
     value
-        .iter()?
+        .try_iter()?
         .try_for_each(|item| list_leaves(&item?, depth + 1, shape, leaves))
 }
 
@@ -233,7 +234,7 @@ fn list_index(list: &Bound<'_, PyAny>) -> PyResult<Tensor> {
 
 /// One item of a Python index, as PyTorch accepts it.
 fn index_item(item: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
-    if let Ok(tensor) = item.downcast::<Tensor>() {
+    if let Ok(tensor) = item.cast::<Tensor>() {
         return Ok(IndexItem::Tensor(tensor.borrow().alias()));
     }
     if is_sequence(item) {
@@ -245,7 +246,7 @@ fn index_item(item: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
 /// An integer, slice, None, ellipsis or bool index.
 fn basic_index(item: &Bound<'_, PyAny>) -> PyResult<TensorIndex<'static>> {
     // PyTorch reads a NumPy bool as a bool in a list, but as an integer on its own.
-    if let Ok(flag) = item.downcast::<PyBool>() {
+    if let Ok(flag) = item.cast::<PyBool>() {
         return Ok(TensorIndex::Bool(flag.is_true()));
     }
     if item.is_instance_of::<PyInt>() || item.hasattr("__index__")? {
@@ -257,7 +258,7 @@ fn basic_index(item: &Bound<'_, PyAny>) -> PyResult<TensorIndex<'static>> {
     if item.is_instance_of::<PyEllipsis>() {
         return Ok(TensorIndex::Ellipsis);
     }
-    if let Ok(slice) = item.downcast::<PySlice>() {
+    if let Ok(slice) = item.cast::<PySlice>() {
         let step = match slice_bound(slice.getattr("step")?)? {
             None => 1,
             Some(0) => return Err(PyValueError::new_err("slice step cannot be zero")),
@@ -303,7 +304,7 @@ fn operand<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Operand<'py>>> {
         return Ok(Some(Operand::Tensor(tensor)));
     }
     // bool is a subclass of int in Python, so it is checked first.
-    let scalar = if let Ok(flag) = value.downcast::<PyBool>() {
+    let scalar = if let Ok(flag) = value.cast::<PyBool>() {
         Scalar::Bool(flag.is_true())
     } else if value.is_instance_of::<PyInt>() {
         // shortcut: ints outside int64 raise OverflowError, where PyTorch wraps them.
@@ -397,7 +398,7 @@ fn tensor_list<'py>(
         )));
     }
     tensors
-        .iter()?
+        .try_iter()?
         .enumerate()
         .map(|(position, item)| {
             let item = item?;
@@ -467,10 +468,10 @@ fn operator(
     other: &Bound<'_, PyAny>,
     tensor_op: impl TensorOp,
     scalar_op: impl ScalarOp,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let py = other.py();
     Ok(match dispatch(this, other, tensor_op, scalar_op)? {
-        Some(result) => result.into_py(py),
+        Some(result) => Py::new(py, result)?.into_any(),
         None => py.NotImplemented(),
     })
 }
@@ -491,7 +492,7 @@ fn in_place(
             type_name(other)
         )));
     };
-    match other.downcast::<Tensor>() {
+    match other.cast::<Tensor>() {
         Ok(other) => crate::autograd::reject_write(&this, &other.borrow())?,
         Err(_) => crate::autograd::reject_write(&this, &this)?,
     }
@@ -508,7 +509,7 @@ fn in_place(
             this.shape, result.shape
         )));
     }
-    if let Ok(other) = other.downcast::<Tensor>() {
+    if let Ok(other) = other.cast::<Tensor>() {
         if this.partially_overlaps(&other.borrow()) {
             return Err(PyValueError::new_err(crate::OVERLAP));
         }
@@ -622,16 +623,16 @@ impl Tensor {
 
     /// Values as Python bool, int or float objects, matching `torch.Tensor.tolist()`.
     #[getter(data)]
-    fn py_data(&self, py: Python<'_>) -> PyResult<PyObject> {
-        fn list<T: crate::Element + ToPyObject>(
+    fn py_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        fn list<'py, T: crate::Element + IntoPyObject<'py>>(
             tensor: &Tensor,
-            py: Python<'_>,
-        ) -> PyResult<PyObject> {
+            py: Python<'py>,
+        ) -> PyResult<Bound<'py, PyList>> {
             let storage = tensor.dense()?;
-            let values = storage.cpu_values::<T>();
-            Ok(values
-                .ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))?
-                .to_object(py))
+            let values = storage
+                .cpu_values::<T>()
+                .ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))?;
+            PyList::new(py, values.iter().copied())
         }
         match self.dtype() {
             DType::Bool => list::<bool>(self, py),
@@ -646,7 +647,7 @@ impl Tensor {
         if self.shape.is_empty() {
             return self.py_item(py);
         }
-        let mut list = self.py_data(py)?.into_bound(py).downcast_into::<PyList>()?;
+        let mut list = self.py_data(py)?;
         // Group the innermost dimension first.
         for dim in (1..self.shape.len()).rev() {
             let size = self.shape[dim];
@@ -654,7 +655,7 @@ impl Tensor {
                 .iter()
                 .try_fold(1usize, |count, &size| count.checked_mul(size))
                 .ok_or_else(|| PyValueError::new_err("tensor has too many dimensions to list"))?;
-            let grouped = PyList::empty_bound(py);
+            let grouped = PyList::empty(py);
             for row in 0..count {
                 grouped.append(list.get_slice(row * size, (row + 1) * size))?;
             }
@@ -665,12 +666,11 @@ impl Tensor {
 
     #[pyo3(name = "item")]
     fn py_item<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(match self.item()? {
-            Scalar::Bool(value) => value.into_py(py),
-            Scalar::Int(value) => value.into_py(py),
-            Scalar::Float(value) => value.into_py(py),
+        match self.item()? {
+            Scalar::Bool(value) => value.into_bound_py_any(py),
+            Scalar::Int(value) => value.into_bound_py_any(py),
+            Scalar::Float(value) => value.into_bound_py_any(py),
         }
-        .into_bound(py))
     }
 
     /// For `copy.deepcopy(model.state_dict())`, which keeps the current weights.
@@ -703,9 +703,9 @@ impl Tensor {
             ));
         }
         let array = py
-            .import_bound("numpy")?
+            .import("numpy")?
             .call_method1("array", (self.py_data(py)?, self.dtype().name()))?
-            .call_method1("reshape", (PyTuple::new_bound(py, &self.shape),))?;
+            .call_method1("reshape", (PyTuple::new(py, &self.shape)?,))?;
         match dtype {
             Some(dtype) => array.call_method1("astype", (dtype,)),
             None => Ok(array),
@@ -733,7 +733,7 @@ impl Tensor {
             let item = slf.borrow().py_item(py)?;
             return item.call_method1("__format__", (spec,));
         }
-        let object = py.get_type_bound::<PyAny>();
+        let object = py.get_type::<PyAny>();
         object.call_method1("__format__", (slf, spec))
     }
 
@@ -1011,28 +1011,28 @@ impl Tensor {
     }
 
     #[pyo3(name = "__add__")]
-    fn py_dunder_add(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_add(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, Self::add, Self::add_scalar)
     }
 
     #[pyo3(name = "__sub__")]
-    fn py_dunder_sub(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_sub(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, Self::sub, Self::sub_scalar)
     }
 
     #[pyo3(name = "__mul__")]
-    fn py_dunder_mul(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_mul(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, Self::mul, Self::mul_scalar)
     }
 
     #[pyo3(name = "__truediv__")]
-    fn py_dunder_truediv(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_truediv(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, Self::div, Self::div_scalar)
     }
 
     /// `==`, `!=`, `<`, `<=`, `>`, `>=` against a Tensor or a Python number.
     /// Other operand types return NotImplemented, so `t == "a"` is False as in PyTorch.
-    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<PyObject> {
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) -> PyResult<Py<PyAny>> {
         let comparison = match op {
             CompareOp::Eq => Comparison::Eq,
             CompareOp::Ne => Comparison::Ne,
@@ -1088,7 +1088,7 @@ impl Tensor {
                 )))
             }
         };
-        let items = match key.downcast::<PyBool>() {
+        let items = match key.cast::<PyBool>() {
             // PyTorch special-cases a bare bool: `t[False] = x` does nothing, whatever the
             // shape of `x`, and `t[True] = x` converts `x` as basic indexing does.
             Ok(flag) if !flag.is_true() => return Ok(()),
@@ -1117,9 +1117,9 @@ impl Tensor {
             return Err(PyTypeError::new_err("iteration over a 0-d tensor"));
         };
         let rows = (0..len as isize)
-            .map(|row| Ok(this.index(&[TensorIndex::Select(row)])?.into_py(slf.py())))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyList::new_bound(slf.py(), rows).as_any().iter()
+            .map(|row| this.index(&[TensorIndex::Select(row)]))
+            .collect::<Result<Vec<_>, _>>()?;
+        PyList::new(slf.py(), rows)?.try_iter()
     }
 
     /// Hash by identity, like `torch.Tensor`; defining `==` would otherwise remove it.
@@ -1232,20 +1232,20 @@ impl Tensor {
         )
     }
 
-    fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, Self::bitwise_and, Self::bitwise_and_scalar)
     }
 
-    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, Self::bitwise_or, Self::bitwise_or_scalar)
     }
 
-    fn __xor__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn __xor__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, Self::bitwise_xor, Self::bitwise_xor_scalar)
     }
 
     // Bitwise operations are commutative, so `1 & t` equals `t & 1`.
-    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(
             self,
             other,
@@ -1254,11 +1254,11 @@ impl Tensor {
         )
     }
 
-    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, |a, b| b.bitwise_or(a), Self::bitwise_or_scalar)
     }
 
-    fn __rxor__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn __rxor__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(
             self,
             other,
@@ -1269,22 +1269,22 @@ impl Tensor {
 
     // Reflected operators (`2 - t`) have the other operand on the left.
     #[pyo3(name = "__radd__")]
-    fn py_dunder_radd(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_radd(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, |a, b| b.add(a), Self::add_scalar)
     }
 
     #[pyo3(name = "__rsub__")]
-    fn py_dunder_rsub(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_rsub(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, |a, b| b.sub(a), Self::rsub_scalar)
     }
 
     #[pyo3(name = "__rmul__")]
-    fn py_dunder_rmul(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_rmul(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, |a, b| b.mul(a), Self::mul_scalar)
     }
 
     #[pyo3(name = "__rtruediv__")]
-    fn py_dunder_rtruediv(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+    fn py_dunder_rtruediv(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         operator(self, other, |a, b| b.div(a), Self::rdiv_scalar)
     }
 }
@@ -1316,7 +1316,8 @@ fn py_mse_loss(
              same size.",
             target.shape, input.shape
         );
-        PyErr::warn_bound(py, &py.get_type_bound::<PyUserWarning>(), &message, 1)?;
+        let message = CString::new(message).expect("the message has no NUL");
+        PyErr::warn(py, &py.get_type::<PyUserWarning>(), &message, 1)?;
     }
     Ok(input.mse_loss(&target, reduction)?)
 }
@@ -1381,7 +1382,7 @@ fn py_randn(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
 #[pyclass(name = "Optimizer", module = "rustorch.optim", subclass)]
 struct PyOptimizer {
     parameters: Vec<Py<Tensor>>,
-    optimizer: Box<dyn Optimizer + Send>,
+    optimizer: Box<dyn Optimizer + Send + Sync>,
 }
 
 #[pymethods]
@@ -1420,13 +1421,13 @@ impl PySgd {
     #[allow(clippy::too_many_arguments)] // PyTorch's arguments.
     fn new(
         params: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = "setting")] lr: f64,
-        #[pyo3(from_py_with = "setting")] momentum: f64,
-        #[pyo3(from_py_with = "setting")] dampening: f64,
-        #[pyo3(from_py_with = "setting")] weight_decay: f64,
+        #[pyo3(from_py_with = setting)] lr: f64,
+        #[pyo3(from_py_with = setting)] momentum: f64,
+        #[pyo3(from_py_with = setting)] dampening: f64,
+        #[pyo3(from_py_with = setting)] weight_decay: f64,
         nesterov: bool,
         maximize: bool,
-    ) -> PyResult<(Self, PyOptimizer)> {
+    ) -> PyResult<PyClassInitializer<Self>> {
         let base = PyOptimizer {
             parameters: parameters(params)?,
             optimizer: Box::new(Sgd::new(SgdOptions {
@@ -1438,7 +1439,7 @@ impl PySgd {
                 maximize,
             })?),
         };
-        Ok((Self, base))
+        Ok(PyClassInitializer::from(base).add_subclass(Self))
     }
 }
 
@@ -1458,13 +1459,13 @@ impl PyAdam {
     #[pyo3(signature = (params, lr = 1e-3, betas = [0.9, 0.999], eps = 1e-8, weight_decay = 0.0, amsgrad = false, *, maximize = false))]
     fn new(
         params: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = "setting")] lr: f64,
-        #[pyo3(from_py_with = "two_settings")] betas: [f64; 2],
-        #[pyo3(from_py_with = "setting")] eps: f64,
-        #[pyo3(from_py_with = "setting")] weight_decay: f64,
+        #[pyo3(from_py_with = setting)] lr: f64,
+        #[pyo3(from_py_with = two_settings)] betas: [f64; 2],
+        #[pyo3(from_py_with = setting)] eps: f64,
+        #[pyo3(from_py_with = setting)] weight_decay: f64,
         amsgrad: bool,
         maximize: bool,
-    ) -> PyResult<(Self, PyOptimizer)> {
+    ) -> PyResult<PyClassInitializer<Self>> {
         let options = AdamOptions {
             lr,
             betas,
@@ -1474,7 +1475,7 @@ impl PyAdam {
             amsgrad,
             maximize,
         };
-        Ok((Self, adam(params, options)?))
+        Ok(PyClassInitializer::from(adam(params, options)?).add_subclass(Self))
     }
 }
 
@@ -1488,10 +1489,10 @@ impl PyAdamW {
     #[pyo3(signature = (params, lr = 1e-3, betas = [0.9, 0.999], eps = 1e-8, weight_decay = 1e-2, amsgrad = false, *, maximize = false))]
     fn new(
         params: &Bound<'_, PyAny>,
-        #[pyo3(from_py_with = "setting")] lr: f64,
-        #[pyo3(from_py_with = "two_settings")] betas: [f64; 2],
-        #[pyo3(from_py_with = "setting")] eps: f64,
-        #[pyo3(from_py_with = "setting")] weight_decay: f64,
+        #[pyo3(from_py_with = setting)] lr: f64,
+        #[pyo3(from_py_with = two_settings)] betas: [f64; 2],
+        #[pyo3(from_py_with = setting)] eps: f64,
+        #[pyo3(from_py_with = setting)] weight_decay: f64,
         amsgrad: bool,
         maximize: bool,
     ) -> PyResult<PyClassInitializer<Self>> {
@@ -1518,9 +1519,9 @@ fn parameters(params: &Bound<'_, PyAny>) -> PyResult<Vec<Py<Tensor>>> {
         ));
     }
     let mut parameters: Vec<Py<Tensor>> = Vec::new();
-    for item in params.iter()? {
+    for item in params.try_iter()? {
         let item = item?;
-        let parameter = item.downcast::<Tensor>().map_err(|_| {
+        let parameter = item.cast::<Tensor>().map_err(|_| {
             PyTypeError::new_err(format!(
                 "optimizer can only optimize Tensors, but one of the params is {}",
                 type_name(&item)
@@ -1561,8 +1562,8 @@ fn file_error(error: std::io::Error) -> PyErr {
 #[pyfunction]
 fn save_file(tensors: &Bound<'_, PyMapping>, filename: PathBuf) -> PyResult<()> {
     let mut found: Vec<(String, PyRef<'_, Tensor>)> = Vec::new();
-    for item in tensors.items()?.iter()? {
-        found.push(item?.extract()?);
+    for item in tensors.items()? {
+        found.push(item.extract()?);
     }
     let named: Vec<_> = found
         .iter()
@@ -1583,7 +1584,7 @@ fn load_file<'py>(
             "device \"{device}\" is not supported, only \"cpu\""
         )));
     }
-    let tensors = PyDict::new_bound(py);
+    let tensors = PyDict::new(py);
     for (name, tensor) in crate::load_safetensors(filename).map_err(file_error)? {
         tensors.set_item(name, Bound::new(py, tensor)?)?;
     }
@@ -1593,11 +1594,11 @@ fn load_file<'py>(
 /// Add the submodules, importable by their names.
 fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
-    let functional = PyModule::new_bound(py, "rustorch.nn.functional")?;
+    let functional = PyModule::new(py, "rustorch.nn.functional")?;
     functional.add_function(wrap_pyfunction!(py_mse_loss, &functional)?)?;
     functional.add_function(wrap_pyfunction!(py_cross_entropy, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_linear, &functional)?)?;
-    let nn = PyModule::new_bound(py, "rustorch.nn")?;
+    let nn = PyModule::new(py, "rustorch.nn")?;
     nn.add_class::<nn::Parameter>()?;
     nn.add_class::<nn::Module>()?;
     nn.add_class::<nn::PyLinear>()?;
@@ -1609,17 +1610,17 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     nn.add_class::<nn::LogSoftmax>()?;
     nn.add("functional", &functional)?;
     module.add("nn", &nn)?;
-    let optim = PyModule::new_bound(py, "rustorch.optim")?;
+    let optim = PyModule::new(py, "rustorch.optim")?;
     optim.add_class::<PyOptimizer>()?;
     optim.add_class::<PySgd>()?;
     optim.add_class::<PyAdam>()?;
     optim.add_class::<PyAdamW>()?;
     module.add("optim", &optim)?;
     // `import rustorch.optim` looks here before it searches for files.
-    let modules = py.import_bound("sys")?.getattr("modules")?;
+    let modules = py.import("sys")?.getattr("modules")?;
     modules.set_item("rustorch.nn", nn)?;
     modules.set_item("rustorch.nn.functional", functional)?;
-    let safetensors = PyModule::new_bound(py, "rustorch.safetensors")?;
+    let safetensors = PyModule::new(py, "rustorch.safetensors")?;
     safetensors.add_function(wrap_pyfunction!(save_file, &safetensors)?)?;
     safetensors.add_function(wrap_pyfunction!(load_file, &safetensors)?)?;
     module.add("safetensors", &safetensors)?;
@@ -1656,7 +1657,8 @@ impl NoGrad {
     }
 }
 
-#[pymodule]
+// Not verified without the GIL yet, so free-threaded Python keeps it enabled.
+#[pymodule(gil_used = true)]
 fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Tensor>()?;
     module.add_class::<NoGrad>()?;

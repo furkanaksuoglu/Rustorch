@@ -7,8 +7,8 @@ use pyo3::exceptions::{
     PyRuntimeError, PyTypeError,
 };
 use pyo3::prelude::*;
-use pyo3::sync::GILOnceCell;
-use pyo3::types::{PyDict, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple, PyType};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple};
 use pyo3::{ffi, PyTraverseError, PyVisit};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -52,10 +52,10 @@ pub(super) struct Parameter;
 impl Parameter {
     #[new]
     #[pyo3(signature = (data, requires_grad = true))]
-    fn new(data: PyRef<'_, Tensor>, requires_grad: bool) -> PyResult<(Self, Tensor)> {
+    fn new(data: PyRef<'_, Tensor>, requires_grad: bool) -> PyResult<PyClassInitializer<Self>> {
         let mut tensor = data.detach();
         tensor.set_requires_grad(requires_grad)?;
-        Ok((Self, tensor))
+        Ok(PyClassInitializer::from(tensor).add_subclass(Self))
     }
 
     fn __repr__(slf: PyRef<'_, Self>) -> String {
@@ -79,7 +79,7 @@ impl Module {
     fn with_members(members: Bound<'_, PyDict>) -> Self {
         Self {
             training: true,
-            others: PyDict::new_bound(members.py()).unbind(),
+            others: PyDict::new(members.py()).unbind(),
             members: members.unbind(),
         }
     }
@@ -96,7 +96,7 @@ impl Module {
     fn children<'py>(slf: &Bound<'py, Self>) -> PyResult<Vec<(String, Bound<'py, Self>)>> {
         let mut children = Vec::new();
         for (name, value) in Self::members(slf) {
-            if let Ok(child) = value.downcast_into::<Self>() {
+            if let Ok(child) = value.cast_into::<Self>() {
                 children.push((name.extract()?, child));
             }
         }
@@ -126,7 +126,7 @@ impl Module {
         let mut found = Vec::new();
         for (prefix, module) in Self::tree(slf)? {
             for (key, value) in Self::members(&module) {
-                if let Ok(parameter) = value.downcast::<Parameter>() {
+                if let Ok(parameter) = value.cast::<Parameter>() {
                     if seen.insert(parameter.as_ptr()) {
                         let name = join(&prefix, &key.extract::<String>()?);
                         found.push((name, parameter.clone()));
@@ -145,7 +145,7 @@ impl Module {
     ) -> PyResult<()> {
         let _nested = Nested::enter()?;
         for (key, value) in Self::members(slf) {
-            if let Ok(parameter) = value.downcast_into::<Parameter>() {
+            if let Ok(parameter) = value.cast_into::<Parameter>() {
                 found.push((join(prefix, &key.extract::<String>()?), parameter));
             }
         }
@@ -162,11 +162,11 @@ fn incompatible_keys(
     missing: Vec<String>,
     unexpected: Vec<String>,
 ) -> PyResult<Bound<'_, PyAny>> {
-    static TYPE: GILOnceCell<PyObject> = GILOnceCell::new();
-    let class = TYPE.get_or_try_init(py, || -> PyResult<PyObject> {
+    static TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let class = TYPE.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         let fields = ("_IncompatibleKeys", ("missing_keys", "unexpected_keys"));
         let class = py
-            .import_bound("collections")?
+            .import("collections")?
             .call_method1("namedtuple", fields)?;
         Ok(class.unbind())
     })?;
@@ -229,7 +229,7 @@ impl Module {
         _args: &Bound<'_, PyTuple>,
         _kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Self {
-        Self::with_members(PyDict::new_bound(py))
+        Self::with_members(PyDict::new(py))
     }
 
     /// Only called for names that are not plain attributes.
@@ -308,19 +308,13 @@ impl Module {
 
     /// An iterator over (name, parameter), with every parameter once.
     fn named_parameters<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
-        let items = Self::all_parameters(slf)?
-            .into_iter()
-            .map(|item| -> PyObject { item.into_py(slf.py()) });
-        PyList::new_bound(slf.py(), items.collect::<Vec<_>>())
-            .as_any()
-            .iter()
+        let items = Self::all_parameters(slf)?.into_iter();
+        PyList::new(slf.py(), items.collect::<Vec<_>>())?.try_iter()
     }
 
     fn parameters<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
         let items = Self::all_parameters(slf)?.into_iter().map(|(_, p)| p);
-        PyList::new_bound(slf.py(), items.collect::<Vec<_>>())
-            .as_any()
-            .iter()
+        PyList::new(slf.py(), items.collect::<Vec<_>>())?.try_iter()
     }
 
     /// The parameters by name. They share their memory with the model.
@@ -342,7 +336,7 @@ impl Module {
         state_dict: &Bound<'py, PyAny>,
         strict: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let state = state_dict.downcast::<PyMapping>().map_err(|_| {
+        let state = state_dict.cast::<PyMapping>().map_err(|_| {
             PyTypeError::new_err(format!(
                 "Expected state_dict to be dict-like, got {}.",
                 type_name(state_dict)
@@ -352,8 +346,8 @@ impl Module {
         Self::state(slf, "", &mut parameters)?;
         let mut unexpected = Vec::new();
         let names: HashSet<&str> = parameters.iter().map(|(name, _)| name.as_str()).collect();
-        for key in state.keys()?.iter()? {
-            let key: String = key?.extract()?;
+        for key in state.keys()? {
+            let key: String = key.extract()?;
             if !names.contains(key.as_str()) {
                 unexpected.push(key);
             }
@@ -365,7 +359,7 @@ impl Module {
                 continue;
             }
             let value = state.get_item(name)?;
-            let Ok(value) = value.downcast_into::<Tensor>() else {
+            let Ok(value) = value.cast_into::<Tensor>() else {
                 misfits.push(format!(
                     "While copying the parameter named \"{name}\", expected a Tensor."
                 ));
@@ -449,7 +443,7 @@ impl Module {
         let extra: String = slf.call_method0("extra_repr")?.extract()?;
         let mut lines: Vec<String> = extra.lines().map(String::from).collect();
         let short = lines.len() <= 1;
-        let children = match slf.downcast::<Sequential>() {
+        let children = match slf.cast::<Sequential>() {
             Ok(model) => Sequential::layers(model)?,
             Err(_) => Self::children(slf)?
                 .into_iter()
@@ -493,9 +487,9 @@ impl PyLinear {
         out_features: usize,
         bias: bool,
         dtype: &str,
-    ) -> PyResult<(Self, Module)> {
+    ) -> PyResult<PyClassInitializer<Self>> {
         let layer = Linear::new(in_features, out_features, bias, dtype.parse()?)?;
-        let members = PyDict::new_bound(py);
+        let members = PyDict::new(py);
         members.set_item("weight", Bound::new(py, (Parameter, layer.weight))?)?;
         let bias = layer.bias.map(|bias| Bound::new(py, (Parameter, bias)));
         members.set_item("bias", bias.transpose()?)?;
@@ -503,7 +497,7 @@ impl PyLinear {
             in_features,
             out_features,
         };
-        Ok((layer, Module::with_members(members)))
+        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(layer))
     }
 
     fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
@@ -534,14 +528,14 @@ impl Sequential {
     /// The layers and their names. A layer replaced by None keeps its place, and calling the
     /// model then raises an error.
     fn layers<'py>(slf: &Bound<'py, Self>) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
-        Module::members(slf.downcast()?)
+        Module::members(slf.cast()?)
             .into_iter()
             .filter(|(_, value)| !value.is_instance_of::<Parameter>())
             .map(|(name, value)| Ok((name.extract()?, value)))
             .collect()
     }
 
-    /// Adds a layer to `members`. `owner` is the model, or its type while it is being created.
+    /// Adds a layer to `members`, those of the model `owner`.
     fn add(
         owner: &Bound<'_, PyAny>,
         members: &Bound<'_, PyDict>,
@@ -576,7 +570,7 @@ impl Sequential {
         if layers.len() == 1 {
             let first = layers.get_item(0)?;
             if first.is_instance(&ordered_dict(owner.py())?)? {
-                for item in first.call_method0("items")?.iter()? {
+                for item in first.call_method0("items")?.try_iter()? {
                     let (name, module): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
                     let name: String = name.extract().map_err(|_| {
                         PyTypeError::new_err(format!(
@@ -612,36 +606,25 @@ impl Sequential {
 }
 
 fn ordered_dict(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    py.import_bound("collections")?.getattr("OrderedDict")
+    py.import("collections")?.getattr("OrderedDict")
 }
 
 #[pymethods]
 impl Sequential {
-    /// `Sequential(...)` itself gets its layers here, because PyO3 does not fill the type's
-    /// `__init__` slot. A subclass gets them from the `__init__` below.
+    /// `__init__` adds the layers, so that a subclass may take other arguments.
     #[new]
-    #[classmethod]
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (*_args, **_kwargs))]
     fn new(
-        cls: &Bound<'_, PyType>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<(Self, Module)> {
-        let members = PyDict::new_bound(cls.py());
-        if cls.is(&cls.py().get_type_bound::<Self>()) {
-            if kwargs.is_some_and(|kwargs| !kwargs.is_empty()) {
-                return Err(PyTypeError::new_err(
-                    "Sequential() takes no keyword arguments",
-                ));
-            }
-            Self::add_all(cls, &members, args)?;
-        }
-        Ok((Self, Module::with_members(members)))
+        py: Python<'_>,
+        _args: &Bound<'_, PyTuple>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(Self)
     }
 
     #[pyo3(signature = (*layers))]
     fn __init__(slf: &Bound<'_, Self>, layers: &Bound<'_, PyTuple>) -> PyResult<()> {
-        Self::add_all(slf, &Module::members(slf.downcast()?), layers)
+        Self::add_all(slf, &Module::members(slf.cast()?), layers)
     }
 
     fn forward<'py>(
@@ -659,7 +642,7 @@ impl Sequential {
         module: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, Self>> {
         let name = Self::__len__(slf)?.to_string();
-        Self::add(slf, &Module::members(slf.downcast()?), &name, module)?;
+        Self::add(slf, &Module::members(slf.cast()?), &name, module)?;
         Ok(slf.clone())
     }
 
@@ -669,9 +652,7 @@ impl Sequential {
 
     fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
         let layers = Self::layers(slf)?;
-        PyList::new_bound(slf.py(), layers.into_iter().map(|(_, layer)| layer))
-            .as_any()
-            .iter()
+        PyList::new(slf.py(), layers.into_iter().map(|(_, layer)| layer))?.try_iter()
     }
 
     /// One layer, or for a slice a model of the same type that shares its layers.
@@ -680,10 +661,8 @@ impl Sequential {
         index: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if index.is_instance_of::<PySlice>() {
-            let layers = Self::layers(slf)?
-                .into_iter()
-                .map(|item| -> PyObject { item.into_py(slf.py()) });
-            let chosen = PyList::new_bound(slf.py(), layers.collect::<Vec<_>>())
+            let layers = Self::layers(slf)?.into_iter();
+            let chosen = PyList::new(slf.py(), layers.collect::<Vec<_>>())?
                 .as_any()
                 .get_item(index)?;
             let named = ordered_dict(slf.py())?.call1((chosen,))?;
@@ -707,8 +686,8 @@ macro_rules! activation {
         #[pymethods]
         impl $name {
             #[new]
-            fn new(py: Python<'_>) -> (Self, Module) {
-                (Self, Module::with_members(PyDict::new_bound(py)))
+            fn new(py: Python<'_>) -> PyClassInitializer<Self> {
+                PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(Self)
             }
 
             fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
@@ -733,8 +712,9 @@ macro_rules! activation_along {
         #[pymethods]
         impl $name {
             #[new]
-            fn new(py: Python<'_>, dim: isize) -> (Self, Module) {
-                (Self { dim }, Module::with_members(PyDict::new_bound(py)))
+            fn new(py: Python<'_>, dim: isize) -> PyClassInitializer<Self> {
+                PyClassInitializer::from(Module::with_members(PyDict::new(py)))
+                    .add_subclass(Self { dim })
             }
 
             fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
@@ -758,13 +738,13 @@ pub(super) struct ReLU;
 impl ReLU {
     #[new]
     #[pyo3(signature = (inplace = false))]
-    fn new(py: Python<'_>, inplace: bool) -> PyResult<(Self, Module)> {
+    fn new(py: Python<'_>, inplace: bool) -> PyResult<PyClassInitializer<Self>> {
         if inplace {
             return Err(PyNotImplementedError::new_err(
                 "ReLU(inplace=True) is not supported; use ReLU()",
             ));
         }
-        Ok((Self, Module::with_members(PyDict::new_bound(py))))
+        Ok(PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(Self))
     }
 
     #[getter]

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Python 3.14
+
+- Rustorch now installs on Python 3.14 and 3.15, with PyO3 0.30 instead of 0.22. Building the Python package needs Rust 1.85 or newer.
+- When an argument has the wrong type, most errors now name it in a note below the message ("while processing 'lr'") instead of in the message. Python 3.9 and 3.10 do not show the name.
+- Free-threaded Python keeps the GIL enabled while Rustorch is loaded.
+
 ## Unreleased — Example
 
 - Add `examples/classifier.py`, which trains a small classifier, saves it and loads it again, and a "Getting started" section in the README.

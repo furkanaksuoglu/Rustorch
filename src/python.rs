@@ -4,7 +4,8 @@
 #![allow(clippy::useless_conversion)]
 
 use crate::{
-    Comparison, DType, Reduction, Scalar, Sgd, SgdOptions, Tensor, TensorError, TensorIndex,
+    Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd, SgdOptions, Tensor,
+    TensorError, TensorIndex,
 };
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyUserWarning, PyValueError};
@@ -1249,40 +1250,16 @@ fn py_randn(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
     Ok(Tensor::randn(new_size(size)?, dtype.parse()?)?)
 }
 
-/// `rustorch.optim.SGD`. It keeps the Python tensors, so it sees later `requires_grad_` calls.
-#[pyclass(name = "SGD", module = "rustorch.optim")]
-struct PySgd {
+/// `rustorch.optim.Optimizer`, the base of the optimizers. It keeps the Python tensors, so it
+/// sees later `requires_grad_` calls.
+#[pyclass(name = "Optimizer", module = "rustorch.optim", subclass)]
+struct PyOptimizer {
     parameters: Vec<Py<Tensor>>,
-    optimizer: Sgd,
+    optimizer: Box<dyn Optimizer + Send>,
 }
 
 #[pymethods]
-impl PySgd {
-    #[new]
-    #[pyo3(signature = (params, lr = 1e-3, momentum = 0.0, dampening = 0.0, weight_decay = 0.0, nesterov = false, *, maximize = false))]
-    #[allow(clippy::too_many_arguments)] // PyTorch's arguments.
-    fn new(
-        params: &Bound<'_, PyAny>,
-        lr: f64,
-        momentum: f64,
-        dampening: f64,
-        weight_decay: f64,
-        nesterov: bool,
-        maximize: bool,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            parameters: parameters(params)?,
-            optimizer: Sgd::new(SgdOptions {
-                lr,
-                momentum,
-                dampening,
-                weight_decay,
-                nesterov,
-                maximize,
-            })?,
-        })
-    }
-
+impl PyOptimizer {
     #[getter]
     fn lr(&self) -> f64 {
         self.optimizer.lr()
@@ -1303,6 +1280,106 @@ impl PySgd {
         for parameter in &self.parameters {
             parameter.borrow(py).clear_grad();
         }
+    }
+}
+
+#[pyclass(name = "SGD", module = "rustorch.optim", extends = PyOptimizer)]
+struct PySgd;
+
+#[pymethods]
+impl PySgd {
+    #[new]
+    #[pyo3(signature = (params, lr = 1e-3, momentum = 0.0, dampening = 0.0, weight_decay = 0.0, nesterov = false, *, maximize = false))]
+    #[allow(clippy::too_many_arguments)] // PyTorch's arguments.
+    fn new(
+        params: &Bound<'_, PyAny>,
+        lr: f64,
+        momentum: f64,
+        dampening: f64,
+        weight_decay: f64,
+        nesterov: bool,
+        maximize: bool,
+    ) -> PyResult<(Self, PyOptimizer)> {
+        let base = PyOptimizer {
+            parameters: parameters(params)?,
+            optimizer: Box::new(Sgd::new(SgdOptions {
+                lr,
+                momentum,
+                dampening,
+                weight_decay,
+                nesterov,
+                maximize,
+            })?),
+        };
+        Ok((Self, base))
+    }
+}
+
+fn adam(params: &Bound<'_, PyAny>, options: AdamOptions) -> PyResult<PyOptimizer> {
+    Ok(PyOptimizer {
+        parameters: parameters(params)?,
+        optimizer: Box::new(Adam::new(options)?),
+    })
+}
+
+#[pyclass(name = "Adam", module = "rustorch.optim", extends = PyOptimizer, subclass)]
+struct PyAdam;
+
+#[pymethods]
+impl PyAdam {
+    #[new]
+    #[pyo3(signature = (params, lr = 1e-3, betas = [0.9, 0.999], eps = 1e-8, weight_decay = 0.0, amsgrad = false, *, maximize = false))]
+    fn new(
+        params: &Bound<'_, PyAny>,
+        lr: f64,
+        betas: [f64; 2],
+        eps: f64,
+        weight_decay: f64,
+        amsgrad: bool,
+        maximize: bool,
+    ) -> PyResult<(Self, PyOptimizer)> {
+        let options = AdamOptions {
+            lr,
+            betas,
+            eps,
+            weight_decay,
+            decoupled_weight_decay: false,
+            amsgrad,
+            maximize,
+        };
+        Ok((Self, adam(params, options)?))
+    }
+}
+
+/// A subclass of `Adam`, as in PyTorch.
+#[pyclass(name = "AdamW", module = "rustorch.optim", extends = PyAdam)]
+struct PyAdamW;
+
+#[pymethods]
+impl PyAdamW {
+    #[new]
+    #[pyo3(signature = (params, lr = 1e-3, betas = [0.9, 0.999], eps = 1e-8, weight_decay = 1e-2, amsgrad = false, *, maximize = false))]
+    fn new(
+        params: &Bound<'_, PyAny>,
+        lr: f64,
+        betas: [f64; 2],
+        eps: f64,
+        weight_decay: f64,
+        amsgrad: bool,
+        maximize: bool,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let options = AdamOptions {
+            lr,
+            betas,
+            eps,
+            weight_decay,
+            decoupled_weight_decay: true,
+            amsgrad,
+            maximize,
+        };
+        Ok(PyClassInitializer::from(adam(params, options)?)
+            .add_subclass(PyAdam)
+            .add_subclass(Self))
     }
 }
 
@@ -1350,7 +1427,10 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     nn.add("functional", &functional)?;
     module.add("nn", &nn)?;
     let optim = PyModule::new_bound(py, "rustorch.optim")?;
+    optim.add_class::<PyOptimizer>()?;
     optim.add_class::<PySgd>()?;
+    optim.add_class::<PyAdam>()?;
+    optim.add_class::<PyAdamW>()?;
     module.add("optim", &optim)?;
     // `import rustorch.optim` looks here before it searches for files.
     let modules = py.import_bound("sys")?.getattr("modules")?;

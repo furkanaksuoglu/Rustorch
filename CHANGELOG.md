@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Adam and AdamW optimizers
+
+- Add `rustorch.optim.Adam` and `AdamW` with `lr`, `betas`, `eps`, `weight_decay`, `amsgrad` and `maximize`, and their base class `Optimizer`. In Rust, `Adam` covers both (`AdamOptions::adamw()`), and `step` is in the `Optimizer` trait.
+- The known differences of `SGD` apply here too. The arguments `capturable` and `decoupled_weight_decay` are not supported, and int `betas` such as `(0, 0)` are accepted, where PyTorch 2.9.1 raises an error.
+
 ## Unreleased — SGD optimizer
 
 - Add `rustorch.optim.SGD` with `lr`, `momentum`, `dampening`, `weight_decay`, `nesterov` and `maximize`, `step()` and `zero_grad()`. In Rust, `Sgd::step` takes the parameters. A test trains a classifier from the same seed in both libraries and compares every weight.

@@ -1,4 +1,6 @@
-use rustorch::{no_grad, DType, Reduction, Sgd, SgdOptions, Tensor, TensorIndex};
+use rustorch::{
+    no_grad, Adam, AdamOptions, DType, Optimizer, Reduction, Sgd, SgdOptions, Tensor, TensorIndex,
+};
 
 fn leaf(values: &[f32], shape: &[usize]) -> Tensor {
     let mut tensor = Tensor::new(values.to_vec(), shape.to_vec()).unwrap();
@@ -137,6 +139,28 @@ fn sgd_updates_parameters_with_momentum() {
         ..Default::default()
     };
     assert!(Sgd::new(nesterov).is_err());
+}
+
+#[test]
+fn adam_moves_each_element_by_the_learning_rate_first() {
+    for options in [AdamOptions::default(), AdamOptions::adamw()] {
+        let x = leaf(&[1.0, -2.0], &[2]);
+        let mut adam = Adam::new(AdamOptions { lr: 0.5, ..options }).unwrap();
+        x.square().unwrap().sum().unwrap().backward().unwrap();
+        adam.step(&[&x]).unwrap();
+        // AdamW also multiplies by 1 - 0.5 * 0.01 first.
+        let kept = 1.0 - 0.5 * options.weight_decay as f32;
+        let values = x.cpu_data().unwrap();
+        assert!((values[0] - (kept - 0.5)).abs() < 1e-6);
+        assert!((values[1] - (0.5 - 2.0 * kept)).abs() < 1e-6);
+        let other = leaf(&[1.0], &[1]);
+        other.sum().unwrap().backward().unwrap();
+        assert!(adam.step(&[&other]).is_err());
+    }
+    for betas in [[1.0, 0.9], [0.9, -0.1], [f64::NAN, 0.9]] {
+        let options = AdamOptions::default();
+        assert!(Adam::new(AdamOptions { betas, ..options }).is_err());
+    }
 }
 
 #[test]

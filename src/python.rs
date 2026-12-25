@@ -785,6 +785,31 @@ impl Tensor {
         self.sqrt()
     }
 
+    #[pyo3(name = "relu")]
+    fn py_relu(&self) -> Result<Self, TensorError> {
+        self.relu()
+    }
+
+    #[pyo3(name = "sigmoid")]
+    fn py_sigmoid(&self) -> Result<Self, TensorError> {
+        self.sigmoid()
+    }
+
+    #[pyo3(name = "tanh")]
+    fn py_tanh(&self) -> Result<Self, TensorError> {
+        self.tanh()
+    }
+
+    #[pyo3(name = "softmax")]
+    fn py_softmax(&self, dim: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(self.softmax(int_dim(dim)?)?)
+    }
+
+    #[pyo3(name = "log_softmax")]
+    fn py_log_softmax(&self, dim: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(self.log_softmax(int_dim(dim)?)?)
+    }
+
     #[pyo3(name = "matmul")]
     fn py_matmul(&self, other: &Self) -> Result<Self, TensorError> {
         self.matmul(other)

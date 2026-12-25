@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Activation functions
+
+- Add the tensor methods `relu`, `sigmoid`, `tanh`, `softmax(dim)` and `log_softmax(dim)`, with gradients. `sigmoid` and `tanh` convert integer and bool input to float32; `relu` rejects bool; `softmax` and `log_softmax` need a float dtype. PyTorch's optional `dtype` argument is not supported, and a `dim` of None raises a TypeError, not PyTorch's RuntimeError.
+- Known difference: `relu` always keeps `-0.0`. For float32, PyTorch 2.9.1 returns `-0.0` or `0.0` depending on the tensor's length and the element's position.
+- Like `exp`, results can differ from PyTorch in the last digits, because the two use different math libraries. For example, on macOS PyTorch rounds the float32 `tanh(8.7)` to 1, with gradient 0, while Rustorch returns the closer 0.99999994, with gradient 1.2e-7.
+
 ## Unreleased — Autograd for prod, amax and amin
 
 - Add gradients for `prod`, `amax` and `amin` over all or selected dimensions, with PyTorch's rules: equal extremes share the gradient, and `prod` never divides by zero when some elements are 0.

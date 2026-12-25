@@ -54,10 +54,16 @@ pub(crate) enum Rule {
     Div(Saved),
     Matmul(Saved),
     Neg,
-    /// Saves the result for `exp` and `sqrt`, otherwise the input.
+    /// Saves the input for `abs`, `square` and `log`, otherwise the result.
     Unary(UnaryOp, Saved),
     /// `1 / input`, saving the result.
     Reciprocal(Saved),
+    /// `softmax`, or `log_softmax` if `log`.
+    Softmax {
+        dim: isize,
+        log: bool,
+        result: Saved,
+    },
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
     Mean(Vec<usize>),
@@ -294,6 +300,10 @@ fn sign(tensor: &Tensor) -> Result<Tensor, TensorError> {
     is(Comparison::Gt)?.sub(&is(Comparison::Lt)?)
 }
 
+fn one_minus(tensor: &Tensor) -> Result<Tensor, TensorError> {
+    Tensor::ones_dtype(vec![], tensor.dtype())?.sub(tensor)
+}
+
 /// The gradient of a unary operation from the value it saved, with PyTorch's formulas.
 fn unary_gradient(
     operation: UnaryOp,
@@ -306,6 +316,14 @@ fn unary_gradient(
         UnaryOp::Exp => gradient.mul(saved),
         UnaryOp::Log => gradient.div(saved),
         UnaryOp::Sqrt => gradient.div(&saved.mul_scalar(2.0)?),
+        // Selecting instead of multiplying by 0 keeps an infinite gradient from giving NaN.
+        UnaryOp::Relu => Tensor::where_cond(
+            &saved.compare_scalar(0.0, Comparison::Le)?,
+            &Tensor::zeros_dtype(vec![], gradient.dtype())?,
+            gradient,
+        ),
+        UnaryOp::Sigmoid => gradient.mul(&one_minus(saved)?)?.mul(saved),
+        UnaryOp::Tanh => gradient.mul(&one_minus(&saved.mul(saved)?)?),
         UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
             "internal error: this operation saves no value".into(),
         )),
@@ -518,6 +536,17 @@ impl Node {
             Rule::Unary(operation, saved) => {
                 let [value, _] = take(saved)?;
                 vec![Some(unary_gradient(*operation, &gradient, &one(value)?)?)]
+            }
+            Rule::Softmax { dim, log, result } => {
+                let [result, _] = take(result)?;
+                let result = one(result)?;
+                vec![Some(if *log {
+                    let sum = gradient.sum_dims(&[*dim], true)?;
+                    gradient.sub(&result.exp()?.mul(&sum)?)?
+                } else {
+                    let sum = gradient.mul(&result)?.sum_dims(&[*dim], true)?;
+                    gradient.sub(&sum)?.mul(&result)?
+                })]
             }
             Rule::Reciprocal(saved) => {
                 let [result, _] = take(saved)?;

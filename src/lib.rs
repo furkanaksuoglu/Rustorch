@@ -717,12 +717,16 @@ impl Tensor {
                     torch_type_name(dtype)
                 )))
             }
+            (UnaryOp::Relu, DType::Bool) => {
+                return Err(TensorError("Boolean inputs not supported for relu".into()))
+            }
             // torch.square computes pow(x, 2), which promotes bool to int64.
             (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
             // Floating-point functions compute integer and bool input in float32.
-            (UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt, DType::Bool | DType::Int64) => {
-                self.storage_as(DType::Float32)?
-            }
+            (
+                UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt | UnaryOp::Sigmoid | UnaryOp::Tanh,
+                DType::Bool | DType::Int64,
+            ) => self.storage_as(DType::Float32)?,
             _ => self.storage_as(self.dtype())?,
         };
         Self {
@@ -735,7 +739,9 @@ impl Tensor {
         .recorded(&[self], |result| {
             Ok(match operation {
                 UnaryOp::Neg => Rule::Neg,
-                UnaryOp::Exp | UnaryOp::Sqrt => Rule::Unary(operation, autograd::save(result)?),
+                UnaryOp::Exp | UnaryOp::Sqrt | UnaryOp::Relu | UnaryOp::Sigmoid | UnaryOp::Tanh => {
+                    Rule::Unary(operation, autograd::save(result)?)
+                }
                 _ => Rule::Unary(operation, autograd::save(self)?),
             })
         })
@@ -764,6 +770,62 @@ impl Tensor {
     /// Square root (NaN below zero, -0.0 for -0.0); integer and bool input gives float32.
     pub fn sqrt(&self) -> Result<Self, TensorError> {
         self.unary(UnaryOp::Sqrt)
+    }
+
+    /// `max(x, 0)`, keeping NaN and -0.0; bool is rejected.
+    pub fn relu(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Relu)
+    }
+
+    /// `1 / (1 + e^-x)`; integer and bool input gives float32.
+    pub fn sigmoid(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Sigmoid)
+    }
+
+    /// Hyperbolic tangent; integer and bool input gives float32.
+    pub fn tanh(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Tanh)
+    }
+
+    /// `e^x` divided by its sum over `dim`; float dtypes only.
+    pub fn softmax(&self, dim: isize) -> Result<Self, TensorError> {
+        self.softmax_or_log(dim, false)
+    }
+
+    /// The logarithm of `softmax`, which stays accurate where `softmax` rounds to 0.
+    pub fn log_softmax(&self, dim: isize) -> Result<Self, TensorError> {
+        self.softmax_or_log(dim, true)
+    }
+
+    fn softmax_or_log(&self, dim: isize, log: bool) -> Result<Self, TensorError> {
+        self.validate()?;
+        let dim = wrap_dim(dim, self.ndim().max(1))?;
+        if !matches!(self.dtype(), DType::Float32 | DType::Float64) {
+            return Err(TensorError(format!(
+                "\"{}softmax\" not implemented for '{}'",
+                if log { "log_" } else { "" },
+                torch_type_name(self.dtype())
+            )));
+        }
+        let (len, inner) = match self.shape.get(dim) {
+            _ if self.numel() == 0 => (0, 0),
+            Some(&len) => (len, self.shape[dim + 1..].iter().product()),
+            None => (1, 1),
+        };
+        Self {
+            storage: self.dense()?.softmax(len, inner, log)?.into(),
+            offset: 0,
+            node: None,
+            shape: self.shape.clone(),
+            strides: layout(&self.shape)?.1,
+        }
+        .recorded(&[self], |result| {
+            Ok(Rule::Softmax {
+                dim: dim as isize,
+                log,
+                result: autograd::save(result)?,
+            })
+        })
     }
 
     /// `torch.where(condition, input, other)`: `input` where the bool condition holds,

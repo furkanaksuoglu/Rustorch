@@ -110,6 +110,32 @@ fn selections_and_joins_send_gradients_to_the_chosen_input() {
 }
 
 #[test]
+fn activations_have_values_and_gradients() {
+    let x = leaf(&[-1.0, 0.0, 2.0], &[3]);
+    let y = x.relu().unwrap();
+    assert_eq!(y.cpu_data().unwrap(), [0.0, 0.0, 2.0]);
+    y.sum().unwrap().backward().unwrap();
+    assert_eq!(grad(&x), [0.0, 0.0, 1.0]);
+    let zero = leaf(&[0.0, 0.0], &[2]);
+    zero.sigmoid().unwrap().sum().unwrap().backward().unwrap();
+    assert_eq!(grad(&zero), [0.25, 0.25]);
+    zero.clear_grad();
+    zero.tanh().unwrap().sum().unwrap().backward().unwrap();
+    assert_eq!(grad(&zero), [1.0, 1.0]);
+    zero.clear_grad();
+    let weights = Tensor::new(vec![1.0, 0.0], vec![2]).unwrap();
+    let y = zero.softmax(0).unwrap();
+    assert_eq!(y.cpu_data().unwrap(), [0.5, 0.5]);
+    y.mul(&weights).unwrap().sum().unwrap().backward().unwrap();
+    assert_eq!(grad(&zero), [0.25, -0.25]);
+    zero.clear_grad();
+    let y = zero.log_softmax(-1).unwrap();
+    y.mul(&weights).unwrap().sum().unwrap().backward().unwrap();
+    assert_eq!(grad(&zero), [0.5, -0.5]);
+    assert!(x.softmax(1).is_err());
+}
+
+#[test]
 fn products_and_extremes_have_gradients() {
     let x = leaf(&[2.0, 0.0, 5.0, 3.0, 4.0, 4.0], &[2, 3]);
     x.prod_dim(1, false)

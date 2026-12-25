@@ -64,6 +64,8 @@ def expected_error(function):
         return ({"NotImplementedError"}, {"ValueError"})
     except TypeError:
         return ({"TypeError"}, {"TypeError"})
+    except IndexError:
+        return ({"IndexError"}, {"ValueError"})
     except RuntimeError:
         return ({"RuntimeError"}, {"ValueError"})
 

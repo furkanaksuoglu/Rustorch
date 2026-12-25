@@ -375,6 +375,9 @@ pub(super) enum UnaryOp {
     Exp,
     Log,
     Sqrt,
+    Relu,
+    Sigmoid,
+    Tanh,
 }
 
 /// Elementwise arithmetic with PyTorch CPU semantics for one element type.
@@ -402,6 +405,7 @@ pub(super) trait Arith: Element + PartialOrd {
     fn exp(self) -> Self;
     fn ln(self) -> Self;
     fn sqrt(self) -> Self;
+    fn tanh(self) -> Self;
 }
 
 /// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
@@ -456,6 +460,9 @@ impl Arith for bool {
     fn sqrt(self) -> Self {
         unreachable!("sqrt converts integer and bool input to float32")
     }
+    fn tanh(self) -> Self {
+        unreachable!("tanh converts integer and bool input to float32")
+    }
 }
 
 /// Int64 arithmetic wraps on overflow, like PyTorch's two's-complement kernels.
@@ -509,6 +516,9 @@ impl Arith for i64 {
     }
     fn sqrt(self) -> Self {
         unreachable!("sqrt converts integer and bool input to float32")
+    }
+    fn tanh(self) -> Self {
+        unreachable!("tanh converts integer and bool input to float32")
     }
 }
 
@@ -587,6 +597,9 @@ macro_rules! float_arith {
             }
             fn sqrt(self) -> Self {
                 <$type>::sqrt(self)
+            }
+            fn tanh(self) -> Self {
+                <$type>::tanh(self)
             }
         }
     )*};
@@ -750,6 +763,10 @@ fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, Ten
         UnaryOp::Exp => convert(input, T::exp),
         UnaryOp::Log => convert(input, T::ln),
         UnaryOp::Sqrt => convert(input, T::sqrt),
+        // Written so that NaN and -0.0 stay, as in PyTorch's scalar path.
+        UnaryOp::Relu => convert(input, |x| if x < T::ZERO { T::ZERO } else { x }),
+        UnaryOp::Sigmoid => convert(input, |x| T::ONE.div(T::ONE.add(x.neg().exp()))),
+        UnaryOp::Tanh => convert(input, T::tanh),
     }
 }
 
@@ -1085,6 +1102,50 @@ impl Storage {
                 CpuData::Float64(products(input, len, inner, |value| value)?)
             }
             _ => return Err(TensorError("products_of_others needs a float dtype".into())),
+        }))
+    }
+
+    /// `softmax`, or its logarithm, of every group of `len` elements that are `inner` apart.
+    pub fn softmax(&self, len: usize, inner: usize, log: bool) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(
+            input: &[T],
+            len: usize,
+            inner: usize,
+            log: bool,
+        ) -> Result<Vec<T>, TensorError> {
+            let mut output = reserve(input.len())?;
+            output.resize(input.len(), T::ZERO);
+            let block = len * inner;
+            if block == 0 {
+                return Ok(output);
+            }
+            let mut exps = reserve(len)?;
+            for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
+                for start in 0..inner {
+                    let group = || input[start..].iter().step_by(inner).copied();
+                    // Subtracting the largest element keeps `exp` from overflowing.
+                    let max = group().fold(input[start], T::maximum);
+                    exps.clear();
+                    exps.extend(group().map(|x| x.sub(max).exp()));
+                    let sum = pairwise_sum(&exps);
+                    let output = output[start..].iter_mut().step_by(inner);
+                    if log {
+                        let sum = sum.ln();
+                        output
+                            .zip(group())
+                            .for_each(|(y, x)| *y = x.sub(max).sub(sum));
+                    } else {
+                        output.zip(&exps).for_each(|(y, exp)| *y = exp.div(sum));
+                    }
+                }
+            }
+            Ok(output)
+        }
+        let Self::Cpu(input) = self;
+        Ok(Self::Cpu(match input {
+            CpuData::Float32(input) => CpuData::Float32(compute(input, len, inner, log)?),
+            CpuData::Float64(input) => CpuData::Float64(compute(input, len, inner, log)?),
+            _ => return Err(TensorError("softmax needs a float dtype".into())),
         }))
     }
 

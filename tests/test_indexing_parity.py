@@ -1,9 +1,8 @@
 """Official PyTorch 2.9.1 comparisons for basic indexing and boolean masks on every dtype.
 
-PyTorch returns basic-indexing results as strided views of the same storage;
-Rustorch returns contiguous copies with the same values, shape and dtype, so
-results are compared against a fresh contiguous clone. Error classes are compared
-directly, because `for row in t` relies on IndexError.
+Results are compared exactly, including the strides of views; writes through views are
+covered by test_view_parity.py. Error classes are compared directly, because
+`for row in t` relies on IndexError.
 
 Not compared: several ellipses (PyTorch 2.9.1 accepts them inconsistently, e.g.
 `x[..., ..., 1]` fails with "dimension 2 with size 0"; Rustorch rejects them).
@@ -137,9 +136,7 @@ def test_getitem(request, dtype, name, shape, key):
         with warnings.catch_warnings():
             # torch warns that a str key would be a sequence index before raising TypeError.
             warnings.simplefilter("ignore", UserWarning)
-            result = reference_tensor[reference_key]
-        # Rustorch returns contiguous copies where PyTorch returns strided views.
-        return result.clone(memory_format=torch.contiguous_format)
+            return reference_tensor[reference_key]
 
     errors = expected_error(reference)
     raised = next(iter(errors[0])) if errors else None

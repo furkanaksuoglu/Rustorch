@@ -236,6 +236,13 @@ impl SharedStorage {
         self.len
     }
 
+    /// Swap in new data of the same dtype and length, without copying the old data.
+    #[cfg(feature = "python")]
+    pub fn replace(&self, storage: Storage) {
+        debug_assert!(storage.dtype() == self.dtype && storage.len() == self.len);
+        *self.data.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(storage);
+    }
+
     /// Whether writes to one are visible through the other.
     pub fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.data, &other.data)
@@ -971,6 +978,15 @@ impl Storage {
 
     pub fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
         Ok(keep_dtype!(self, input => vec![operation.apply(input)?]))
+    }
+
+    /// A new storage holding the `len` elements from `start`.
+    pub fn slice(&self, start: usize, len: usize) -> Result<Self, TensorError> {
+        Ok(keep_dtype!(self, input => {
+            let mut output = reserve(len)?;
+            output.extend_from_slice(&input[start..start + len]);
+            output
+        }))
     }
 
     /// A new storage holding the elements at `offsets`, in order.

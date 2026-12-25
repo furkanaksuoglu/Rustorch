@@ -208,8 +208,8 @@ fn list_index(list: &Bound<'_, PyAny>) -> PyResult<Tensor> {
 
 /// One item of a Python index, as PyTorch accepts it.
 fn index_item(item: &Bound<'_, PyAny>) -> PyResult<IndexItem> {
-    if let Ok(tensor) = item.extract::<Tensor>() {
-        return Ok(IndexItem::Tensor(tensor));
+    if let Ok(tensor) = item.downcast::<Tensor>() {
+        return Ok(IndexItem::Tensor(tensor.borrow().alias()));
     }
     if is_sequence(item) {
         return list_index(item).map(IndexItem::Tensor);
@@ -458,35 +458,37 @@ fn in_place(
     tensor_op: impl TensorOp,
     scalar_op: impl ScalarOp,
 ) -> PyResult<()> {
-    let result = {
-        let this = slf.borrow();
-        let Some(result) = dispatch(&this, other, tensor_op, scalar_op)? else {
-            return Err(PyTypeError::new_err(format!(
-                "unsupported operand type(s) for {symbol}: 'Tensor' and '{}'",
-                type_name(other)
-            )));
-        };
-        if crate::category(result.dtype()) > crate::category(this.dtype()) {
-            return Err(PyValueError::new_err(format!(
-                "result type {} can't be cast to the desired output type {}",
-                crate::torch_type_name(result.dtype()),
-                crate::torch_type_name(this.dtype())
-            )));
-        }
-        if result.shape != this.shape {
-            return Err(PyValueError::new_err(format!(
-                "output with shape {:?} doesn't match the broadcast shape {:?}",
-                this.shape, result.shape
-            )));
-        }
-        if result.dtype() == this.dtype() {
-            result
-        } else {
-            result.to(this.dtype())?
-        }
+    let this = slf.borrow();
+    let Some(result) = dispatch(&this, other, tensor_op, scalar_op)? else {
+        return Err(PyTypeError::new_err(format!(
+            "unsupported operand type(s) for {symbol}: 'Tensor' and '{}'",
+            type_name(other)
+        )));
     };
-    *slf.try_borrow_mut()? = result;
-    Ok(())
+    if crate::category(result.dtype()) > crate::category(this.dtype()) {
+        return Err(PyValueError::new_err(format!(
+            "result type {} can't be cast to the desired output type {}",
+            crate::torch_type_name(result.dtype()),
+            crate::torch_type_name(this.dtype())
+        )));
+    }
+    if result.shape != this.shape {
+        return Err(PyValueError::new_err(format!(
+            "output with shape {:?} doesn't match the broadcast shape {:?}",
+            this.shape, result.shape
+        )));
+    }
+    if let Ok(other) = other.downcast::<Tensor>() {
+        if this.partially_overlaps(&other.borrow()) {
+            return Err(PyValueError::new_err(crate::OVERLAP));
+        }
+    }
+    let result = if result.dtype() == this.dtype() {
+        result
+    } else {
+        result.to(this.dtype())?
+    };
+    Ok(this.overwrite(result)?)
 }
 
 #[pymethods]
@@ -532,7 +534,7 @@ impl Tensor {
             tensor: &Tensor,
             py: Python<'_>,
         ) -> PyResult<PyObject> {
-            let storage = tensor.storage.read();
+            let storage = tensor.dense()?;
             let values = storage.cpu_values::<T>();
             Ok(values
                 .ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))?
@@ -604,6 +606,23 @@ impl Tensor {
     #[pyo3(name = "view", signature = (*shape))]
     fn py_view(&self, shape: &Bound<'_, PyTuple>) -> PyResult<Self> {
         Ok(self.view(&int_args(shape)?)?)
+    }
+
+    /// A copy with its own data.
+    #[pyo3(name = "clone")]
+    fn py_clone(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        Ok(self.clone())
+    }
+
+    #[pyo3(name = "contiguous")]
+    fn py_contiguous(&self) -> Result<Self, TensorError> {
+        self.contiguous()
+    }
+
+    #[pyo3(name = "is_contiguous")]
+    fn py_is_contiguous(&self) -> bool {
+        self.is_contiguous()
     }
 
     #[pyo3(name = "flatten", signature = (start_dim = 0, end_dim = -1))]
@@ -817,7 +836,7 @@ impl Tensor {
     }
 
     /// `t[...]`: integers, slices, None, `...`, bools, integer or bool lists, and int64 or
-    /// bool tensors. The result is a copy, so assigning to `t[0][1]` does not change `t`.
+    /// bool tensors. Integers and slices return views, lists, tensors and masks return copies.
     /// Indexing errors raise IndexError, so `for row in t` stops like it does in PyTorch.
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Self> {
         let items = index_items(key)?;
@@ -863,19 +882,11 @@ impl Tensor {
             Err(_) => index_items(key)?,
         };
         let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
-        let target = slf
-            .borrow()
+        let this = slf.borrow();
+        let target = this
             .resolve_index(&indices)
             .map_err(|error| PyIndexError::new_err(error.to_string()))?;
-        if value.is(slf) {
-            // `t[:] = t`: release the borrow of the value before writing to it.
-            let copy = Self::clone(&source);
-            drop(source);
-            slf.try_borrow_mut()?.assign(&target, &copy)?;
-        } else {
-            slf.try_borrow_mut()?.assign(&target, &source)?;
-        }
-        Ok(())
+        Ok(this.assign(&target, &source)?)
     }
 
     fn __len__(&self) -> PyResult<usize> {

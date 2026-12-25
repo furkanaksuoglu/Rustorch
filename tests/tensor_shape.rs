@@ -61,13 +61,14 @@ fn flatten_squeeze_and_unsqueeze() {
 }
 
 #[test]
-fn permute_and_transpose_reorder_values_into_contiguous_copies() {
+fn permute_and_transpose_reorder_values_as_views() {
     let x = arange(vec![2, 3]);
     let t = x.t().unwrap();
     assert_eq!(
         (t.shape.clone(), t.strides.clone()),
-        (vec![3, 2], vec![2, 1])
+        (vec![3, 2], vec![1, 3])
     );
+    assert!(t.shares_storage(&x));
     assert_eq!(t.cpu_data().unwrap(), &[0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
     assert_eq!(x.transpose(-1, 0).unwrap().cpu_data(), t.cpu_data());
 

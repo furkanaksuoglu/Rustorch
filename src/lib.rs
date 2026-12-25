@@ -1234,23 +1234,24 @@ impl Tensor {
     /// Shares the data if the strides allow it, otherwise copies, like PyTorch.
     pub fn reshape(&self, shape: &[isize]) -> Result<Self, TensorError> {
         let shape = self.resolve_shape(shape)?;
-        autograd::reject("reshape", &[self])?;
         if let Some(strides) = self.view_strides(&shape)? {
-            return Ok(self.view_of(self.offset, shape, strides));
+            return self
+                .view_of(self.offset, shape, strides)
+                .recorded(&[self], |_| Ok(Rule::Reshape));
         }
-        Ok(Self {
+        Self {
             storage: Arc::unwrap_or_clone(self.dense()?).into(),
             offset: 0,
             node: None,
             strides: layout(&shape)?.1,
             shape,
-        })
+        }
+        .recorded(&[self], |_| Ok(Rule::Reshape))
     }
 
     /// Like `reshape`, but an error if the data cannot be shared.
     pub fn view(&self, shape: &[isize]) -> Result<Self, TensorError> {
         let shape = self.resolve_shape(shape)?;
-        autograd::reject("view", &[self])?;
         let Some(strides) = self.view_strides(&shape)? else {
             return Err(TensorError(
                 "view size is not compatible with input tensor's size and stride (at least one \
@@ -1258,7 +1259,8 @@ impl Tensor {
                     .into(),
             ));
         };
-        Ok(self.view_of(self.offset, shape, strides))
+        self.view_of(self.offset, shape, strides)
+            .recorded(&[self], |_| Ok(Rule::Reshape))
     }
 
     /// Merge dims `start..=end` into one; a zero-dimensional tensor becomes shape `[1]`.
@@ -1287,14 +1289,13 @@ impl Tensor {
     /// Remove every size-1 dimension.
     pub fn squeeze(&self) -> Result<Self, TensorError> {
         self.validate()?;
-        autograd::reject("squeeze", &[self])?;
-        Ok(self.without_dims(|dim| self.shape[dim] == 1))
+        self.without_dims(|dim| self.shape[dim] == 1)
+            .recorded(&[self], |_| Ok(Rule::Reshape))
     }
 
     /// Remove the listed dimensions that have size 1; others are left unchanged.
     pub fn squeeze_dims(&self, dims: &[isize]) -> Result<Self, TensorError> {
         self.validate()?;
-        autograd::reject("squeeze", &[self])?;
         let mut selected = Vec::with_capacity(dims.len());
         for &dim in dims {
             let dim = wrap_dim(dim, self.ndim().max(1))?;
@@ -1305,7 +1306,8 @@ impl Tensor {
             }
             selected.push(dim);
         }
-        Ok(self.without_dims(|dim| selected.contains(&dim) && self.shape[dim] == 1))
+        self.without_dims(|dim| selected.contains(&dim) && self.shape[dim] == 1)
+            .recorded(&[self], |_| Ok(Rule::Reshape))
     }
 
     /// A view without the size-1 dimensions that `removed` picks.
@@ -1329,30 +1331,35 @@ impl Tensor {
     /// Insert a size-1 dimension at `dim`, which may be `-(ndim + 1)..=ndim`.
     pub fn unsqueeze(&self, dim: isize) -> Result<Self, TensorError> {
         self.validate()?;
-        autograd::reject("unsqueeze", &[self])?;
         let dim = wrap_dim(dim, self.ndim() + 1)?;
         let (mut shape, mut strides) = (self.shape.clone(), self.strides.clone());
         shape.insert(dim, 1);
         strides.insert(dim, self.new_axis_stride(dim));
-        Ok(self.view_of(self.offset, shape, strides))
+        self.view_of(self.offset, shape, strides)
+            .recorded(&[self], |_| Ok(Rule::Reshape))
     }
 
     /// Indexing, like Python's `t[1, :, None, ...]`, `t[mask]` or `t[:, [0, 2]]`.
     /// Integers, slices, `None` and `...` return a view that shares the data; index tensors,
     /// masks and bools return a copy.
     pub fn index(&self, indices: &[TensorIndex<'_>]) -> Result<Self, TensorError> {
-        let target = self.resolve_index(indices)?;
-        autograd::reject("indexing", &[self])?;
-        match target {
-            IndexTarget::View(view) => Ok(view),
-            IndexTarget::Elements { offsets, shape, .. } => Ok(Self {
+        let result = match self.resolve_index(indices)? {
+            IndexTarget::View(view) => view,
+            IndexTarget::Elements { offsets, shape, .. } => Self {
                 storage: self.storage.read().gather(&offsets)?.into(),
                 offset: 0,
                 node: None,
                 strides: layout(&shape)?.1,
                 shape,
-            }),
-        }
+            },
+        };
+        result.recorded(&[self], |_| {
+            // The gradient is contiguous, so find the same elements in a contiguous tensor.
+            Ok(match self.snapshot()?.resolve_index(indices)? {
+                IndexTarget::View(view) => Rule::Slice(view.offset, view.strides),
+                IndexTarget::Elements { offsets, .. } => Rule::elements(offsets),
+            })
+        })
     }
 
     /// Boolean-mask indexing, like `t[mask]`: `mask` covers the leading dimensions and
@@ -1789,7 +1796,6 @@ impl Tensor {
     /// Reorder dimensions, like `torch.permute`: a view that shares the data.
     pub fn permute(&self, dims: &[isize]) -> Result<Self, TensorError> {
         self.validate()?;
-        autograd::reject("transpose and permute", &[self])?;
         let rank = self.ndim();
         if dims.len() != rank {
             return Err(TensorError(format!(
@@ -1811,7 +1817,8 @@ impl Tensor {
         }
         let shape: Vec<usize> = order.iter().map(|&dim| self.shape[dim]).collect();
         let strides = order.iter().map(|&dim| self.strides[dim]).collect();
-        Ok(self.view_of(self.offset, shape, strides))
+        self.view_of(self.offset, shape, strides)
+            .recorded(&[self], |_| Ok(Rule::Permute(order)))
     }
 
     /// Swap two dimensions: a view that shares the data.

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Autograd for views and indexing
+
+- Add gradients for `reshape`, `view`, `flatten`, `squeeze`, `unsqueeze`, `transpose`, `permute`, `t()`, `.T`, `contiguous` and every kind of indexing, including lists, index tensors and masks. An element that is selected several times gets the sum of its gradients. Looping over a tensor that requires gradients works.
+- Fix looping over a zero-dimensional tensor: it silently did nothing and now raises `TypeError`, as in PyTorch.
+- Assignment and in-place operators, `cat`, `stack`, `where`, `clamp`, `maximum`, `minimum`, `prod`, `amax` and `amin` still raise an error on tensors that require gradients.
+- Known difference: `grad` is always contiguous. PyTorch keeps the memory order of a noncontiguous leaf. Values are the same.
+
 ## Unreleased — Autograd for division, mean and math functions
 
 - Add gradients for `/` (including `2 / t`), negation, `abs`, `square`, `exp`, `log`, `sqrt` and `mean` over all or selected dimensions, with PyTorch's formulas and its results for 0, infinity and NaN. Together with the first part, this covers mean squared error.

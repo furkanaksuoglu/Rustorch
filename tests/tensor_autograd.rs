@@ -85,9 +85,21 @@ fn a_mean_squared_error_has_gradients() {
 }
 
 #[test]
+fn views_and_indexing_have_gradients() {
+    let x = leaf(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+    let rows = Tensor::from_vec(vec![1i64, 1, 0], vec![3]).unwrap();
+    let column = [TensorIndex::Select(2)];
+    let picked = x.t().unwrap().index(&column).unwrap();
+    assert!(picked.shares_storage(&x));
+    let picked = picked.index(&[TensorIndex::Tensor(&rows)]).unwrap();
+    picked.square().unwrap().sum().unwrap().backward().unwrap();
+    assert_eq!(grad(&x), [0.0, 0.0, 6.0, 0.0, 0.0, 24.0]);
+}
+
+#[test]
 fn operations_without_a_rule_are_errors() {
     let x = leaf(&[1.0, 2.0], &[2, 1]);
-    for result in [x.prod(), x.maximum(&x), x.t(), x.reshape(&[2])] {
+    for result in [x.prod(), x.maximum(&x), x.amax()] {
         assert!(result.unwrap_err().to_string().contains("gradients yet"));
     }
 }
@@ -102,4 +114,18 @@ fn an_impossible_accumulation_changes_no_gradient() {
     b.shape = vec![2];
     assert!(a.add(&b).unwrap().sum().unwrap().backward().is_err());
     assert_eq!((grad(&a), grad(&b)), (vec![1.0, 1.0], vec![1.0]));
+}
+
+#[test]
+fn a_changed_view_shape_is_an_error_in_backward() {
+    let first = [TensorIndex::Slice {
+        start: Some(0),
+        stop: Some(1),
+        step: 1,
+    }];
+    let x = leaf(&[1.0; 6], &[6]);
+    let mut view = x.index(&first).unwrap().index(&first).unwrap();
+    view.shape = vec![5];
+    assert!(view.sum().unwrap().backward().is_err());
+    assert!(x.grad().is_none());
 }

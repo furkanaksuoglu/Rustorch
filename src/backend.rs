@@ -1027,6 +1027,22 @@ impl Storage {
         Ok(())
     }
 
+    /// Add each of `values` to the element at its offset, which may repeat.
+    pub fn scatter_add(&mut self, offsets: &[usize], values: &Self) -> Result<(), TensorError> {
+        fn add<T: Arith>(output: &mut [T], offsets: &[usize], values: &[T]) {
+            for (&offset, &value) in offsets.iter().zip(values) {
+                output[offset] = output[offset].add(value);
+            }
+        }
+        let (Self::Cpu(output), Self::Cpu(values)) = (self, values);
+        match (output, values) {
+            (CpuData::Float32(o), CpuData::Float32(v)) => add(o, offsets, v),
+            (CpuData::Float64(o), CpuData::Float64(v)) => add(o, offsets, v),
+            _ => return Err(TensorError("Added values must share a float dtype".into())),
+        }
+        Ok(())
+    }
+
     /// Reduce, for each output base offset, the elements at `base + offset`.
     pub fn reduce_gathered(
         &self,

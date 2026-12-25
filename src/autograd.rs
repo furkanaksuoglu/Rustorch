@@ -5,7 +5,7 @@
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
 use crate::backend::UnaryOp;
-use crate::{Comparison, DType, Tensor, TensorError};
+use crate::{Comparison, DType, IndexTarget, Tensor, TensorError};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -55,6 +55,20 @@ pub(crate) enum Rule {
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
     Mean(Vec<usize>),
+    /// `reshape`, `squeeze` and others that keep the order of the elements.
+    Reshape,
+    /// The input dimension that each result dimension comes from.
+    Permute(Vec<usize>),
+    /// Basic indexing: the result's offset and strides within a contiguous input.
+    Slice(usize, Vec<usize>),
+    /// Index tensors: the position of each result element in a contiguous input.
+    Elements(Mutex<Option<Arc<Vec<usize>>>>),
+}
+
+impl Rule {
+    pub(crate) fn elements(offsets: Vec<usize>) -> Self {
+        Self::Elements(Mutex::new(Some(Arc::new(offsets))))
+    }
 }
 
 struct Edge {
@@ -236,6 +250,28 @@ fn matmul_gradients(
     ])
 }
 
+/// Take the values saved for a derivative, or use `keep` to leave them for the next time.
+fn take_saved<T>(
+    saved: &Mutex<Option<T>>,
+    retain_graph: bool,
+    keep: impl Fn(&T) -> T,
+) -> Result<T, TensorError> {
+    let mut saved = lock(saved);
+    let values = if retain_graph {
+        saved.as_ref().map(keep)
+    } else {
+        saved.take()
+    };
+    values.ok_or_else(|| {
+        TensorError(
+            "Trying to backward through the graph a second time (or directly access saved \
+             tensors after they have already been freed). Specify retain_graph=True if you \
+             need to backward through the graph a second time."
+                .into(),
+        )
+    })
+}
+
 impl Node {
     /// The gradient of every input, before it is reduced to the input's shape and dtype.
     fn input_gradients(
@@ -244,21 +280,8 @@ impl Node {
         retain_graph: bool,
     ) -> Result<Vec<Option<Tensor>>, TensorError> {
         let take = |saved: &Saved| {
-            let mut saved = lock(saved);
-            let operands = if retain_graph {
-                saved
-                    .as_ref()
-                    .map(|operands| operands.each_ref().map(|t| t.as_ref().map(Tensor::alias)))
-            } else {
-                saved.take()
-            };
-            operands.ok_or_else(|| {
-                TensorError(
-                    "Trying to backward through the graph a second time (or directly access \
-                     saved tensors after they have already been freed). Specify \
-                     retain_graph=True if you need to backward through the graph a second time."
-                        .into(),
-                )
+            take_saved(saved, retain_graph, |values| {
+                values.each_ref().map(|t| t.as_ref().map(Tensor::alias))
             })
         };
         let one = |value: Option<Tensor>| {
@@ -287,6 +310,33 @@ impl Node {
                 let for_right =
                     left.map(|left| gradient.neg()?.mul(&left.div(&right)?.div(&right)?));
                 vec![for_left.transpose()?, for_right.transpose()?]
+            }
+            Rule::Reshape => vec![Some(with_shape(&gradient, &self.inputs[0].shape)?)],
+            Rule::Permute(order) => {
+                let mut inverse = vec![0; order.len()];
+                for (result_dim, &input_dim) in order.iter().enumerate() {
+                    inverse[input_dim] = result_dim as isize;
+                }
+                vec![Some(gradient.permute(&inverse)?)]
+            }
+            Rule::Slice(offset, strides) => {
+                let input = &self.inputs[0];
+                let result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                let part = result.view_of(*offset, gradient.shape.clone(), strides.clone());
+                // A caller can change the public `shape` of a view after it was recorded.
+                part.validate()?;
+                result.assign(&IndexTarget::View(part), &gradient)?;
+                vec![Some(result)]
+            }
+            Rule::Elements(offsets) => {
+                let offsets = take_saved(offsets, retain_graph, Arc::clone)?;
+                let input = &self.inputs[0];
+                let result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                let values = gradient.dense()?;
+                result
+                    .storage
+                    .write(|output| output.scatter_add(&offsets, &values))?;
+                vec![Some(result)]
             }
             Rule::Neg => vec![Some(gradient.neg()?)],
             Rule::Unary(operation, saved) => {

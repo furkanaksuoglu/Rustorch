@@ -1,0 +1,413 @@
+//! Reverse-mode automatic differentiation.
+//!
+//! An operation on a tensor that requires gradients gives its result a `Node`, which holds
+//! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
+//! the newest to the oldest, so every node has its whole gradient before it passes it on.
+
+use crate::{DType, Tensor, TensorError};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+thread_local! {
+    static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Set whether this thread records operations; returns the previous setting.
+pub(crate) fn set_grad_enabled(enabled: bool) -> bool {
+    GRAD_ENABLED.replace(enabled)
+}
+
+/// Run `body` without recording operations for `backward`, like `torch.no_grad()`.
+pub fn no_grad<R>(body: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_grad_enabled(self.0);
+        }
+    }
+    let _restore = Restore(set_grad_enabled(false));
+    body()
+}
+
+/// The inputs saved for a derivative: only those that the other input's gradient needs.
+pub(crate) type Saved = Mutex<Option<[Option<Tensor>; 2]>>;
+
+/// How a node turns the gradient of its result into the gradients of its inputs.
+pub(crate) enum Rule {
+    /// A tensor the user marked; its gradient is kept instead of passed on.
+    Leaf(Mutex<Option<Tensor>>),
+    /// `clone` and conversions between float dtypes.
+    Copy,
+    Add,
+    Sub,
+    Mul(Saved),
+    Matmul(Saved),
+    /// The input shape with every summed dimension as size 1.
+    Sum(Vec<usize>),
+}
+
+struct Edge {
+    /// None if the input does not require gradients.
+    node: Option<Arc<Node>>,
+    shape: Vec<usize>,
+    dtype: DType,
+}
+
+pub(crate) struct Node {
+    /// Creation order. A result is always newer than its inputs.
+    order: u64,
+    /// Only a leaf can turn this off.
+    requires_grad: AtomicBool,
+    rule: Rule,
+    inputs: Vec<Edge>,
+}
+
+impl Node {
+    fn new(rule: Rule, inputs: Vec<Edge>) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Arc::new(Self {
+            order: NEXT.fetch_add(1, Ordering::Relaxed),
+            requires_grad: AtomicBool::new(true),
+            rule,
+            inputs,
+        })
+    }
+}
+
+/// Printing the graph could repeat shared parts endlessly, so only the position is shown.
+impl fmt::Debug for Node {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Node({})", self.order)
+    }
+}
+
+/// Frees long graphs in a loop: the default recursion would overflow the stack.
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.inputs);
+        while let Some(edge) = pending.pop() {
+            if let Some(mut node) = edge.node.and_then(Arc::into_inner) {
+                pending.append(&mut node.inputs);
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every update is a single assignment, so a panic cannot leave a partial value.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether an operation on `inputs` must be recorded.
+pub(crate) fn tracks(inputs: &[&Tensor]) -> bool {
+    GRAD_ENABLED.get() && inputs.iter().any(|input| input.requires_grad())
+}
+
+/// Reject an operation without a derivative rule, which would silently lose gradients.
+pub(crate) fn reject(name: &str, inputs: &[&Tensor]) -> Result<(), TensorError> {
+    if tracks(inputs) {
+        return Err(TensorError(format!(
+            "{name} does not support gradients yet. Use detach() or no_grad if you do not need them."
+        )));
+    }
+    Ok(())
+}
+
+/// Reject writing to `target` if either tensor is tracked.
+pub(crate) fn reject_write(target: &Tensor, value: &Tensor) -> Result<(), TensorError> {
+    if tracks(&[target]) && target.is_leaf() {
+        return Err(TensorError(
+            "a leaf Variable that requires grad is being used in an in-place operation.".into(),
+        ));
+    }
+    reject("an in-place operation", &[target, value])
+}
+
+/// Save the operands of a product: each one only if the other needs a gradient.
+pub(crate) fn saved(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError> {
+    let save = |tensor: &Tensor, other: &Tensor| {
+        other.requires_grad().then(|| tensor.snapshot()).transpose()
+    };
+    Ok(Mutex::new(Some([save(left, right)?, save(right, left)?])))
+}
+
+/// Sum the dimensions that broadcasting added, giving a gradient of the input's `shape`.
+fn sum_to(gradient: Tensor, shape: &[usize]) -> Result<Tensor, TensorError> {
+    if gradient.shape == shape {
+        return Ok(gradient);
+    }
+    let added = gradient.ndim() - shape.len();
+    let dims: Vec<isize> = (0..gradient.ndim())
+        .filter(|&dim| dim < added || (shape[dim - added] == 1 && gradient.shape[dim] != 1))
+        .map(|dim| dim as isize)
+        .collect();
+    with_shape(&gradient.sum_dims(&dims, true)?, shape)
+}
+
+fn with_shape(tensor: &Tensor, shape: &[usize]) -> Result<Tensor, TensorError> {
+    tensor.reshape(&shape.iter().map(|&size| size as isize).collect::<Vec<_>>())
+}
+
+/// The gradients of `left @ right`, with 1-D operands treated as a row and a column.
+fn matmul_gradients(
+    gradient: &Tensor,
+    edges: &[Edge],
+    [left, right]: [Option<Tensor>; 2],
+) -> Result<Vec<Option<Tensor>>, TensorError> {
+    let (a, b) = (&edges[0].shape, &edges[1].shape);
+    let rows = if a.len() == 2 { a[0] } else { 1 };
+    let columns = if b.len() == 2 { b[1] } else { 1 };
+    let gradient = with_shape(gradient, &[rows, columns])?;
+    let for_left = |right: Tensor| {
+        let right = with_shape(&right, &[b[0], columns])?;
+        let right = right.t()?;
+        // PyTorch multiplies by a vector here, which keeps -0.0; matmul adds to +0.0.
+        let result = if b.len() == 1 {
+            gradient.mul(&right)?
+        } else {
+            gradient.matmul(&right)?
+        };
+        with_shape(&result, a)
+    };
+    let for_right = |left: Tensor| {
+        let left = with_shape(&left, &[rows, b[0]])?;
+        let left = left.t()?;
+        let result = if a.len() == 1 && b.len() == 1 {
+            left.mul(&gradient)?
+        } else {
+            left.matmul(&gradient)?
+        };
+        with_shape(&result, b)
+    };
+    Ok(vec![
+        right.map(for_left).transpose()?,
+        left.map(for_right).transpose()?,
+    ])
+}
+
+impl Node {
+    /// The gradient of every input, before it is reduced to the input's shape and dtype.
+    fn input_gradients(
+        &self,
+        gradient: Tensor,
+        retain_graph: bool,
+    ) -> Result<Vec<Option<Tensor>>, TensorError> {
+        let take = |saved: &Saved| {
+            let mut saved = lock(saved);
+            let operands = if retain_graph {
+                saved
+                    .as_ref()
+                    .map(|operands| operands.each_ref().map(|t| t.as_ref().map(Tensor::alias)))
+            } else {
+                saved.take()
+            };
+            operands.ok_or_else(|| {
+                TensorError(
+                    "Trying to backward through the graph a second time (or directly access \
+                     saved tensors after they have already been freed). Specify \
+                     retain_graph=True if you need to backward through the graph a second time."
+                        .into(),
+                )
+            })
+        };
+        Ok(match &self.rule {
+            Rule::Leaf(_) => Vec::new(),
+            Rule::Copy => vec![Some(gradient)],
+            Rule::Add => vec![Some(gradient.alias()), Some(gradient)],
+            Rule::Sub => {
+                let negated = self.inputs[1].node.is_some().then(|| gradient.neg());
+                vec![Some(gradient), negated.transpose()?]
+            }
+            Rule::Mul(saved) => {
+                let [left, right] = take(saved)?;
+                vec![
+                    right.map(|right| gradient.mul(&right)).transpose()?,
+                    left.map(|left| gradient.mul(&left)).transpose()?,
+                ]
+            }
+            Rule::Matmul(saved) => matmul_gradients(&gradient, &self.inputs, take(saved)?)?,
+            Rule::Sum(kept) => {
+                let input = &self.inputs[0];
+                let ones = Tensor::ones_dtype(input.shape.clone(), input.dtype)?;
+                vec![Some(ones.mul(&with_shape(&gradient, kept)?)?)]
+            }
+        })
+    }
+}
+
+impl Tensor {
+    /// Whether operations on this tensor are recorded for `backward`.
+    pub fn requires_grad(&self) -> bool {
+        self.node
+            .as_ref()
+            .is_some_and(|node| node.requires_grad.load(Ordering::Relaxed))
+    }
+
+    /// Whether the tensor was created by the user rather than by a recorded operation.
+    pub fn is_leaf(&self) -> bool {
+        self.node
+            .as_ref()
+            .is_none_or(|node| matches!(node.rule, Rule::Leaf(_)))
+    }
+
+    /// Start or stop recording operations on this tensor, like `torch.Tensor.requires_grad_`.
+    pub fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), TensorError> {
+        if !self.is_leaf() {
+            if requires_grad {
+                return Ok(());
+            }
+            return Err(TensorError(
+                "you can only change requires_grad flags of leaf variables. Use detach() to \
+                 get a tensor that does not require gradients."
+                    .into(),
+            ));
+        }
+        if requires_grad && crate::category(self.dtype()) != 2 {
+            return Err(TensorError(
+                "only Tensors of floating point dtype can require gradients".into(),
+            ));
+        }
+        match &self.node {
+            Some(node) => node.requires_grad.store(requires_grad, Ordering::Relaxed),
+            None if requires_grad => {
+                self.node = Some(Node::new(Rule::Leaf(Mutex::new(None)), Vec::new()));
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// The gradient that `backward` collected in this leaf. It shares the leaf's memory of
+    /// it, so later `backward` calls and writes are visible.
+    pub fn grad(&self) -> Option<Self> {
+        match &self.node.as_ref()?.rule {
+            Rule::Leaf(gradient) => lock(gradient).as_ref().map(Self::alias),
+            _ => None,
+        }
+    }
+
+    /// Forget the collected gradient, like `t.grad = None`.
+    pub fn clear_grad(&self) {
+        if let Some(Rule::Leaf(gradient)) = self.node.as_ref().map(|node| &node.rule) {
+            *lock(gradient) = None;
+        }
+    }
+
+    /// The same data without gradient recording; writes are visible in both tensors.
+    pub fn detach(&self) -> Self {
+        self.view_of(self.offset, self.shape.clone(), self.strides.clone())
+    }
+
+    /// Record that `rule` made this tensor from `inputs`, if any of them requires gradients.
+    pub(crate) fn recorded(
+        mut self,
+        inputs: &[&Self],
+        rule: impl FnOnce() -> Result<Rule, TensorError>,
+    ) -> Result<Self, TensorError> {
+        if tracks(inputs) {
+            let edges = inputs
+                .iter()
+                .map(|input| Edge {
+                    node: input.node.clone().filter(|_| input.requires_grad()),
+                    shape: input.shape.clone(),
+                    dtype: input.dtype(),
+                })
+                .collect();
+            self.node = Some(Node::new(rule()?, edges));
+        }
+        Ok(self)
+    }
+
+    /// Add the gradient of this one-element tensor to every leaf it was computed from.
+    pub fn backward(&self) -> Result<(), TensorError> {
+        self.backward_with(None, false)
+    }
+
+    /// `backward` from a tensor of any shape, weighted by `gradient`. `retain_graph` keeps
+    /// the saved values, so that `backward` can run through the same graph again.
+    ///
+    /// If this fails, no leaf gradient has changed.
+    pub fn backward_with(
+        &self,
+        gradient: Option<&Self>,
+        retain_graph: bool,
+    ) -> Result<(), TensorError> {
+        let Some(root) = self.node.clone().filter(|_| self.requires_grad()) else {
+            return Err(TensorError(
+                "element 0 of tensors does not require grad and does not have a grad_fn".into(),
+            ));
+        };
+        let gradient = match gradient {
+            Some(gradient) if gradient.shape != self.shape => {
+                return Err(TensorError(format!(
+                    "Mismatch in shape: grad_output[0] has a shape of {:?} and output[0] has a \
+                     shape of {:?}.",
+                    gradient.shape, self.shape
+                )))
+            }
+            Some(gradient) => gradient.detach(),
+            None if self.numel() == 1 => Self::ones_dtype(self.shape.clone(), self.dtype())?,
+            None => {
+                return Err(TensorError(
+                    "grad can be implicitly created only for scalar outputs".into(),
+                ))
+            }
+        };
+        no_grad(|| {
+            let mut leaves = Vec::new();
+            let mut pending = BTreeMap::from([(root.order, (root, gradient.to(self.dtype())?))]);
+            while let Some((_, (node, gradient))) = pending.pop_last() {
+                if matches!(node.rule, Rule::Leaf(_)) {
+                    leaves.push((node, gradient));
+                    continue;
+                }
+                let gradients = node.input_gradients(gradient, retain_graph)?;
+                for (edge, gradient) in node.inputs.iter().zip(gradients) {
+                    let (Some(input), Some(gradient)) = (&edge.node, gradient) else {
+                        continue;
+                    };
+                    let gradient = sum_to(gradient, &edge.shape)?.to(edge.dtype)?;
+                    let total = match pending.remove(&input.order) {
+                        Some((_, earlier)) => earlier.add(&gradient)?,
+                        None => gradient,
+                    };
+                    pending.insert(input.order, (Arc::clone(input), total));
+                }
+            }
+            // Prepare every update before the first write, so that an error changes nothing.
+            // The leaves are in creation order, so two threads cannot deadlock here.
+            let mut updates = Vec::new();
+            for (node, gradient) in &leaves {
+                let Rule::Leaf(collected) = &node.rule else {
+                    continue;
+                };
+                if !node.requires_grad.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let collected = lock(collected);
+                let total = match &*collected {
+                    Some(earlier) if earlier.shape != gradient.shape => {
+                        return Err(TensorError(format!(
+                            "a gradient of shape {:?} cannot be added to one of shape {:?}",
+                            gradient.shape, earlier.shape
+                        )))
+                    }
+                    Some(earlier) => earlier.add(gradient)?,
+                    None => gradient.snapshot()?,
+                };
+                updates.push((collected, total));
+            }
+            for (mut collected, total) in updates {
+                match &*collected {
+                    // Write into the tensor that `grad` returned before, as PyTorch does.
+                    Some(earlier) => earlier.overwrite(total)?,
+                    None => *collected = Some(total),
+                }
+            }
+            Ok(())
+        })
+    }
+}

@@ -16,7 +16,10 @@
 use std::fmt;
 use std::sync::Arc;
 
+mod autograd;
 mod backend;
+pub use autograd::no_grad;
+use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 
@@ -365,23 +368,27 @@ pub struct Tensor {
     offset: usize,
     pub shape: Vec<usize>,
     pub strides: Vec<usize>,
+    /// How to pass gradients on; None if the tensor never required them.
+    node: Option<Arc<autograd::Node>>,
 }
 
 /// Copies the data: changing the clone never changes the original.
 impl Clone for Tensor {
     fn clone(&self) -> Self {
         let copy = || -> Result<Self, TensorError> {
-            Ok(Self {
+            Self {
                 storage: Arc::unwrap_or_clone(self.dense()?).into(),
                 offset: 0,
+                node: None,
                 shape: self.shape.clone(),
                 strides: layout(&self.shape)?.1,
-            })
+            }
+            .recorded(&[self], || Ok(Rule::Copy))
         };
         // Metadata that a caller made invalid stays invalid in the clone.
         copy().unwrap_or_else(|_| Self {
             storage: Storage::clone(&self.storage.read()).into(),
-            ..self.alias()
+            ..self.detach()
         })
     }
 }
@@ -404,6 +411,7 @@ impl Tensor {
         Ok(Self {
             storage: Storage::from_host(data, Device::Cpu).into(),
             offset: 0,
+            node: None,
             shape,
             strides,
         })
@@ -422,6 +430,7 @@ impl Tensor {
         Ok(Self {
             storage: Storage::zeros(Device::Cpu, len, dtype)?.into(),
             offset: 0,
+            node: None,
             shape,
             strides,
         })
@@ -438,6 +447,7 @@ impl Tensor {
         Ok(Self {
             storage: storage.into(),
             offset: 0,
+            node: None,
             shape,
             strides,
         })
@@ -472,12 +482,17 @@ impl Tensor {
         if self.dtype() == dtype {
             return Ok(self.alias());
         }
-        Ok(Self {
+        let result = Self {
             storage: self.dense()?.cast(dtype)?.into(),
             offset: 0,
+            node: None,
             shape: self.shape.clone(),
             strides: layout(&self.shape)?.1,
-        })
+        };
+        if category(dtype) < 2 {
+            return Ok(result); // Integers and bools have no gradients.
+        }
+        result.recorded(&[self], || Ok(Rule::Copy))
     }
 
     /// Whether the tensors use the same memory, so that writing to one can change the other.
@@ -514,13 +529,30 @@ impl Tensor {
         Self {
             storage: self.storage.clone(),
             offset,
+            node: None,
             shape,
             strides,
         }
     }
 
+    /// The same tensor again, including its gradient.
     fn alias(&self) -> Self {
-        self.view_of(self.offset, self.shape.clone(), self.strides.clone())
+        Self {
+            node: self.node.clone(),
+            ..self.detach()
+        }
+    }
+
+    /// The current values as a contiguous tensor that later writes do not change. The data
+    /// is copied only when it has to be, or when either tensor is written to.
+    fn snapshot(&self) -> Result<Self, TensorError> {
+        Ok(Self {
+            storage: self.dense()?.into(),
+            offset: 0,
+            node: None,
+            shape: self.shape.clone(),
+            strides: layout(&self.shape)?.1,
+        })
     }
 
     /// Whether the elements lie next to each other in row-major order.
@@ -545,12 +577,7 @@ impl Tensor {
         if self.is_contiguous() {
             return Ok(self.alias());
         }
-        Ok(Self {
-            storage: Arc::unwrap_or_clone(self.dense()?).into(),
-            offset: 0,
-            shape: self.shape.clone(),
-            strides: layout(&self.shape)?.1,
-        })
+        Ok(self.clone())
     }
 
     // The original Rust API exposes shape and strides publicly. Validate them before
@@ -663,7 +690,6 @@ impl Tensor {
 
     /// Overwrite every element, visibly to all tensors that share the storage.
     /// `result` must be a new tensor of the same shape and dtype.
-    #[cfg(feature = "python")]
     fn overwrite(&self, result: Self) -> Result<(), TensorError> {
         if self.is_contiguous() && self.numel() == self.storage.len() {
             let data = result.dense()?;
@@ -676,6 +702,7 @@ impl Tensor {
 
     fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
         self.validate()?;
+        autograd::reject(&format!("{operation:?}").to_lowercase(), &[self])?;
         let input = match (operation, self.dtype()) {
             (UnaryOp::Neg, DType::Bool) => {
                 return Err(TensorError(format!(
@@ -702,6 +729,7 @@ impl Tensor {
         Ok(Self {
             storage: input.unary(operation)?.into(),
             offset: 0,
+            node: None,
             shape: self.shape.clone(),
             strides: layout(&self.shape)?.1,
         })
@@ -738,6 +766,7 @@ impl Tensor {
         condition.validate()?;
         input.validate()?;
         other.validate()?;
+        autograd::reject("where", &[input, other])?;
         if condition.dtype() != DType::Bool {
             return Err(TensorError(format!(
                 "where expected condition to be a boolean tensor, but got a tensor with dtype {}",
@@ -764,6 +793,7 @@ impl Tensor {
         Ok(Self {
             storage: storage.into(),
             offset: 0,
+            node: None,
             shape,
             strides,
         })
@@ -841,6 +871,7 @@ impl Tensor {
 
     /// Fill `shape`, already checked by `cat` or `stack`, by joining `tensors` along `dim`.
     fn concat(tensors: &[&Self], shape: Vec<usize>, dim: usize) -> Result<Self, TensorError> {
+        autograd::reject("cat and stack", tensors)?;
         let dtype = result_type_many(tensors);
         let (len, strides) = layout(&shape)?;
         // An empty result copies nothing, however large its other dimensions are.
@@ -859,6 +890,7 @@ impl Tensor {
         Ok(Self {
             storage: Storage::concat(&parts, dtype, outer, len)?.into(),
             offset: 0,
+            node: None,
             shape,
             strides,
         })
@@ -986,6 +1018,9 @@ impl Tensor {
     ) -> Result<Self, TensorError> {
         self.validate()?;
         let reduced = self.reduction_dims(dims)?;
+        if !matches!(operation, ReduceOp::Sum) {
+            autograd::reject(&format!("{operation:?}").to_lowercase(), &[self])?;
+        }
         if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty()) {
             if let Some(dim) = reduced.iter().find(|&&dim| self.shape[dim] == 0) {
                 let name = if matches!(operation, ReduceOp::Amax) {
@@ -1037,11 +1072,17 @@ impl Tensor {
                 &axis_offsets(&axes(false))?,
             )?
         };
-        Ok(Self {
+        Self {
             storage: storage.into(),
             offset: 0,
+            node: None,
             shape,
             strides,
+        }
+        .recorded(&[self], || {
+            let mut kept = self.shape.clone();
+            reduced.iter().for_each(|&dim| kept[dim] = 1);
+            Ok(Rule::Sum(kept))
         })
     }
 
@@ -1184,12 +1225,14 @@ impl Tensor {
     /// Shares the data if the strides allow it, otherwise copies, like PyTorch.
     pub fn reshape(&self, shape: &[isize]) -> Result<Self, TensorError> {
         let shape = self.resolve_shape(shape)?;
+        autograd::reject("reshape", &[self])?;
         if let Some(strides) = self.view_strides(&shape)? {
             return Ok(self.view_of(self.offset, shape, strides));
         }
         Ok(Self {
             storage: Arc::unwrap_or_clone(self.dense()?).into(),
             offset: 0,
+            node: None,
             strides: layout(&shape)?.1,
             shape,
         })
@@ -1198,6 +1241,7 @@ impl Tensor {
     /// Like `reshape`, but an error if the data cannot be shared.
     pub fn view(&self, shape: &[isize]) -> Result<Self, TensorError> {
         let shape = self.resolve_shape(shape)?;
+        autograd::reject("view", &[self])?;
         let Some(strides) = self.view_strides(&shape)? else {
             return Err(TensorError(
                 "view size is not compatible with input tensor's size and stride (at least one \
@@ -1234,12 +1278,14 @@ impl Tensor {
     /// Remove every size-1 dimension.
     pub fn squeeze(&self) -> Result<Self, TensorError> {
         self.validate()?;
+        autograd::reject("squeeze", &[self])?;
         Ok(self.without_dims(|dim| self.shape[dim] == 1))
     }
 
     /// Remove the listed dimensions that have size 1; others are left unchanged.
     pub fn squeeze_dims(&self, dims: &[isize]) -> Result<Self, TensorError> {
         self.validate()?;
+        autograd::reject("squeeze", &[self])?;
         let mut selected = Vec::with_capacity(dims.len());
         for &dim in dims {
             let dim = wrap_dim(dim, self.ndim().max(1))?;
@@ -1274,6 +1320,7 @@ impl Tensor {
     /// Insert a size-1 dimension at `dim`, which may be `-(ndim + 1)..=ndim`.
     pub fn unsqueeze(&self, dim: isize) -> Result<Self, TensorError> {
         self.validate()?;
+        autograd::reject("unsqueeze", &[self])?;
         let dim = wrap_dim(dim, self.ndim() + 1)?;
         let (mut shape, mut strides) = (self.shape.clone(), self.strides.clone());
         shape.insert(dim, 1);
@@ -1285,11 +1332,14 @@ impl Tensor {
     /// Integers, slices, `None` and `...` return a view that shares the data; index tensors,
     /// masks and bools return a copy.
     pub fn index(&self, indices: &[TensorIndex<'_>]) -> Result<Self, TensorError> {
-        match self.resolve_index(indices)? {
+        let target = self.resolve_index(indices)?;
+        autograd::reject("indexing", &[self])?;
+        match target {
             IndexTarget::View(view) => Ok(view),
             IndexTarget::Elements { offsets, shape, .. } => Ok(Self {
                 storage: self.storage.read().gather(&offsets)?.into(),
                 offset: 0,
+                node: None,
                 strides: layout(&shape)?.1,
                 shape,
             }),
@@ -1332,6 +1382,7 @@ impl Tensor {
     /// Write `value` to the elements of `target`; nothing is written if this fails.
     fn assign(&self, target: &IndexTarget, value: &Self) -> Result<(), TensorError> {
         value.validate()?;
+        autograd::reject_write(self, value)?;
         let (target_shape, rule) = match target {
             IndexTarget::View(view) => (&view.shape, ValueRule::Convert),
             IndexTarget::Elements { shape, rule, .. } => (shape, *rule),
@@ -1729,6 +1780,7 @@ impl Tensor {
     /// Reorder dimensions, like `torch.permute`: a view that shares the data.
     pub fn permute(&self, dims: &[isize]) -> Result<Self, TensorError> {
         self.validate()?;
+        autograd::reject("transpose and permute", &[self])?;
         let rank = self.ndim();
         if dims.len() != rank {
             return Err(TensorError(format!(
@@ -1831,11 +1883,15 @@ impl Tensor {
             shape.push(n);
         }
         let (_, strides) = layout(&shape)?;
-        Ok(Self {
+        Self {
             storage: self.dense()?.matmul(&*other.dense()?, m, k, n)?.into(),
             offset: 0,
+            node: None,
             shape,
             strides,
+        }
+        .recorded(&[self, other], || {
+            Ok(Rule::Matmul(autograd::saved(self, other)?))
         })
     }
 
@@ -1877,9 +1933,19 @@ impl Tensor {
                 )));
             }
         }
-        self.elementwise(other, dtype, |left, right, layout| match layout {
+        if !matches!(operation, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+            autograd::reject(&format!("{operation:?}").to_lowercase(), &[self, other])?;
+        }
+        let result = self.elementwise(other, dtype, |left, right, layout| match layout {
             None => left.binary_contiguous(right, operation),
             Some(layout) => left.binary_broadcast(right, operation, layout),
+        })?;
+        result.recorded(&[self, other], || {
+            Ok(match operation {
+                BinaryOp::Add => Rule::Add,
+                BinaryOp::Sub => Rule::Sub,
+                _ => Rule::Mul(autograd::saved(self, other)?),
+            })
         })
     }
 
@@ -1898,6 +1964,7 @@ impl Tensor {
             return Ok(Self {
                 storage: kernel(&left, &right, None)?.into(),
                 offset: 0,
+                node: None,
                 shape: self.shape.clone(),
                 strides: layout(&self.shape)?.1,
             });
@@ -1920,6 +1987,7 @@ impl Tensor {
         Ok(Self {
             storage: storage.into(),
             offset: 0,
+            node: None,
             shape,
             strides,
         })

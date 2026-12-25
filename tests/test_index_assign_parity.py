@@ -41,7 +41,7 @@ def mask(*flags, shape=None):
     return I([bool(flag) for flag in flags], shape, "bool")
 
 
-def compare(request, name, inputs, reference, candidate, watch=()):
+def compare(request, name, inputs, reference, candidate, watch=(), **tolerance):
     """Compare one case; a name ending in "!" must raise in both libraries."""
     try:
         reference()
@@ -57,7 +57,7 @@ def compare(request, name, inputs, reference, candidate, watch=()):
         assert repr([snapshot(t) for t in watch]) == before
 
     dtype = "float32" if errors else str(reference().dtype).removeprefix("torch.")
-    run_case(Case(test_id=request.node.nodeid, api_id=name.removesuffix("!"), dtype=dtype), inputs, reference,
+    run_case(Case(test_id=request.node.nodeid, api_id=name.removesuffix("!"), dtype=dtype, **tolerance), inputs, reference,
              candidate, errors=errors, postcheck=unchanged)
 
 

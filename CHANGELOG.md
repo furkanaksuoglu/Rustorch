@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — Autograd, first part
+
+- Add reverse-mode differentiation: `requires_grad`, `requires_grad_()`, `backward(gradient=None, retain_graph=False)`, `grad`, `is_leaf`, `detach()` and `with rustorch.no_grad():`. In Rust: `set_requires_grad`, `backward`, `backward_with`, `grad`, `clear_grad`, `detach` and `no_grad(|| ...)`.
+- Gradients work through `+`, `-`, `*` (with broadcasting, dtype promotion and Python numbers), `matmul`, `sum`, `clone` and conversion between float dtypes. They accumulate in `grad`, as in PyTorch, until `t.grad = None`.
+- **Every other operation raises an error on a tensor that requires gradients**, instead of silently losing them. This includes division, `neg`, `mean`, views, indexing and assignment. Use `detach()` or `no_grad` where gradients are not needed.
+- Known differences:
+  - Changing a tensor in place after it was used does not make `backward` fail: it uses the values from the time of the operation. PyTorch raises.
+  - If `backward` fails, no `grad` has changed. PyTorch can leave some updated.
+  - `grad` returns a new Python object each time, so `t.grad is t.grad` is false; the objects share their data. `repr` does not show `requires_grad`.
+  - `grad` can only be set to `None`, and is `None` without a warning for results.
+- Not supported yet: `create_graph` (higher-order derivatives), hooks, `retain_grad`, `torch.autograd.grad`, `no_grad` as a decorator, and `requires_grad=` when creating a tensor.
+
 ## Unreleased — Overlap checks with size-1 dimensions
 
 - Fix `a[...] = b` when both share memory and `b` has reordered size-1 dimensions: a few such writes raised the overlap error where PyTorch allows them, or the reverse.

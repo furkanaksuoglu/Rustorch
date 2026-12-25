@@ -8,6 +8,7 @@ use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyList, PySlice, PyTuple};
+use std::cell::RefCell;
 
 impl From<TensorError> for PyErr {
     fn from(error: TensorError) -> Self {
@@ -459,12 +460,17 @@ fn in_place(
     scalar_op: impl ScalarOp,
 ) -> PyResult<()> {
     let this = slf.borrow();
-    let Some(result) = dispatch(&this, other, tensor_op, scalar_op)? else {
+    let result = crate::no_grad(|| dispatch(&this, other, tensor_op, scalar_op))?;
+    let Some(result) = result else {
         return Err(PyTypeError::new_err(format!(
             "unsupported operand type(s) for {symbol}: 'Tensor' and '{}'",
             type_name(other)
         )));
     };
+    match other.downcast::<Tensor>() {
+        Ok(other) => crate::autograd::reject_write(&this, &other.borrow())?,
+        Err(_) => crate::autograd::reject_write(&this, &this)?,
+    }
     if crate::category(result.dtype()) > crate::category(this.dtype()) {
         return Err(PyValueError::new_err(format!(
             "result type {} can't be cast to the desired output type {}",
@@ -520,6 +526,60 @@ impl Tensor {
     #[pyo3(name = "to")]
     fn py_to(&self, dtype: &str) -> Result<Self, TensorError> {
         self.to(dtype.parse()?)
+    }
+
+    #[getter(requires_grad)]
+    fn py_requires_grad(&self) -> bool {
+        self.requires_grad()
+    }
+
+    #[setter(requires_grad)]
+    fn py_set_requires_grad(&mut self, requires_grad: bool) -> Result<(), TensorError> {
+        self.set_requires_grad(requires_grad)
+    }
+
+    #[pyo3(signature = (requires_grad = true))]
+    fn requires_grad_(
+        mut slf: PyRefMut<'_, Self>,
+        requires_grad: bool,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.set_requires_grad(requires_grad)?;
+        Ok(slf)
+    }
+
+    #[getter(is_leaf)]
+    fn py_is_leaf(&self) -> bool {
+        self.is_leaf()
+    }
+
+    #[getter(grad)]
+    fn py_grad(&self) -> Option<Self> {
+        self.grad()
+    }
+
+    /// Only `t.grad = None` is supported.
+    #[setter(grad)]
+    fn py_set_grad(&self, gradient: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        if gradient.is_some() {
+            return Err(PyTypeError::new_err("grad can only be set to None"));
+        }
+        self.clear_grad();
+        Ok(())
+    }
+
+    #[pyo3(name = "detach")]
+    fn py_detach(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        Ok(self.detach())
+    }
+
+    #[pyo3(name = "backward", signature = (gradient = None, retain_graph = false))]
+    fn py_backward(
+        &self,
+        gradient: Option<PyRef<'_, Self>>,
+        retain_graph: bool,
+    ) -> Result<(), TensorError> {
+        self.backward_with(gradient.as_deref(), retain_graph)
     }
 
     #[getter(dtype)]
@@ -841,6 +901,8 @@ impl Tensor {
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Self> {
         let items = index_items(key)?;
         let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
+        // Not an IndexError, which would silently end `for row in t`.
+        crate::autograd::reject("indexing", &[self])?;
         self.index(&indices)
             .map_err(|error| PyIndexError::new_err(error.to_string()))
     }
@@ -1063,9 +1125,39 @@ impl Tensor {
     }
 }
 
+thread_local! {
+    /// The settings to restore, one for every `no_grad` block this thread is in.
+    static NO_GRAD_BLOCKS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `with rustorch.no_grad():` stops recording operations for `backward` in this thread.
+#[pyclass(name = "no_grad", module = "rustorch")]
+struct NoGrad;
+
+#[pymethods]
+impl NoGrad {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    fn __enter__(&self) {
+        let previous = crate::autograd::set_grad_enabled(false);
+        NO_GRAD_BLOCKS.with_borrow_mut(|blocks| blocks.push(previous));
+    }
+
+    #[pyo3(signature = (*_error))]
+    fn __exit__(&self, _error: &Bound<'_, PyTuple>) {
+        if let Some(previous) = NO_GRAD_BLOCKS.with_borrow_mut(Vec::pop) {
+            crate::autograd::set_grad_enabled(previous);
+        }
+    }
+}
+
 #[pymodule]
 fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Tensor>()?;
+    module.add_class::<NoGrad>()?;
     module.add_function(wrap_pyfunction!(py_where, module)?)?;
     module.add_function(wrap_pyfunction!(py_cat, module)?)?;
     module.add_function(wrap_pyfunction!(py_stack, module)?)?;

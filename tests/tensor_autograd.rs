@@ -1,0 +1,91 @@
+use rustorch::{no_grad, DType, Tensor, TensorIndex};
+
+fn leaf(values: &[f32], shape: &[usize]) -> Tensor {
+    let mut tensor = Tensor::new(values.to_vec(), shape.to_vec()).unwrap();
+    tensor.set_requires_grad(true).unwrap();
+    tensor
+}
+
+fn grad(tensor: &Tensor) -> Vec<f32> {
+    tensor.grad().unwrap().cpu_data().unwrap()
+}
+
+#[test]
+fn gradients_flow_through_matmul_mul_and_broadcasting() {
+    let w = leaf(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    let b = leaf(&[0.5], &[1]);
+    let x = Tensor::new(vec![1.0, -1.0], vec![2]).unwrap();
+    let error = w.matmul(&x).unwrap().sub(&b).unwrap();
+    error
+        .mul(&error)
+        .unwrap()
+        .sum()
+        .unwrap()
+        .backward()
+        .unwrap();
+    // error = [-1.5, -1.5]
+    assert_eq!(grad(&w), [-3.0, 3.0, -3.0, 3.0]);
+    assert_eq!(grad(&b), [6.0]);
+    assert!(x.grad().is_none());
+}
+
+#[test]
+fn gradients_accumulate_until_cleared() {
+    let x = leaf(&[1.0, 2.0], &[2]);
+    let y = x.mul(&x).unwrap();
+    let weights = Tensor::new(vec![1.0, 10.0], vec![2]).unwrap();
+    y.backward_with(Some(&weights), true).unwrap();
+    y.backward_with(Some(&weights), false).unwrap();
+    assert_eq!(grad(&x), [4.0, 80.0]);
+    let error = y.backward_with(Some(&weights), false).unwrap_err();
+    assert!(error.to_string().contains("second time"));
+    x.clear_grad();
+    assert!(x.grad().is_none());
+}
+
+#[test]
+fn recording_can_be_stopped() {
+    let mut x = leaf(&[1.0], &[1]);
+    assert!(!no_grad(|| x.add(&x)).unwrap().requires_grad());
+    assert!(!x.detach().requires_grad() && x.detach().shares_storage(&x));
+    let index = [TensorIndex::Select(0)];
+    assert!(x.set_index_scalar(&index, 2.0).is_err());
+    no_grad(|| x.set_index_scalar(&index, 2.0)).unwrap();
+    assert_eq!(x.cpu_data().unwrap(), [2.0]);
+    assert!(std::panic::catch_unwind(|| no_grad(|| panic!("restores recording"))).is_err());
+    assert!(x.add(&x).unwrap().requires_grad());
+}
+
+#[test]
+fn clones_and_conversions_are_differentiable() {
+    let x = leaf(&[3.0], &[]);
+    let copy = x.clone();
+    assert!(copy.requires_grad() && !copy.is_leaf() && !copy.shares_storage(&x));
+    let double = copy.to(DType::Float64).unwrap();
+    double.mul(&double).unwrap().backward().unwrap();
+    assert_eq!(grad(&x), [6.0]);
+    assert!(Tensor::zeros_dtype(vec![1], DType::Int64)
+        .unwrap()
+        .set_requires_grad(true)
+        .is_err());
+}
+
+#[test]
+fn operations_without_a_rule_are_errors() {
+    let x = leaf(&[1.0, 2.0], &[2, 1]);
+    for result in [x.exp(), x.mean(), x.t(), x.div(&x), x.reshape(&[2])] {
+        assert!(result.unwrap_err().to_string().contains("gradients yet"));
+    }
+}
+
+#[test]
+fn an_impossible_accumulation_changes_no_gradient() {
+    let mut b = leaf(&[1.0, 2.0], &[2]);
+    let a = leaf(&[3.0, 4.0], &[2]);
+    a.sum().unwrap().backward().unwrap();
+    b.shape = vec![1];
+    b.sum().unwrap().backward().unwrap();
+    b.shape = vec![2];
+    assert!(a.add(&b).unwrap().sum().unwrap().backward().is_err());
+    assert_eq!((grad(&a), grad(&b)), (vec![1.0, 1.0], vec![1.0]));
+}

@@ -237,7 +237,6 @@ impl SharedStorage {
     }
 
     /// Swap in new data of the same dtype and length, without copying the old data.
-    #[cfg(feature = "python")]
     pub fn replace(&self, storage: Storage) {
         debug_assert!(storage.dtype() == self.dtype && storage.len() == self.len);
         *self.data.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(storage);
@@ -262,10 +261,17 @@ impl SharedStorage {
 
 impl From<Storage> for SharedStorage {
     fn from(storage: Storage) -> Self {
+        Arc::new(storage).into()
+    }
+}
+
+/// Later writes copy the data first if the snapshot is still in use elsewhere.
+impl From<Arc<Storage>> for SharedStorage {
+    fn from(storage: Arc<Storage>) -> Self {
         Self {
             dtype: storage.dtype(),
             len: storage.len(),
-            data: Arc::new(RwLock::new(Arc::new(storage))),
+            data: Arc::new(RwLock::new(storage)),
         }
     }
 }
@@ -276,7 +282,7 @@ impl fmt::Debug for SharedStorage {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum BinaryOp {
     Add,
     Sub,
@@ -360,7 +366,7 @@ impl Comparison {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum UnaryOp {
     Neg,
     Abs,
@@ -589,7 +595,7 @@ macro_rules! float_arith {
 float_arith!(f32, f64);
 
 /// Whole-tensor reductions producing one value of the input dtype.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum ReduceOp {
     Sum,
     Mean,

@@ -1,7 +1,8 @@
-"""Official PyTorch 2.9.1 comparisons for Module, Parameter and Linear."""
+"""Official PyTorch 2.9.1 comparisons for Module, Parameter, Linear, Sequential and activation layers."""
 
 import gc
 import threading
+from collections import OrderedDict
 
 import pytest
 import rustorch
@@ -331,3 +332,178 @@ def test_plain_attributes_of_a_layer():
             del layer.last
         layer.training = False
         assert not layer.training
+
+
+ACTIVATIONS = [("ReLU", ()), ("Sigmoid", ()), ("Tanh", ()), ("Softmax", (1,)), ("Softmax", (-2,)), ("LogSoftmax", (1,)), ("LogSoftmax", (0,))]
+
+
+@pytest.mark.parametrize("name,args", ACTIVATIONS)
+@pytest.mark.parametrize("result", ["value", "gradient"])
+def test_activation_layers(request, name, args, result):
+    def run(lib):
+        x = make(lib, [value + 0.1 for value in numbers((4, 3), 1)], (4, 3), "float64")
+        out = getattr(lib.nn, name)(*args)(x)
+        if result == "value":
+            return out.detach()
+        out.square().sum().backward()
+        return x.grad
+
+    check(request, f"nn.{name}", {"args": args, "result": result}, lambda: run(torch), lambda: run(rustorch), **limits("float64"))
+
+
+@pytest.mark.parametrize("name,args", ACTIVATIONS)
+def test_activation_layer_repr(name, args):
+    layers = [getattr(lib.nn, name)(*args) for lib in (torch, rustorch)]
+    assert repr(layers[0]) == repr(layers[1])
+    assert all(isinstance(layer, lib.nn.Module) and not list(layer.parameters()) for layer, lib in zip(layers, (torch, rustorch)))
+
+
+def test_relu_arguments():
+    for lib in (torch, rustorch):
+        assert lib.nn.ReLU(False).inplace is False
+        with pytest.raises(TypeError):
+            lib.nn.Tanh(1)
+    with pytest.raises(NotImplementedError, match="inplace"):
+        rustorch.nn.ReLU(inplace=True)
+
+
+def layers(lib):
+    return lib.nn.Linear(2, 16), lib.nn.Tanh(), lib.nn.Linear(16, 2)
+
+
+def sequential(lib, kind):
+    if kind == "plain":
+        return lib.nn.Sequential(*layers(lib))
+    if kind == "named":
+        return lib.nn.Sequential(OrderedDict(zip(("first", "act", "last"), layers(lib))))
+    if kind == "appended":
+        first, act, last = layers(lib)
+        model = lib.nn.Sequential(first)
+        assert model.append(act).append(last) is model
+        return model
+
+    class Block(lib.nn.Sequential):
+        def __init__(self, count, *, scale):
+            super().__init__(*layers(lib))
+            self.scale = scale
+            assert len(self) == count
+
+        def forward(self, x):
+            return super().forward(x) * self.scale
+
+    if kind == "subclass":
+        return Block(3, scale=2)
+
+    class Same(lib.nn.Sequential):
+        pass
+
+    assert kind == "nested"
+    return Same(Same(*layers(lib)), lib.nn.ReLU(), lib.nn.Sequential(), Same(lib.nn.Linear(2, 2)))
+
+
+KINDS = ["plain", "named", "appended", "subclass", "nested"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_sequential_training(request, kind):
+    def run(lib):
+        lib.manual_seed(5)
+        model = sequential(lib, kind)
+        x = lib.randn(8, 2)
+        optimizer = lib.optim.SGD(model.parameters(), lr=0.1)
+        for _ in range(5):
+            optimizer.zero_grad()
+            model(x).square().mean().backward()
+            optimizer.step()
+        return lib.cat([flat(lib, model), model(x).detach().reshape(-1)])
+
+    check(request, "nn.Sequential", {"kind": kind}, lambda: run(torch), lambda: run(rustorch), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_sequential_structure(kind):
+    def describe(lib):
+        model = sequential(lib, kind)
+        assert model.eval() is model
+        found = [repr(model), len(model), bool(model), [n for n, _ in model.named_parameters()], [m.training for m in model]]
+        for part in (slice(1, None), slice(None, None, -1), slice(-2, -1), slice(9, 9)):
+            if kind != "subclass":
+                assert type(model[part]) is type(model)
+                found.append(repr(model[part]))
+        items = list(model)
+        assert all(model[i] is item and model[i - len(items)] is item for i, item in enumerate(items))
+        return found
+
+    assert describe(rustorch) == describe(torch)
+
+
+def test_sequential_shares_and_replaces_layers():
+    for lib in (torch, rustorch):
+        act = lib.nn.ReLU()
+        model = lib.nn.Sequential(lib.nn.Linear(1, 1), act, lib.nn.Linear(1, 1), act)
+        assert len(model) == 4
+        assert model[:1][0] is model[0]
+        model[-2] = new = lib.nn.Linear(1, 5)
+        assert model[2] is new and [n for n, _ in model.named_parameters()] == ["0.weight", "0.bias", "2.weight", "2.bias"]
+        model.extra = lib.nn.Tanh()
+        assert len(model) == 5 and model[4] is model.extra
+
+
+def test_none_keeps_its_place_in_a_sequential():
+    for lib in (torch, rustorch):
+        model = lib.nn.Sequential(lib.nn.ReLU(), lib.nn.Sigmoid(), None)
+        model[0] = None
+        assert len(model) == 3 and model[0] is None and list(model)[2] is None
+        with pytest.raises(TypeError, match="not callable"):
+            model(make(lib, [1.0], (1,)))
+        model.append(lib.nn.Tanh())
+        assert repr(model) == "Sequential(\n  (0): None\n  (1): Sigmoid()\n  (2): None\n  (3): Tanh()\n)"
+        model.eval()
+        assert not model[1].training
+        model[0] = model[2] = lib.nn.ReLU()
+        model[2] = lib.nn.Sigmoid()
+        assert model(make(lib, [1.0], (1,))) is not None
+
+
+def test_empty_sequential():
+    for lib in (torch, rustorch):
+        x = make(lib, [1.0], (1,))
+        model = lib.nn.Sequential()
+        assert model(x) is x and repr(model) == "Sequential()" and not model
+
+
+@pytest.mark.parametrize("error,action", [
+    (TypeError, lambda nn, layer: nn.Sequential(1)),
+    (TypeError, lambda nn, layer: nn.Sequential({"a": layer})),
+    (TypeError, lambda nn, layer: nn.Sequential([layer])),
+    (TypeError, lambda nn, layer: nn.Sequential(layer, a=1)),
+    (TypeError, lambda nn, layer: nn.Sequential(OrderedDict([(1, layer)]))),
+    (KeyError, lambda nn, layer: nn.Sequential(OrderedDict([("a.b", layer)]))),
+    (KeyError, lambda nn, layer: nn.Sequential(OrderedDict([("", layer)]))),
+    (KeyError, lambda nn, layer: nn.Sequential(OrderedDict([("forward", layer)]))),
+    (TypeError, lambda nn, layer: nn.Sequential().append(1)),
+    (TypeError, lambda nn, layer: nn.Sequential(layer)["0"]),
+    (IndexError, lambda nn, layer: nn.Sequential(layer)[1]),
+    (IndexError, lambda nn, layer: nn.Sequential(layer)[-2]),
+    (IndexError, lambda nn, layer: nn.Sequential().__setitem__(0, layer)),
+    (TypeError, lambda nn, layer: nn.Sequential(layer).__setitem__(0, 1)),
+    (TypeError, lambda nn, layer: nn.Sequential(layer)(1, 2)),
+])
+def test_sequential_errors(error, action):
+    for lib in (torch, rustorch):
+        with pytest.raises(error):
+            action(lib.nn, lib.nn.Linear(1, 1))
+
+
+def test_sequential_reference_cycles_are_freed():
+    class Block(rustorch.nn.Sequential):
+        pass
+
+    for create in (rustorch.nn.Sequential, Block, rustorch.nn.ReLU, lambda: rustorch.nn.Softmax(0)):
+        module = create()
+        module.itself = module
+        freed = []
+        module.token = Token(freed)
+        del module
+        gc.collect()
+        assert freed == [True]

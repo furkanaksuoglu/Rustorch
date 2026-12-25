@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Sequential and activation layers
+
+- Add `rustorch.nn.Sequential`, created from layers or from an `OrderedDict` with their names. It supports `len`, iteration, indexing, slicing, replacing a layer (`model[0] = layer`), `append()` and subclassing.
+- Add the layers `ReLU`, `Sigmoid`, `Tanh`, `Softmax(dim)` and `LogSoftmax(dim)`.
+- Known differences: `ReLU(inplace=True)` raises `NotImplementedError`, `Softmax` and `LogSoftmax` need a `dim`, where PyTorch guesses one with a warning. Changing a `Sequential` while it runs takes effect in the next call, and calling its `__init__` again keeps the old layers.
+- Not supported yet: `insert`, `extend`, `pop`, `del model[0]`, and `+` and `*` on `Sequential`; subclassing the activation layers.
+
 ## Unreleased — Modules and linear layers
 
 - Add `rustorch.nn.Module`, `Parameter` and `Linear`, and `nn.functional.linear`. Subclass `Module`, call `super().__init__()` and define `forward`, as in PyTorch. Models support `parameters()`, `named_parameters()`, `zero_grad()`, `train()`, `eval()`, and assigning, replacing and deleting layers.

@@ -1430,6 +1430,12 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     nn.add_class::<nn::Parameter>()?;
     nn.add_class::<nn::Module>()?;
     nn.add_class::<nn::PyLinear>()?;
+    nn.add_class::<nn::Sequential>()?;
+    nn.add_class::<nn::ReLU>()?;
+    nn.add_class::<nn::Sigmoid>()?;
+    nn.add_class::<nn::Tanh>()?;
+    nn.add_class::<nn::Softmax>()?;
+    nn.add_class::<nn::LogSoftmax>()?;
     nn.add("functional", &functional)?;
     module.add("nn", &nn)?;
     let optim = PyModule::new_bound(py, "rustorch.optim")?;

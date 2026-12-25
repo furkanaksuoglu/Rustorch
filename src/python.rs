@@ -57,6 +57,21 @@ fn two_settings(values: &Bound<'_, PyAny>) -> PyResult<[f64; 2]> {
     Ok([setting(&first)?, setting(&second)?])
 }
 
+/// The argument `name` as an int, but not a bool.
+fn only_int(value: &Bound<'_, PyAny>, name: &str) -> PyResult<isize> {
+    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!(
+            "argument '{name}': must be int, not {}",
+            type_name(value)
+        )));
+    }
+    value.extract()
+}
+
+fn diagonal(value: &Bound<'_, PyAny>) -> PyResult<isize> {
+    only_int(value, "diagonal")
+}
+
 /// The `dim` of `cat` and `stack`: one int, so None and sequences are rejected.
 struct JoinDim(isize);
 
@@ -64,13 +79,7 @@ impl<'py> FromPyObject<'_, 'py> for JoinDim {
     type Error = PyErr;
 
     fn extract(value: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
-            return Err(PyTypeError::new_err(format!(
-                "argument 'dim': must be int, not {}",
-                type_name(&value)
-            )));
-        }
-        value.extract().map(Self)
+        only_int(&value, "dim").map(Self)
     }
 }
 
@@ -866,6 +875,24 @@ impl Tensor {
         )
     }
 
+    #[pyo3(name = "masked_fill")]
+    fn py_masked_fill(&self, mask: PyRef<'_, Tensor>, value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(match required_operand(value, "value")? {
+            Operand::Tensor(value) => self.masked_fill_tensor(&mask, &value)?,
+            Operand::Scalar(value) => self.masked_fill(&mask, value)?,
+        })
+    }
+
+    #[pyo3(name = "tril", signature = (diagonal = 0))]
+    fn py_tril(&self, #[pyo3(from_py_with = diagonal)] diagonal: isize) -> PyResult<Self> {
+        Ok(self.tril(diagonal)?)
+    }
+
+    #[pyo3(name = "triu", signature = (diagonal = 0))]
+    fn py_triu(&self, #[pyo3(from_py_with = diagonal)] diagonal: isize) -> PyResult<Self> {
+        Ok(self.triu(diagonal)?)
+    }
+
     /// Bounds are both tensors (or None) or both numbers (or None), like PyTorch.
     #[pyo3(name = "clamp", signature = (min = None, max = None))]
     fn py_clamp(
@@ -1366,6 +1393,68 @@ fn new_size(size: &Bound<'_, PyTuple>) -> PyResult<Vec<usize>> {
 }
 
 #[pyfunction]
+#[pyo3(name = "zeros", signature = (*size, dtype = "float32"))]
+fn py_zeros(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
+    Ok(Tensor::zeros_dtype(new_size(size)?, dtype.parse()?)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "ones", signature = (*size, dtype = "float32"))]
+fn py_ones(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
+    Ok(Tensor::ones_dtype(new_size(size)?, dtype.parse()?)?)
+}
+
+/// `arange(end)`, `arange(start, end)` or `arange(start, end, step)`.
+#[pyfunction]
+#[pyo3(name = "arange", signature = (start = None, end = None, step = None, *, dtype = None))]
+fn py_arange(
+    start: Option<&Bound<'_, PyAny>>,
+    end: Option<&Bound<'_, PyAny>>,
+    step: Option<&Bound<'_, PyAny>>,
+    dtype: Option<&str>,
+) -> PyResult<Tensor> {
+    let (start, end) = match (start, end, step) {
+        (Some(end), None, None) => (None, end),
+        (Some(start), Some(end), _) => (Some(start), end),
+        (None, Some(end), None) => (None, end),
+        _ => {
+            return Err(PyTypeError::new_err(
+                "arange() needs an end, and a start if there is a step",
+            ))
+        }
+    };
+    let number = |value: &Bound<'_, PyAny>, name: &str| match operand(value)? {
+        Some(Operand::Scalar(scalar)) => Ok(scalar),
+        _ => Err(PyTypeError::new_err(format!(
+            "arange(): argument '{name}' must be a number, not {}",
+            type_name(value)
+        ))),
+    };
+    let start = start.map_or(Ok(Scalar::Int(0)), |start| number(start, "start"))?;
+    let step = step.map_or(Ok(Scalar::Int(1)), |step| number(step, "step"))?;
+    let dtype = dtype.map(str::parse).transpose()?;
+    Ok(Tensor::arange(start, number(end, "end")?, step, dtype)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "tril", signature = (input, diagonal = 0))]
+fn py_tril(
+    input: PyRef<'_, Tensor>,
+    #[pyo3(from_py_with = diagonal)] diagonal: isize,
+) -> PyResult<Tensor> {
+    Ok(input.tril(diagonal)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "triu", signature = (input, diagonal = 0))]
+fn py_triu(
+    input: PyRef<'_, Tensor>,
+    #[pyo3(from_py_with = diagonal)] diagonal: isize,
+) -> PyResult<Tensor> {
+    Ok(input.triu(diagonal)?)
+}
+
+#[pyfunction]
 #[pyo3(name = "rand", signature = (*size, dtype = "float32"))]
 fn py_rand(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
     Ok(Tensor::rand(new_size(size)?, dtype.parse()?)?)
@@ -1666,6 +1755,11 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_cat, module)?)?;
     module.add_function(wrap_pyfunction!(py_stack, module)?)?;
     module.add_function(wrap_pyfunction!(py_manual_seed, module)?)?;
+    module.add_function(wrap_pyfunction!(py_zeros, module)?)?;
+    module.add_function(wrap_pyfunction!(py_ones, module)?)?;
+    module.add_function(wrap_pyfunction!(py_arange, module)?)?;
+    module.add_function(wrap_pyfunction!(py_tril, module)?)?;
+    module.add_function(wrap_pyfunction!(py_triu, module)?)?;
     module.add_function(wrap_pyfunction!(py_rand, module)?)?;
     module.add_function(wrap_pyfunction!(py_randn, module)?)?;
     add_submodules(module)

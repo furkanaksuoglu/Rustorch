@@ -451,6 +451,79 @@ impl Tensor {
         })
     }
 
+    /// The numbers from `start` up to but not including `end`, `step` apart, like
+    /// `torch.arange`. Without a `dtype` they are float32 if any argument is a float, else int64.
+    pub fn arange(
+        start: impl Into<Scalar>,
+        end: impl Into<Scalar>,
+        step: impl Into<Scalar>,
+        dtype: Option<DType>,
+    ) -> Result<Self, TensorError> {
+        let arguments = [start.into(), end.into(), step.into()];
+        let float = |scalar: &Scalar| matches!(scalar, Scalar::Float(_));
+        let dtype = dtype.unwrap_or(if arguments.iter().any(float) {
+            DType::Float32
+        } else {
+            DType::Int64
+        });
+        // PyTorch checks the range before it converts the numbers to the dtype.
+        let [start, end, step] = arguments.map(|argument| match argument {
+            Scalar::Bool(value) => f64::from(u8::from(value)),
+            Scalar::Int(value) => value as f64,
+            Scalar::Float(value) => value,
+        });
+        if step == 0.0 || step.is_nan() {
+            return Err(TensorError("step must be nonzero".into()));
+        }
+        if !start.is_finite() || !end.is_finite() {
+            return Err(TensorError(format!("unsupported range: {start} -> {end}")));
+        }
+        let wrong_way =
+            || TensorError("upper bound and lower bound inconsistent with step sign".to_string());
+        if (step > 0.0 && end < start) || (step < 0.0 && end > start) {
+            return Err(wrong_way());
+        }
+        // Checks the size before allocating.
+        fn collect<T: Element>(
+            count: usize,
+            value: impl Fn(usize) -> T,
+        ) -> Result<Tensor, TensorError> {
+            layout(&[count])?;
+            let mut data = reserve(count)?;
+            data.extend((0..count).map(value));
+            Tensor::from_vec(data, vec![count])
+        }
+        let count = ((end - start) / step).ceil() as usize; // Saturates.
+        match dtype {
+            DType::Bool => Err(TensorError(
+                "\"arange_cpu\" not implemented for 'Bool'".into(),
+            )),
+            DType::Float32 => collect(count, |index| (start + step * index as f64) as f32),
+            DType::Float64 => collect(count, |index| start + step * index as f64),
+            DType::Int64 => {
+                let mut values = [0; 3];
+                for (value, argument) in values.iter_mut().zip(arguments) {
+                    let tensor = checked_scalar_tensor(argument, dtype)?;
+                    if let Scalar::Int(integer) = tensor.item()? {
+                        *value = i128::from(integer);
+                    }
+                }
+                let [start, end, step] = values;
+                if step == 0 {
+                    return Err(TensorError("step must be nonzero".into()));
+                }
+                // The floats above may have rounded a difference away.
+                if (step > 0 && end < start) || (step < 0 && end > start) {
+                    return Err(wrong_way());
+                }
+                let count = (end - start).unsigned_abs().div_ceil(step.unsigned_abs());
+                let count = usize::try_from(count).unwrap_or(usize::MAX);
+                // Every value lies between start and end, so it fits.
+                collect(count, |index| (start + index as i128 * step) as i64)
+            }
+        }
+    }
+
     /// The backend device that owns the tensor storage.
     pub fn device(&self) -> Device {
         self.storage.read().device()
@@ -868,6 +941,64 @@ impl Tensor {
                 None,
             ))
         })
+    }
+
+    /// A copy with `value` where the bool `mask` holds, like `torch.Tensor.masked_fill`. The
+    /// two shapes broadcast. The number is converted to the tensor's dtype.
+    pub fn masked_fill(&self, mask: &Self, value: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.masked_fill_tensor(mask, &checked_scalar_tensor(value.into(), self.dtype())?)
+    }
+
+    /// `masked_fill` with a zero-dimensional tensor, which may get a gradient.
+    pub fn masked_fill_tensor(&self, mask: &Self, value: &Self) -> Result<Self, TensorError> {
+        if value.ndim() != 0 {
+            return Err(TensorError(format!(
+                "masked_fill only supports a 0-dimensional value tensor, but got tensor with {} \
+                 dimension(s).",
+                value.ndim()
+            )));
+        }
+        if mask.dtype() != DType::Bool {
+            return Err(TensorError(format!(
+                "masked_fill only supports boolean masks, but got mask with dtype {}",
+                mask.dtype()
+            )));
+        }
+        checked_scalar_tensor(value.item()?, self.dtype())?; // `to` does not check the range.
+        Self::where_cond(mask, &value.to(self.dtype())?, self)
+    }
+
+    /// The lower triangle of each matrix in the last two dimensions, and zeros above the
+    /// `diagonal` (0 is the main one, 1 the one above it), like `torch.tril`.
+    pub fn tril(&self, diagonal: isize) -> Result<Self, TensorError> {
+        self.triangle("tril", |above| above <= diagonal)
+    }
+
+    /// The upper triangle, and zeros below the `diagonal`, like `torch.triu`.
+    pub fn triu(&self, diagonal: isize) -> Result<Self, TensorError> {
+        self.triangle("triu", |above| above >= diagonal)
+    }
+
+    /// Keep the elements for which `keep` accepts how far they are above the main diagonal.
+    fn triangle(&self, name: &str, keep: impl Fn(isize) -> bool) -> Result<Self, TensorError> {
+        self.validate()?;
+        let [.., rows, columns] = self.shape[..] else {
+            return Err(TensorError(format!(
+                "{name}: input tensor must have at least 2 dimensions"
+            )));
+        };
+        // Without elements, the sizes of a matrix may be huge.
+        let (rows, columns) = if self.numel() == 0 {
+            (1, 1)
+        } else {
+            (rows, columns)
+        };
+        let mut kept = reserve(rows * columns)?;
+        for row in 0..rows as isize {
+            kept.extend((0..columns as isize).map(|column| keep(column - row)));
+        }
+        let mask = Self::from_vec(kept, vec![rows, columns])?;
+        Self::where_cond(&mask, self, &Self::zeros_dtype(vec![], self.dtype())?)
     }
 
     /// Join tensors along the existing dimension `dim`, promoting them to one dtype.

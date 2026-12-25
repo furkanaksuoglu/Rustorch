@@ -26,7 +26,7 @@ use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 pub use losses::Reduction;
-pub use optim::{Sgd, SgdOptions};
+pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 
 #[cfg(feature = "python")]

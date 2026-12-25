@@ -1,4 +1,4 @@
-use rustorch::{no_grad, DType, Reduction, Tensor, TensorIndex};
+use rustorch::{no_grad, DType, Reduction, Sgd, SgdOptions, Tensor, TensorIndex};
 
 fn leaf(values: &[f32], shape: &[usize]) -> Tensor {
     let mut tensor = Tensor::new(values.to_vec(), shape.to_vec()).unwrap();
@@ -107,6 +107,36 @@ fn selections_and_joins_send_gradients_to_the_chosen_input() {
     joined.backward_with(Some(&weights), false).unwrap();
     assert_eq!(grad(&x), [0.0, 12.0, 33.0]);
     assert_eq!(grad(&y), [10.0, 10.0, 0.0]);
+}
+
+#[test]
+fn sgd_updates_parameters_with_momentum() {
+    let x = leaf(&[1.0, 2.0], &[2]);
+    let without_gradient = leaf(&[5.0], &[1]);
+    let options = SgdOptions {
+        lr: 0.5,
+        momentum: 0.5,
+        ..Default::default()
+    };
+    let mut sgd = Sgd::new(options).unwrap();
+    for _ in 0..2 {
+        x.sum().unwrap().backward().unwrap();
+        sgd.step(&[&x, &without_gradient]).unwrap();
+        x.clear_grad();
+    }
+    // The changes are 0.5 * 1 and 0.5 * (0.5 * 1 + 1).
+    assert_eq!(x.cpu_data().unwrap(), [-0.25, 0.75]);
+    assert_eq!(without_gradient.cpu_data().unwrap(), [5.0]);
+    assert!(x.requires_grad() && x.is_leaf());
+    assert!(sgd.step(&[&x]).is_err());
+    without_gradient.sum().unwrap().backward().unwrap();
+    assert!(sgd.step(&[&without_gradient, &x]).is_err());
+    assert_eq!(without_gradient.cpu_data().unwrap(), [5.0]);
+    let nesterov = SgdOptions {
+        nesterov: true,
+        ..Default::default()
+    };
+    assert!(Sgd::new(nesterov).is_err());
 }
 
 #[test]

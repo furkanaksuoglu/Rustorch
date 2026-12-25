@@ -72,7 +72,8 @@ def test_linear_forward(request, shape, bias, result):
     def run(lib):
         lib.manual_seed(3)
         layer = lib.nn.Linear(3, 2, bias)
-        x = make(lib, numbers(shape, 1), shape)
+        # No zeros: the sign of a zero gradient differs between PyTorch's Linux and macOS builds.
+        x = make(lib, [value + 0.1 for value in numbers(shape, 1)], shape)
         out = layer(x)
         if result == "value":
             return out.detach()

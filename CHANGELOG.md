@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Reading values
+
+- Add `item()`, `tolist()`, `float(tensor)`, `int(tensor)` and formatting such as `f"{loss:.3f}"`. In Rust, `Tensor::item` returns a `Scalar`.
+- Known differences: `item()` on several elements raises a ValueError, where PyTorch raises a RuntimeError, and `float()` does not warn when the tensor requires gradients.
+- NumPy can convert tensors, for example with `np.array(tensor)`; the array is always a copy.
+- Not supported yet: `complex(tensor)`, `tensor.numpy()`, and a tensor in place of a Python int, as in `range(tensor)`.
+
 ## Unreleased — Sequential and activation layers
 
 - Add `rustorch.nn.Sequential`, created from layers or from an `OrderedDict` with their names. It supports `len`, iteration, indexing, slicing, replacing a layer (`model[0] = layer`), `append()` and subclassing.

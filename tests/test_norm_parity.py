@@ -23,6 +23,8 @@ def limits(dtype):
 @pytest.mark.parametrize("result", ["value", "gradient"])
 def test_gelu(request, approximate, dtype, result):
     data = [INF, -INF, NAN, 0.0, 0.5, -0.5, 1e3, -1e3, *values(40)]
+    if dtype == "float32":  # PyTorch gives inf or NaN for INF, and 0.0 or -0.0 far below 0, depending on the system.
+        data = [value for value in data if value != INF and not -INF < value < -5]
 
     def run(lib):
         x = make(lib, data, (len(data),), dtype)
@@ -33,6 +35,13 @@ def test_gelu(request, approximate, dtype, result):
         return x.grad
 
     check(request, f"gelu.{approximate}.{result}", {"dtype": dtype}, lambda: run(torch), lambda: run(rustorch), **limits(dtype))
+
+
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+@pytest.mark.parametrize("dtype", FLOATS)
+def test_gelu_of_large_numbers(approximate, dtype):
+    x = make(rustorch, [INF, 1e3, -1e3], (3,), dtype, False)
+    assert rustorch.nn.functional.gelu(x, approximate=approximate).tolist() == [INF, 1e3, 0.0]
 
 
 # The input's shape, the normalized shape, and whether there is a weight and a bias.

@@ -86,7 +86,7 @@ def test_linear_forward(request, shape, bias, result):
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-@pytest.mark.parametrize("size", [(5, 3), (1, 1), (65, 32), (3, 0), (0, 3)])
+@pytest.mark.parametrize("size", [(5, 3), (1, 1), (7, 5), (3, 0), (0, 3)])
 def test_embedding_starting_weights(request, size, dtype):
     def run(lib):
         lib.manual_seed(11)

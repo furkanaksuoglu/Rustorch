@@ -13,6 +13,7 @@
 //! }
 //! ```
 
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 use std::fmt;
 use std::sync::Arc;
 
@@ -28,7 +29,7 @@ use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 pub use losses::Reduction;
-pub use nn::{embedding, linear, Embedding, Linear};
+pub use nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
@@ -795,7 +796,12 @@ impl Tensor {
             (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
             // Floating-point functions compute integer and bool input in float32.
             (
-                UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt | UnaryOp::Sigmoid | UnaryOp::Tanh,
+                UnaryOp::Exp
+                | UnaryOp::Log
+                | UnaryOp::Sqrt
+                | UnaryOp::Sigmoid
+                | UnaryOp::Tanh
+                | UnaryOp::Erf,
                 DType::Bool | DType::Int64,
             ) => self.storage_as(DType::Float32)?,
             _ => self.storage_as(self.dtype())?,
@@ -858,6 +864,38 @@ impl Tensor {
         self.unary(UnaryOp::Tanh)
     }
 
+    /// The error function; integer and bool input gives float32.
+    pub fn erf(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Erf)
+    }
+
+    /// `x` times the probability that a standard normal number is below `x`, like
+    /// `torch.nn.functional.gelu`; float dtypes only. `approximate` uses a faster formula with
+    /// `tanh`, as GPT-2 does.
+    pub fn gelu(&self, approximate: bool) -> Result<Self, TensorError> {
+        self.require_float("GeluKernelImpl")?;
+        let inner = if approximate {
+            let cube = self.mul(self)?.mul(self)?;
+            self.add(&cube.mul_scalar(0.044715)?)?
+                .mul_scalar(FRAC_2_SQRT_PI * FRAC_1_SQRT_2)?
+                .tanh()?
+        } else {
+            self.mul_scalar(FRAC_1_SQRT_2)?.erf()?
+        };
+        self.mul(&inner.add_scalar(1.0)?.mul_scalar(0.5)?)
+    }
+
+    fn require_float(&self, name: &str) -> Result<(), TensorError> {
+        self.validate()?;
+        if matches!(self.dtype(), DType::Float32 | DType::Float64) {
+            return Ok(());
+        }
+        Err(TensorError(format!(
+            "\"{name}\" not implemented for '{}'",
+            torch_type_name(self.dtype())
+        )))
+    }
+
     /// `e^x` divided by its sum over `dim`; float dtypes only.
     pub fn softmax(&self, dim: isize) -> Result<Self, TensorError> {
         self.softmax_or_log(dim, false)
@@ -871,13 +909,7 @@ impl Tensor {
     fn softmax_or_log(&self, dim: isize, log: bool) -> Result<Self, TensorError> {
         self.validate()?;
         let dim = wrap_dim(dim, self.ndim().max(1))?;
-        if !matches!(self.dtype(), DType::Float32 | DType::Float64) {
-            return Err(TensorError(format!(
-                "\"{}softmax\" not implemented for '{}'",
-                if log { "log_" } else { "" },
-                torch_type_name(self.dtype())
-            )));
-        }
+        self.require_float(if log { "log_softmax" } else { "softmax" })?;
         let (len, inner) = match self.shape.get(dim) {
             _ if self.numel() == 0 => (0, 0),
             Some(&len) => (len, self.shape[dim + 1..].iter().product()),

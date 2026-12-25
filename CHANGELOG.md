@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — LayerNorm and GELU
+
+- Add `rustorch.nn.LayerNorm` and `GELU`, and `layer_norm` and `gelu` in `nn.functional`. `GELU(approximate="tanh")` uses the faster formula of GPT-2. Add the tensor method `erf`. In Rust, use `LayerNorm`, `layer_norm`, `Tensor::gelu` and `Tensor::erf`.
+- Known differences: `GELU` with an unknown `approximate` raises an error when it is created, where PyTorch waits until it is called. In float32, `erf` and `GELU` can differ from PyTorch by about 1e-6, because PyTorch uses a faster and less exact `erf` on some computers. `LayerNorm` rounds differently, which shows when the numbers are large but close together, and it gives 0 where PyTorch gives NaN for numbers so large that their variance overflows.
+
 ## Unreleased — Embedding
 
 - Add `rustorch.nn.Embedding` and `nn.functional.embedding`, which look up a learned vector for each int64 position. The starting weights equal PyTorch's for the same `manual_seed`. In Rust, use `Embedding` and `embedding`.

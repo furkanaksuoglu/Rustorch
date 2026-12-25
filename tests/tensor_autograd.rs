@@ -71,9 +71,23 @@ fn clones_and_conversions_are_differentiable() {
 }
 
 #[test]
+fn a_mean_squared_error_has_gradients() {
+    let x = leaf(&[1.0, 4.0], &[2]);
+    let target = Tensor::new(vec![2.0, 2.0], vec![2]).unwrap();
+    let loss = x.sub(&target).unwrap().square().unwrap().mean().unwrap();
+    loss.backward().unwrap();
+    assert_eq!(grad(&x), [-1.0, 2.0]);
+    x.clear_grad();
+    // The gradient of 8 / sqrt(x) is -4 / x^1.5.
+    let y = x.sqrt().unwrap().rdiv_scalar(8.0).unwrap();
+    y.sum().unwrap().backward().unwrap();
+    assert_eq!(grad(&x), [-4.0, -0.5]);
+}
+
+#[test]
 fn operations_without_a_rule_are_errors() {
     let x = leaf(&[1.0, 2.0], &[2, 1]);
-    for result in [x.exp(), x.mean(), x.t(), x.div(&x), x.reshape(&[2])] {
+    for result in [x.prod(), x.maximum(&x), x.t(), x.reshape(&[2])] {
         assert!(result.unwrap_err().to_string().contains("gradients yet"));
     }
 }

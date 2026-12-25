@@ -383,7 +383,7 @@ impl Clone for Tensor {
                 shape: self.shape.clone(),
                 strides: layout(&self.shape)?.1,
             }
-            .recorded(&[self], || Ok(Rule::Copy))
+            .recorded(&[self], |_| Ok(Rule::Copy))
         };
         // Metadata that a caller made invalid stays invalid in the clone.
         copy().unwrap_or_else(|_| Self {
@@ -492,7 +492,7 @@ impl Tensor {
         if category(dtype) < 2 {
             return Ok(result); // Integers and bools have no gradients.
         }
-        result.recorded(&[self], || Ok(Rule::Copy))
+        result.recorded(&[self], |_| Ok(Rule::Copy))
     }
 
     /// Whether the tensors use the same memory, so that writing to one can change the other.
@@ -702,7 +702,6 @@ impl Tensor {
 
     fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
         self.validate()?;
-        autograd::reject(&format!("{operation:?}").to_lowercase(), &[self])?;
         let input = match (operation, self.dtype()) {
             (UnaryOp::Neg, DType::Bool) => {
                 return Err(TensorError(format!(
@@ -726,12 +725,19 @@ impl Tensor {
             }
             _ => self.storage_as(self.dtype())?,
         };
-        Ok(Self {
+        Self {
             storage: input.unary(operation)?.into(),
             offset: 0,
             node: None,
             shape: self.shape.clone(),
             strides: layout(&self.shape)?.1,
+        }
+        .recorded(&[self], |result| {
+            Ok(match operation {
+                UnaryOp::Neg => Rule::Neg,
+                UnaryOp::Exp | UnaryOp::Sqrt => Rule::Unary(operation, autograd::save(result)?),
+                _ => Rule::Unary(operation, autograd::save(self)?),
+            })
         })
     }
 
@@ -1018,7 +1024,7 @@ impl Tensor {
     ) -> Result<Self, TensorError> {
         self.validate()?;
         let reduced = self.reduction_dims(dims)?;
-        if !matches!(operation, ReduceOp::Sum) {
+        if !matches!(operation, ReduceOp::Sum | ReduceOp::Mean) {
             autograd::reject(&format!("{operation:?}").to_lowercase(), &[self])?;
         }
         if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty()) {
@@ -1079,10 +1085,13 @@ impl Tensor {
             shape,
             strides,
         }
-        .recorded(&[self], || {
+        .recorded(&[self], |_| {
             let mut kept = self.shape.clone();
             reduced.iter().for_each(|&dim| kept[dim] = 1);
-            Ok(Rule::Sum(kept))
+            Ok(match operation {
+                ReduceOp::Mean => Rule::Mean(kept),
+                _ => Rule::Sum(kept),
+            })
         })
     }
 
@@ -1890,7 +1899,7 @@ impl Tensor {
             shape,
             strides,
         }
-        .recorded(&[self, other], || {
+        .recorded(&[self, other], |_| {
             Ok(Rule::Matmul(autograd::saved(self, other)?))
         })
     }
@@ -1933,17 +1942,21 @@ impl Tensor {
                 )));
             }
         }
-        if !matches!(operation, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+        if !matches!(
+            operation,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+        ) {
             autograd::reject(&format!("{operation:?}").to_lowercase(), &[self, other])?;
         }
         let result = self.elementwise(other, dtype, |left, right, layout| match layout {
             None => left.binary_contiguous(right, operation),
             Some(layout) => left.binary_broadcast(right, operation, layout),
         })?;
-        result.recorded(&[self, other], || {
+        result.recorded(&[self, other], |_| {
             Ok(match operation {
                 BinaryOp::Add => Rule::Add,
                 BinaryOp::Sub => Rule::Sub,
+                BinaryOp::Div => Rule::Div(autograd::saved_quotient(self, other)?),
                 _ => Rule::Mul(autograd::saved(self, other)?),
             })
         })
@@ -2143,7 +2156,10 @@ impl Tensor {
     /// `self.reciprocal() * scalar`. That rounds twice, so it can differ by one
     /// ulp from the correctly rounded quotient that `torch.div(scalar, self)` gives.
     pub fn rdiv_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
-        self.binary_scalar(Scalar::Int(1), BinaryOp::Div, true)?
+        no_grad(|| self.binary_scalar(Scalar::Int(1), BinaryOp::Div, true))?
+            .recorded(&[self], |result| {
+                Ok(Rule::Reciprocal(autograd::save(result)?))
+            })?
             .mul_scalar(scalar)
     }
 

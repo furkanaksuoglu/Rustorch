@@ -772,7 +772,6 @@ impl Tensor {
         condition.validate()?;
         input.validate()?;
         other.validate()?;
-        autograd::reject("where", &[input, other])?;
         if condition.dtype() != DType::Bool {
             return Err(TensorError(format!(
                 "where expected condition to be a boolean tensor, but got a tensor with dtype {}",
@@ -796,12 +795,18 @@ impl Tensor {
                 other.broadcast_strides(shape.len())?,
             ],
         )?;
-        Ok(Self {
+        Self {
             storage: storage.into(),
             offset: 0,
             node: None,
             shape,
             strides,
+        }
+        .recorded(&[input, other], |_| {
+            Ok(Rule::select(
+                vec![Some(condition.snapshot()?), Some(condition.bitwise_not()?)],
+                None,
+            ))
         })
     }
 
@@ -827,7 +832,7 @@ impl Tensor {
             .filter(|(_, tensor)| tensor.shape != [0]);
         let Some((_, first)) = kept.next() else {
             // PyTorch ignores `dim`, even out of range, when every tensor is skipped.
-            return Self::concat(tensors, vec![0], 0);
+            return Self::concat(tensors, vec![0], 0, false);
         };
         let dim = wrap_dim(dim, first.ndim())?;
         let mut shape = first.shape.clone();
@@ -851,7 +856,7 @@ impl Tensor {
                 .checked_add(tensor.shape[dim])
                 .ok_or_else(|| TensorError("Tensor storage size overflows".into()))?;
         }
-        Self::concat(tensors, shape, dim)
+        Self::concat(tensors, shape, dim, false)
     }
 
     /// Join equally sized tensors along a new dimension `dim`, promoting them to one dtype.
@@ -872,12 +877,17 @@ impl Tensor {
         }
         let mut shape = first.shape.clone();
         shape.insert(dim, tensors.len());
-        Self::concat(tensors, shape, dim)
+        Self::concat(tensors, shape, dim, true)
     }
 
-    /// Fill `shape`, already checked by `cat` or `stack`, by joining `tensors` along `dim`.
-    fn concat(tensors: &[&Self], shape: Vec<usize>, dim: usize) -> Result<Self, TensorError> {
-        autograd::reject("cat and stack", tensors)?;
+    /// Fill `shape`, already checked by `cat` or `stack`, by joining `tensors` along `dim`,
+    /// which is a `new_dim` for `stack`.
+    fn concat(
+        tensors: &[&Self],
+        shape: Vec<usize>,
+        dim: usize,
+        new_dim: bool,
+    ) -> Result<Self, TensorError> {
         let dtype = result_type_many(tensors);
         let (len, strides) = layout(&shape)?;
         // An empty result copies nothing, however large its other dimensions are.
@@ -893,13 +903,14 @@ impl Tensor {
                 Ok((tensor.storage_as(dtype)?, block))
             })
             .collect::<Result<Vec<_>, TensorError>>()?;
-        Ok(Self {
+        Self {
             storage: Storage::concat(&parts, dtype, outer, len)?.into(),
             offset: 0,
             node: None,
             shape,
             strides,
-        })
+        }
+        .recorded(tensors, |_| Ok(Rule::Join { dim, new_dim }))
     }
 
     /// `clamp(min, max)` with tensor bounds: NaN bounds propagate, ties keep the input,
@@ -920,14 +931,17 @@ impl Tensor {
                 "\"clamp_cpu\" not implemented for 'Bool'".into(),
             ));
         }
-        let mut result = self.to(dtype)?;
-        if let Some(min) = min {
-            result = result.binary(&min.to(dtype)?, BinaryOp::ClampMin)?;
-        }
-        if let Some(max) = max {
-            result = result.binary(&max.to(dtype)?, BinaryOp::ClampMax)?;
-        }
-        Ok(result)
+        let result = no_grad(|| {
+            let mut result = self.to(dtype)?;
+            if let Some(min) = min {
+                result = result.binary(&min.to(dtype)?, BinaryOp::ClampMin)?;
+            }
+            if let Some(max) = max {
+                result = result.binary(&max.to(dtype)?, BinaryOp::ClampMax)?;
+            }
+            Ok(result)
+        })?;
+        result.recorded(&operands, |_| autograd::clamp_rule(self, min, max))
     }
 
     /// `clamp(min, max)` with number bounds: a single NaN bound is ignored, ties keep the
@@ -962,21 +976,30 @@ impl Tensor {
             )));
         }
         let bound = |scalar: Scalar| checked_scalar_tensor(scalar, dtype);
-        let mut result = self.to(dtype)?;
         let is_nan =
             |bound: Option<Scalar>| matches!(bound, Some(Scalar::Float(value)) if value.is_nan());
-        if min.is_some() && max.is_some() && (is_nan(min) || is_nan(max)) {
-            // With both bounds given, PyTorch fills the result with NaN if either is NaN
-            // (a single NaN bound is ignored). A NaN tensor bound propagates everywhere.
-            return result.binary(&bound(Scalar::Float(f64::NAN))?, BinaryOp::ClampMin);
-        }
-        if let Some(min) = min {
-            result = result.binary(&bound(min)?, BinaryOp::ClampMinScalar)?;
-        }
-        if let Some(max) = max {
-            result = result.binary(&bound(max)?, BinaryOp::ClampMaxScalar)?;
-        }
-        Ok(result)
+        let result = no_grad(|| {
+            let mut result = self.to(dtype)?;
+            if min.is_some() && max.is_some() && (is_nan(min) || is_nan(max)) {
+                // With both bounds given, PyTorch fills the result with NaN if either is NaN
+                // (a single NaN bound is ignored). A NaN tensor bound propagates everywhere.
+                return result.binary(&bound(Scalar::Float(f64::NAN))?, BinaryOp::ClampMin);
+            }
+            if let Some(min) = min {
+                result = result.binary(&bound(min)?, BinaryOp::ClampMinScalar)?;
+            }
+            if let Some(max) = max {
+                result = result.binary(&bound(max)?, BinaryOp::ClampMaxScalar)?;
+            }
+            Ok(result)
+        })?;
+        result.recorded(&[self], |_| {
+            let inside = autograd::both(
+                min.map(|min| self.compare_scalar(min, Comparison::Ge)),
+                max.map(|max| self.compare_scalar(max, Comparison::Le)),
+            )?;
+            Ok(Rule::select(vec![inside], None))
+        })
     }
 
     /// Logical NOT for bool, bitwise NOT for int64; floats are rejected, like PyTorch.
@@ -1949,12 +1972,6 @@ impl Tensor {
                 )));
             }
         }
-        if !matches!(
-            operation,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
-        ) {
-            autograd::reject(&format!("{operation:?}").to_lowercase(), &[self, other])?;
-        }
         let result = self.elementwise(other, dtype, |left, right, layout| match layout {
             None => left.binary_contiguous(right, operation),
             Some(layout) => left.binary_broadcast(right, operation, layout),
@@ -1964,7 +1981,15 @@ impl Tensor {
                 BinaryOp::Add => Rule::Add,
                 BinaryOp::Sub => Rule::Sub,
                 BinaryOp::Div => Rule::Div(autograd::saved_quotient(self, other)?),
-                _ => Rule::Mul(autograd::saved(self, other)?),
+                BinaryOp::Mul => Rule::Mul(autograd::saved(self, other)?),
+                BinaryOp::Maximum => autograd::extremum_rule(self, other, Comparison::Lt)?,
+                BinaryOp::Minimum => autograd::extremum_rule(self, other, Comparison::Gt)?,
+                // `clamp` records itself, and bitwise operations reject floats.
+                _ => {
+                    return Err(TensorError(
+                        "internal error: this operation has no derivative rule".into(),
+                    ))
+                }
             })
         })
     }

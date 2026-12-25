@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Autograd for division, mean and math functions
+
+- Add gradients for `/` (including `2 / t`), negation, `abs`, `square`, `exp`, `log`, `sqrt` and `mean` over all or selected dimensions, with PyTorch's formulas and its results for 0, infinity and NaN. Together with the first part, this covers mean squared error.
+- Views, indexing, assignment, `cat`, `stack`, `where`, `clamp`, `maximum`, `minimum`, `prod`, `amax` and `amin` still raise an error on tensors that require gradients.
+
 ## Unreleased — Autograd, first part
 
 - Add reverse-mode differentiation: `requires_grad`, `requires_grad_()`, `backward(gradient=None, retain_graph=False)`, `grad`, `is_leaf`, `detach()` and `with rustorch.no_grad():`. In Rust: `set_requires_grad`, `backward`, `backward_with`, `grad`, `clear_grad`, `detach` and `no_grad(|| ...)`.

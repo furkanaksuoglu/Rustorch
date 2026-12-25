@@ -4,7 +4,8 @@
 //! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
-use crate::{DType, Tensor, TensorError};
+use crate::backend::UnaryOp;
+use crate::{Comparison, DType, Tensor, TensorError};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,7 +33,7 @@ pub fn no_grad<R>(body: impl FnOnce() -> R) -> R {
     body()
 }
 
-/// The inputs saved for a derivative: only those that the other input's gradient needs.
+/// The values that a derivative needs, until `backward` uses them up.
 pub(crate) type Saved = Mutex<Option<[Option<Tensor>; 2]>>;
 
 /// How a node turns the gradient of its result into the gradients of its inputs.
@@ -44,9 +45,16 @@ pub(crate) enum Rule {
     Add,
     Sub,
     Mul(Saved),
+    Div(Saved),
     Matmul(Saved),
+    Neg,
+    /// Saves the result for `exp` and `sqrt`, otherwise the input.
+    Unary(UnaryOp, Saved),
+    /// `1 / input`, saving the result.
+    Reciprocal(Saved),
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
+    Mean(Vec<usize>),
 }
 
 struct Edge {
@@ -134,6 +142,46 @@ pub(crate) fn saved(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError>
     Ok(Mutex::new(Some([save(left, right)?, save(right, left)?])))
 }
 
+/// Save the operands of `left / right`: the divisor is always needed.
+pub(crate) fn saved_quotient(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError> {
+    let left = right.requires_grad().then(|| left.snapshot()).transpose()?;
+    Ok(Mutex::new(Some([left, Some(right.snapshot()?)])))
+}
+
+/// Save the one value that a derivative needs.
+pub(crate) fn save(tensor: &Tensor) -> Result<Saved, TensorError> {
+    Ok(Mutex::new(Some([Some(tensor.snapshot()?), None])))
+}
+
+/// -1, 0 or 1 for each element; 0 for NaN, as PyTorch uses for `abs`.
+fn sign(tensor: &Tensor) -> Result<Tensor, TensorError> {
+    let is = |comparison| tensor.compare_scalar(0.0, comparison)?.to(tensor.dtype());
+    is(Comparison::Gt)?.sub(&is(Comparison::Lt)?)
+}
+
+/// The gradient of a unary operation from the value it saved, with PyTorch's formulas.
+fn unary_gradient(
+    operation: UnaryOp,
+    gradient: &Tensor,
+    saved: &Tensor,
+) -> Result<Tensor, TensorError> {
+    match operation {
+        UnaryOp::Abs => gradient.mul(&sign(saved)?),
+        UnaryOp::Square => gradient.mul(&saved.mul_scalar(2.0)?),
+        UnaryOp::Exp => gradient.mul(saved),
+        UnaryOp::Log => gradient.div(saved),
+        UnaryOp::Sqrt => gradient.div(&saved.mul_scalar(2.0)?),
+        UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
+            "internal error: this operation saves no value".into(),
+        )),
+    }
+}
+
+/// Repeat a reduction's `gradient`, first given the shape `kept`, over the `input`.
+fn expand(gradient: &Tensor, kept: &[usize], input: &Edge) -> Result<Tensor, TensorError> {
+    Tensor::ones_dtype(input.shape.clone(), input.dtype)?.mul(&with_shape(gradient, kept)?)
+}
+
 /// Sum the dimensions that broadcasting added, giving a gradient of the input's `shape`.
 fn sum_to(gradient: Tensor, shape: &[usize]) -> Result<Tensor, TensorError> {
     if gradient.shape == shape {
@@ -213,6 +261,9 @@ impl Node {
                 )
             })
         };
+        let one = |value: Option<Tensor>| {
+            value.ok_or_else(|| TensorError("internal error: a saved value is missing".into()))
+        };
         Ok(match &self.rule {
             Rule::Leaf(_) => Vec::new(),
             Rule::Copy => vec![Some(gradient)],
@@ -229,10 +280,32 @@ impl Node {
                 ]
             }
             Rule::Matmul(saved) => matmul_gradients(&gradient, &self.inputs, take(saved)?)?,
-            Rule::Sum(kept) => {
+            Rule::Div(saved) => {
+                let [left, right] = take(saved)?;
+                let right = one(right)?;
+                let for_left = self.inputs[0].node.is_some().then(|| gradient.div(&right));
+                let for_right =
+                    left.map(|left| gradient.neg()?.mul(&left.div(&right)?.div(&right)?));
+                vec![for_left.transpose()?, for_right.transpose()?]
+            }
+            Rule::Neg => vec![Some(gradient.neg()?)],
+            Rule::Unary(operation, saved) => {
+                let [value, _] = take(saved)?;
+                vec![Some(unary_gradient(*operation, &gradient, &one(value)?)?)]
+            }
+            Rule::Reciprocal(saved) => {
+                let [result, _] = take(saved)?;
+                let result = one(result)?;
+                vec![Some(gradient.neg()?.mul(&result.mul(&result)?)?)]
+            }
+            Rule::Sum(kept) => vec![Some(expand(&gradient, kept, &self.inputs[0])?)],
+            Rule::Mean(kept) => {
                 let input = &self.inputs[0];
-                let ones = Tensor::ones_dtype(input.shape.clone(), input.dtype)?;
-                vec![Some(ones.mul(&with_shape(&gradient, kept)?)?)]
+                let size = |shape: &[usize]| shape.iter().product::<usize>();
+                // The number of elements in each mean; an empty input has no gradients.
+                let count = size(&input.shape).checked_div(size(kept)).unwrap_or(1);
+                let gradient = expand(&gradient, kept, input)?;
+                vec![Some(gradient.div_scalar(count as i64)?)]
             }
         })
     }
@@ -305,7 +378,7 @@ impl Tensor {
     pub(crate) fn recorded(
         mut self,
         inputs: &[&Self],
-        rule: impl FnOnce() -> Result<Rule, TensorError>,
+        rule: impl FnOnce(&Self) -> Result<Rule, TensorError>,
     ) -> Result<Self, TensorError> {
         if tracks(inputs) {
             let edges = inputs
@@ -316,7 +389,7 @@ impl Tensor {
                     dtype: input.dtype(),
                 })
                 .collect();
-            self.node = Some(Node::new(rule()?, edges));
+            self.node = Some(Node::new(rule(&self)?, edges));
         }
         Ok(self)
     }

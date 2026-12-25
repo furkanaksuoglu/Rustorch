@@ -52,11 +52,25 @@ CASES = {
     "matmul_vector": (lambda a, b: a @ b, (2, 3), (3,)), "vector_matmul": (lambda a, b: a @ b, (3,), (3, 2)),
     "matmul_column": (lambda a, b: a @ b, (3, 1), (1, 2)), "matmul_empty": (lambda a, b: a @ b, (2, 0), (0, 3)),
     "matmul_same": (lambda a, b: a @ a @ b, (3, 3), (3,)),
+    "neg": (lambda a, b: -a * b, (2, 3), (3,)), "div": (lambda a, b: a / b, (2, 3), (2, 3)),
+    "div_broadcast": (lambda a, b: a / (b.abs() + 0.5), (3, 1), (2, 1, 4)), "div_zero_dim": (lambda a, b: a / b, (2, 3), ()),
+    "div_scalar": (lambda a, b: a / 3 - 3 / b, (2, 3), (2, 3)), "div_same": (lambda a, b: a / a + b / a, (3,), (3,)),
+    "abs": (lambda a, b: a.abs() * b, (3, 4), (4,)), "square": (lambda a, b: (a - b).square(), (3, 4), (4,)),
+    "exp": (lambda a, b: a.exp() * b, (2, 3), (3,)), "log": (lambda a, b: a.log() + b.log(), (2, 3), (3,)),
+    "sqrt": (lambda a, b: (a.square() + 0.5).sqrt() * (b.square() + 0.5).sqrt(), (3, 4), (4,)),
+    "mean": (lambda a, b: a.mean() * b, (2, 3), (4,)), "mean_dim": (lambda a, b: a.mean(1) * b, (2, 3), (2,)),
+    "mean_keepdim": (lambda a, b: a.mean((0, -1), keepdim=True) * b, (2, 3, 4), (3, 4)),
+    "mean_empty": (lambda a, b: a.mean(1) * b, (0, 3), (1,)), "mean_nothing": (lambda a, b: a.mean(0) * b, (0, 3), (3,)),
+    "mean_zero_dim": (lambda a, b: a.mean() * b, (), ()),
+    "mse": (lambda a, b: (a - b).square().mean(), (4, 3), (3,)),
     "layer": (lambda a, b: ((a @ b - 1) * (a @ b - 1)).sum(), (2, 3), (3, 2)),
 }
 
 
 MIXED = "float32_float64"
+# exp, log and sqrt can differ by a few ULP between platforms (see test_where_clamp_math_parity.py),
+# and sums of inexact values depend on the order of addition. Everything else is compared exactly.
+ROUNDED = ("div", "exp", "log", "sqrt", "mean", "mse")
 
 
 @pytest.mark.parametrize("leaf", ["a", "b"])
@@ -76,7 +90,10 @@ def test_gradients(request, name, dtypes, leaf):
         out.backward(make(library, weights, out.shape, str(out.dtype).removeprefix("torch."), False))
         return a.grad if leaf == "a" else b.grad
 
-    compare(request, f"backward.{name}", {"values": values, "shapes": shapes, "leaf": leaf}, lambda: run(torch), lambda: run(rustorch))
+    limit = 1e-14 if dtypes == "float64" else 1e-6
+    tolerance = {"atol": limit, "rtol": limit} if name.startswith(ROUNDED) else {}
+    compare(request, f"backward.{name}", {"values": values, "shapes": shapes, "leaf": leaf},
+            lambda: run(torch), lambda: run(rustorch), **tolerance)
 
 
 @pytest.mark.parametrize("index", [0, 1, 3])
@@ -167,6 +184,38 @@ def twice_without_saved_values(library):
     return x.grad
 
 
+def neg_twice(library):
+    x = leaf(library)
+    y = (-x).mean()
+    y.backward()
+    y.backward()
+    return x.grad
+
+
+def saves_input_twice(library):
+    x = leaf(library)
+    y = x.square().sum()
+    y.backward()
+    y.backward()
+
+
+def saves_result_twice(library):
+    x = leaf(library)
+    y = x.exp().sum()
+    y.backward()
+    y.backward()
+
+
+def special(operation):
+    values = [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 2.0, -3.0, 0.5, 1e30, 1e-30, -1e30]
+
+    def run(library):
+        x = make(library, values, (11,))
+        operation(x).sum().backward()
+        return x.grad
+    return run
+
+
 def frozen(library):
     x, y = leaf(library), leaf(library)
     y.requires_grad_(False)
@@ -226,6 +275,11 @@ def write_detached(library):
 BEHAVIOR = {
     "accumulate": accumulate, "shared_grad": shared_grad, "separate_grads": separate_grads, "reset": reset,
     "zero_in_place": zero_in_place, "retain": retain, "twice!": twice, "twice_without_saved_values": twice_without_saved_values,
+    "neg_twice": neg_twice, "saves_input_twice!": saves_input_twice, "saves_result_twice!": saves_result_twice,
+    "special_abs": special(lambda x: x.abs()), "special_square": special(lambda x: x.square()),
+    "special_exp": special(lambda x: x.exp()), "special_log": special(lambda x: x.log()),
+    "special_sqrt": special(lambda x: x.sqrt()), "special_div": special(lambda x: x / x.detach()),
+    "special_divisor": special(lambda x: x.detach() / x), "special_reciprocal": special(lambda x: 3 / x),
     "frozen": frozen, "frozen_after_use": frozen_after_use, "train": train, "no_grad": no_grad,
     "update_leaf!": update_leaf, "write_detached": write_detached,
     "not_tracked!": lambda lib: make(lib, [1.0], (1,), requires_grad=False).backward(),
@@ -238,15 +292,14 @@ BEHAVIOR = {
 
 @pytest.mark.parametrize("name", BEHAVIOR)
 def test_behavior(request, name):
-    tolerance = {"atol": 1e-6, "rtol": 1e-6} if name == "train" else {}  # matmul may round differently.
+    tolerance = {"atol": 1e-6, "rtol": 1e-6} if name in ("train", "special_exp", "special_log", "special_sqrt") else {}  # These may round differently.
     compare(request, f"autograd.{name}", {"case": name}, lambda: BEHAVIOR[name](torch), lambda: BEHAVIOR[name](rustorch), **tolerance)
 
 
 UNSUPPORTED = {
-    "neg": lambda x: -x, "abs": lambda x: x.abs(), "exp": lambda x: x.exp(), "log": lambda x: x.log(), "sqrt": lambda x: x.sqrt(),
-    "square": lambda x: x.square(), "div": lambda x: x / 2, "rdiv": lambda x: 2 / x, "maximum": lambda x: x.maximum(x),
+    "maximum": lambda x: x.maximum(x),
     "minimum": lambda x: x.minimum(x), "clamp": lambda x: x.clamp(0, 1), "clamp_tensor": lambda x: x.clamp(x.detach(), None),
-    "mean": lambda x: x.mean(), "prod": lambda x: x.prod(), "amax": lambda x: x.amax(), "amin": lambda x: x.amin(0),
+    "prod": lambda x: x.prod(), "amax": lambda x: x.amax(), "amin": lambda x: x.amin(0),
     "where": lambda x: rustorch.where(x > 0, x, 0.0), "cat": lambda x: rustorch.cat([x, x]), "stack": lambda x: rustorch.stack([x, x]),
     "reshape": lambda x: x.reshape(2, 3), "view": lambda x: x.view(-1), "flatten": lambda x: x.flatten(), "squeeze": lambda x: x.squeeze(),
     "squeeze_dim": lambda x: x.squeeze(0), "unsqueeze": lambda x: x.unsqueeze(0), "transpose": lambda x: x.transpose(0, 1),
@@ -285,6 +338,17 @@ def test_backward_uses_the_values_of_the_forward_pass():
     y *= 100
     total.backward()
     assert x.grad.data == [3.0, 4.0]  # PyTorch raises: y was modified by an in-place operation.
+
+
+def test_backward_uses_saved_results_after_in_place_changes():
+    x = make(rustorch, [4.0, 9.0], (2,))
+    y = x.sqrt()
+    total = y.sum()
+    with rustorch.no_grad():
+        y *= 100
+        x *= 100
+    total.backward()
+    assert x.grad.data == [0.25, make(rustorch, [1 / 6], (1,)).data[0]]
 
 
 def test_failed_backward_changes_no_gradient():

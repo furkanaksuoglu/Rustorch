@@ -7,7 +7,7 @@ use crate::{Comparison, DType, Scalar, Tensor, TensorError, TensorIndex};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyList, PySlice, PyTuple};
+use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PySlice, PyTuple};
 use std::cell::RefCell;
 
 impl From<TensorError> for PyErr {
@@ -901,8 +901,6 @@ impl Tensor {
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Self> {
         let items = index_items(key)?;
         let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
-        // Not an IndexError, which would silently end `for row in t`.
-        crate::autograd::reject("indexing", &[self])?;
         self.index(&indices)
             .map_err(|error| PyIndexError::new_err(error.to_string()))
     }
@@ -956,6 +954,18 @@ impl Tensor {
             .first()
             .copied()
             .ok_or_else(|| PyTypeError::new_err("len() of a 0-d tensor"))
+    }
+
+    /// Without this, Python would index until an IndexError, which also hides real errors.
+    fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let this = slf.borrow();
+        let Some(&len) = this.shape.first() else {
+            return Err(PyTypeError::new_err("iteration over a 0-d tensor"));
+        };
+        let rows = (0..len as isize)
+            .map(|row| Ok(this.index(&[TensorIndex::Select(row)])?.into_py(slf.py())))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyList::new_bound(slf.py(), rows).as_any().iter()
     }
 
     /// Hash by identity, like `torch.Tensor`; defining `==` would otherwise remove it.

@@ -272,7 +272,31 @@ def write_detached(library):
     return x.detach()
 
 
+def view_twice(library):
+    x = leaf(library)
+    y = x[1:].reshape(2, 1).sum()
+    y.backward()
+    y.backward()
+    return x.grad
+
+
+def list_index_twice(library):
+    x = leaf(library)
+    y = x[[0, 0, 2]].sum()
+    y.backward()
+    y.backward()
+
+
+def list_index_retained(library):
+    x = leaf(library)
+    y = x[[0, 0, 2]].sum()
+    y.backward(retain_graph=True)
+    y.backward()
+    return x.grad
+
+
 BEHAVIOR = {
+    "view_twice": view_twice, "list_index_twice!": list_index_twice, "list_index_retained": list_index_retained,
     "accumulate": accumulate, "shared_grad": shared_grad, "separate_grads": separate_grads, "reset": reset,
     "zero_in_place": zero_in_place, "retain": retain, "twice!": twice, "twice_without_saved_values": twice_without_saved_values,
     "neg_twice": neg_twice, "saves_input_twice!": saves_input_twice, "saves_result_twice!": saves_result_twice,
@@ -296,17 +320,29 @@ def test_behavior(request, name):
     compare(request, f"autograd.{name}", {"case": name}, lambda: BEHAVIOR[name](torch), lambda: BEHAVIOR[name](rustorch), **tolerance)
 
 
+# Views and indexing of a (2, 3, 4) tensor.
+VIEWS = {
+    "reshape": lambda x: x.reshape(4, -1), "reshape_copy": lambda x: x.transpose(0, 2).reshape(6, 4), "view": lambda x: x.view(-1),
+    "same_shape": lambda x: x.view(2, 3, 4), "flatten": lambda x: x.flatten(1), "unsqueeze": lambda x: x.unsqueeze(-1),
+    "squeeze": lambda x: x[:, :1].squeeze(), "squeeze_dim": lambda x: x[:1].squeeze(0), "squeeze_nothing": lambda x: x.squeeze(1),
+    "transpose": lambda x: x.transpose(0, 2), "permute": lambda x: x.permute(2, 0, 1), "permute_other": lambda x: x.permute(1, 2, 0),
+    "t": lambda x: x[0].t(), "T": lambda x: x[1].T, "contiguous": lambda x: x.permute(1, 2, 0).contiguous(),
+    "row": lambda x: x[1], "column": lambda x: x[:, -1], "element": lambda x: x[1, 2, 3], "step": lambda x: x[:, ::2, 1::2],
+    "none": lambda x: x[None, :, 1, None], "ellipsis": lambda x: x[..., 1:3], "everything": lambda x: x[...], "empty": lambda x: x[:, 3:],
+    "chained": lambda x: x.permute(2, 0, 1)[1:, :, ::2][:, 1], "list": lambda x: x[[1, 0]], "repeated": lambda x: x[:, [0, 0, 2, 0]],
+    "pairs": lambda x: x[[0, 1, 1], [2, 0, 0]], "separated": lambda x: x[[0, 1], :, [3, 3]], "empty_list": lambda x: x[[]],
+    "mask": lambda x: x[x > 0], "row_mask": lambda x: x[[True, False]], "true": lambda x: x[True], "false": lambda x: x[False],
+    "list_of_view": lambda x: x.transpose(0, 2)[[3, 0, 3], 1:], "view_of_list": lambda x: x[[1, 1]].transpose(0, 1)[2],
+}
+
 UNSUPPORTED = {
     "maximum": lambda x: x.maximum(x),
     "minimum": lambda x: x.minimum(x), "clamp": lambda x: x.clamp(0, 1), "clamp_tensor": lambda x: x.clamp(x.detach(), None),
     "prod": lambda x: x.prod(), "amax": lambda x: x.amax(), "amin": lambda x: x.amin(0),
     "where": lambda x: rustorch.where(x > 0, x, 0.0), "cat": lambda x: rustorch.cat([x, x]), "stack": lambda x: rustorch.stack([x, x]),
-    "reshape": lambda x: x.reshape(2, 3), "view": lambda x: x.view(-1), "flatten": lambda x: x.flatten(), "squeeze": lambda x: x.squeeze(),
-    "squeeze_dim": lambda x: x.squeeze(0), "unsqueeze": lambda x: x.unsqueeze(0), "transpose": lambda x: x.transpose(0, 1),
-    "permute": lambda x: x.permute(1, 0), "t": lambda x: x.t(), "T": lambda x: x.T, "row": lambda x: x[0], "list": lambda x: x[[0]],
-    "mask": lambda x: x[x > 0], "iterate": lambda x: list(x), "assign_value": lambda x: rustorch.Tensor.zeros([3, 2]).__setitem__(slice(None), x),
+    "assign_value": lambda x: rustorch.Tensor.zeros([3, 2]).__setitem__(slice(None), x),
     "in_place_value": lambda x: rustorch.Tensor.zeros([3, 2]).__iadd__(x), "in_place_result": lambda x: (x * 1).__iadd__(1),
-    "assign_result": lambda x: (x * 1).__setitem__(0, 1.0),
+    "in_place_row": lambda x: x[0].__iadd__(1), "assign_result": lambda x: (x * 1).__setitem__(0, 1.0),
 }
 
 
@@ -384,6 +420,41 @@ def test_wrong_operand_types_are_reported_first():
     x = leaf(rustorch)
     with pytest.raises(TypeError):
         x += "a"
+
+
+@pytest.mark.parametrize("name", VIEWS)
+def test_view_gradients(request, name):
+    def run(library):
+        x = make(library, numbers((2, 3, 4), 1), (2, 3, 4))
+        out = VIEWS[name](x * 2)
+        assert out.requires_grad and not out.is_leaf
+        out.backward(make(library, numbers(out.shape, 5), out.shape, requires_grad=False))
+        return x.grad
+
+    compare(request, f"backward.view.{name}", {"view": name}, lambda: run(torch), lambda: run(rustorch))
+
+
+@pytest.mark.parametrize("name", [name for name in VIEWS if name != "view"])  # view(-1) raises in both.
+def test_views_of_a_noncontiguous_leaf(request, name):
+    def run(library):
+        base = make(library, numbers((5, 3, 2), 1), (5, 3, 2), requires_grad=False)
+        x = base[1:].transpose(0, 2).requires_grad_()  # Shape (2, 3, 4) with an offset.
+        out = VIEWS[name](x)
+        out.backward(make(library, numbers(out.shape, 5), out.shape, requires_grad=False))
+        # PyTorch keeps the leaf's memory order in its gradient; Rustorch's is contiguous.
+        return x.grad.contiguous()
+
+    compare(request, f"backward.noncontiguous.{name}", {"view": name}, lambda: run(torch), lambda: run(rustorch))
+
+
+def test_iterating_a_tracked_tensor():
+    x = make(rustorch, [1.0, 2.0, 3.0, 4.0], (2, 2))
+    rows = list(x)
+    assert len(rows) == 2 and all(row.requires_grad for row in rows)
+    (rows[1] * rows[1]).sum().backward()
+    assert x.grad.data == [0.0, 0.0, 6.0, 8.0]
+    with pytest.raises(TypeError, match="iteration over a 0-d tensor"):
+        list(x.sum())
 
 
 def test_long_graphs_do_not_overflow_the_stack():

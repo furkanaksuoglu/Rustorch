@@ -13,6 +13,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PySlice, PyTuple};
 use std::cell::RefCell;
 
+mod nn;
+
 impl From<TensorError> for PyErr {
     fn from(error: TensorError) -> Self {
         PyValueError::new_err(error.to_string())
@@ -1417,13 +1419,17 @@ fn parameters(params: &Bound<'_, PyAny>) -> PyResult<Vec<Py<Tensor>>> {
     Ok(parameters)
 }
 
-/// Add `rustorch.nn.functional` and `rustorch.optim`, importable by those names.
+/// Add `rustorch.nn`, `rustorch.nn.functional` and `rustorch.optim`, importable by those names.
 fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     let functional = PyModule::new_bound(py, "rustorch.nn.functional")?;
     functional.add_function(wrap_pyfunction!(py_mse_loss, &functional)?)?;
     functional.add_function(wrap_pyfunction!(py_cross_entropy, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_linear, &functional)?)?;
     let nn = PyModule::new_bound(py, "rustorch.nn")?;
+    nn.add_class::<nn::Parameter>()?;
+    nn.add_class::<nn::Module>()?;
+    nn.add_class::<nn::PyLinear>()?;
     nn.add("functional", &functional)?;
     module.add("nn", &nn)?;
     let optim = PyModule::new_bound(py, "rustorch.optim")?;

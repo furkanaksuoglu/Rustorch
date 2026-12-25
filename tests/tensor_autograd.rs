@@ -1,5 +1,6 @@
 use rustorch::{
-    no_grad, Adam, AdamOptions, DType, Optimizer, Reduction, Sgd, SgdOptions, Tensor, TensorIndex,
+    no_grad, Adam, AdamOptions, DType, Linear, Optimizer, Reduction, Sgd, SgdOptions, Tensor,
+    TensorIndex,
 };
 
 fn leaf(values: &[f32], shape: &[usize]) -> Tensor {
@@ -161,6 +162,30 @@ fn adam_moves_each_element_by_the_learning_rate_first() {
         let options = AdamOptions::default();
         assert!(Adam::new(AdamOptions { betas, ..options }).is_err());
     }
+}
+
+#[test]
+fn a_linear_layer_learns() {
+    let layer = Linear::new(2, 1, true, DType::Float32).unwrap();
+    assert_eq!(layer.weight.shape, [1, 2]);
+    let x = Tensor::new(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![3, 2]).unwrap();
+    let y = Tensor::new(vec![3.0, 4.0, 6.0], vec![3, 1]).unwrap();
+    let mut sgd = Sgd::new(SgdOptions {
+        lr: 0.3,
+        ..Default::default()
+    })
+    .unwrap();
+    for _ in 0..1000 {
+        let loss = layer.forward(&x).unwrap().mse_loss(&y, Reduction::Mean);
+        loss.unwrap().backward().unwrap();
+        sgd.step(&layer.parameters()).unwrap();
+        layer.parameters().iter().for_each(|p| p.clear_grad());
+    }
+    let weight = layer.weight.cpu_data().unwrap();
+    assert!((weight[0] - 2.0).abs() < 1e-3 && (weight[1] - 3.0).abs() < 1e-3);
+    let without_bias = Linear::new(2, 1, false, DType::Float64).unwrap();
+    assert!(without_bias.bias.is_none() && without_bias.parameters().len() == 1);
+    assert!(Linear::new(2, 1, true, DType::Int64).is_err());
 }
 
 #[test]

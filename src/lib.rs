@@ -19,6 +19,7 @@ use std::sync::Arc;
 mod autograd;
 mod backend;
 mod losses;
+mod nn;
 mod optim;
 mod random;
 pub use autograd::no_grad;
@@ -26,6 +27,7 @@ use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 pub use losses::Reduction;
+pub use nn::{linear, Linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 
@@ -366,7 +368,7 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, TensorError> 
 ///
 /// Storage is CPU memory of one `DType`; `strides` say how to step through it. Every operation supports
 /// every dtype, following PyTorch's type promotion and per-dtype rules.
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch"))]
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch", subclass))]
 #[derive(Debug)]
 pub struct Tensor {
     storage: SharedStorage,

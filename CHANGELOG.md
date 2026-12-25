@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Sampling
+
+- Add `rustorch.randint`, `multinomial`, `argmax` and `argmin`, the last three also as tensor methods. In Rust, use the methods of `Tensor` with these names.
+- `randint`, and `multinomial(..., replacement=True)` with several samples, give the same numbers as PyTorch for the same `manual_seed`. Other calls of `multinomial` do so on macOS. Where PyTorch uses Intel's MKL, as on most Linux and Windows computers, it draws other numbers for them.
+- Known differences: `randint` only makes int64 tensors; use `.to("float32")` on the result. When `multinomial` without replacement has to choose positions of weight 0, their order can differ from PyTorch's.
+
 ## Unreleased — ModuleList and Dropout
 
 - Add `rustorch.nn.ModuleList`, with `append`, `extend`, `len`, iteration, indexing, slicing and replacing, and `nn.Dropout` with `nn.functional.dropout`. In Rust, use `Tensor::dropout`.

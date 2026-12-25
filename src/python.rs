@@ -72,7 +72,12 @@ fn diagonal(value: &Bound<'_, PyAny>) -> PyResult<isize> {
     only_int(value, "diagonal")
 }
 
-/// The `dim` of `cat` and `stack`: one int, so None and sequences are rejected.
+/// Negative numbers become 0, which `multinomial` rejects.
+fn num_samples(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    Ok(only_int(value, "num_samples")?.max(0) as usize)
+}
+
+/// The `dim` of `cat`, `stack` and `argmax`: one int, so None and sequences are rejected.
 struct JoinDim(isize);
 
 impl<'py> FromPyObject<'_, 'py> for JoinDim {
@@ -1012,6 +1017,25 @@ impl Tensor {
         Ok(self.amin_dims(&dims(dim)?, keepdim)?)
     }
 
+    #[pyo3(name = "argmax", signature = (dim = None, keepdim = false))]
+    fn py_argmax(&self, dim: Option<JoinDim>, keepdim: bool) -> PyResult<Self> {
+        Ok(self.argmax(dim.map(|dim| dim.0), keepdim)?)
+    }
+
+    #[pyo3(name = "argmin", signature = (dim = None, keepdim = false))]
+    fn py_argmin(&self, dim: Option<JoinDim>, keepdim: bool) -> PyResult<Self> {
+        Ok(self.argmin(dim.map(|dim| dim.0), keepdim)?)
+    }
+
+    #[pyo3(name = "multinomial", signature = (num_samples, replacement = false))]
+    fn py_multinomial_method(
+        &self,
+        #[pyo3(from_py_with = num_samples)] num_samples: usize,
+        replacement: bool,
+    ) -> PyResult<Self> {
+        Ok(self.multinomial(num_samples, replacement)?)
+    }
+
     #[pyo3(name = "add")]
     fn py_add(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         method(self, other, Self::add, Self::add_scalar)
@@ -1465,6 +1489,55 @@ fn py_rand(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
     Ok(Tensor::rand(new_size(size)?, dtype.parse()?)?)
 }
 
+/// `randint(high, size)` or `randint(low, high, size)`.
+#[pyfunction]
+#[pyo3(name = "randint", signature = (*args, low = None, high = None, size = None))]
+fn py_randint(
+    args: &Bound<'_, PyTuple>,
+    low: Option<Bound<'_, PyAny>>,
+    high: Option<Bound<'_, PyAny>>,
+    size: Option<Bound<'_, PyAny>>,
+) -> PyResult<Tensor> {
+    let mut args: Vec<_> = args.iter().collect();
+    let size = size.or_else(|| args.pop());
+    let (low, high) = match (&args[..], low, high) {
+        ([], low, Some(high)) => (low, high),
+        ([high], None, None) => (None, high.clone()),
+        ([low], None, Some(high)) => (Some(low.clone()), high),
+        ([low, high], None, None) => (Some(low.clone()), high.clone()),
+        _ => return Err(PyTypeError::new_err("randint() needs a high and a size")),
+    };
+    let size = size
+        .filter(|size| size.is_instance_of::<PyTuple>() || size.is_instance_of::<PyList>())
+        .ok_or_else(|| PyTypeError::new_err("randint(): argument 'size' must be tuple of ints"))?;
+    let low = low.map_or(Ok(0), |low| only_int(&low, "low"))?;
+    let high = only_int(&high, "high")?;
+    let size = new_size(&PyTuple::new(size.py(), [&size])?)?;
+    Ok(Tensor::randint(low as i64, high as i64, size)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "multinomial", signature = (input, num_samples, replacement = false))]
+fn py_multinomial(
+    input: PyRef<'_, Tensor>,
+    #[pyo3(from_py_with = num_samples)] num_samples: usize,
+    replacement: bool,
+) -> PyResult<Tensor> {
+    Ok(input.multinomial(num_samples, replacement)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "argmax", signature = (input, dim = None, keepdim = false))]
+fn py_argmax(input: PyRef<'_, Tensor>, dim: Option<JoinDim>, keepdim: bool) -> PyResult<Tensor> {
+    Ok(input.argmax(dim.map(|dim| dim.0), keepdim)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "argmin", signature = (input, dim = None, keepdim = false))]
+fn py_argmin(input: PyRef<'_, Tensor>, dim: Option<JoinDim>, keepdim: bool) -> PyResult<Tensor> {
+    Ok(input.argmin(dim.map(|dim| dim.0), keepdim)?)
+}
+
 #[pyfunction]
 #[pyo3(name = "randn", signature = (*size, dtype = "float32"))]
 fn py_randn(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
@@ -1776,5 +1849,9 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_triu, module)?)?;
     module.add_function(wrap_pyfunction!(py_rand, module)?)?;
     module.add_function(wrap_pyfunction!(py_randn, module)?)?;
+    module.add_function(wrap_pyfunction!(py_randint, module)?)?;
+    module.add_function(wrap_pyfunction!(py_multinomial, module)?)?;
+    module.add_function(wrap_pyfunction!(py_argmax, module)?)?;
+    module.add_function(wrap_pyfunction!(py_argmin, module)?)?;
     add_submodules(module)
 }

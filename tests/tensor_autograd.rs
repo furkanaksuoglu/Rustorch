@@ -110,11 +110,31 @@ fn selections_and_joins_send_gradients_to_the_chosen_input() {
 }
 
 #[test]
+fn products_and_extremes_have_gradients() {
+    let x = leaf(&[2.0, 0.0, 5.0, 3.0, 4.0, 4.0], &[2, 3]);
+    x.prod_dim(1, false)
+        .unwrap()
+        .sum()
+        .unwrap()
+        .backward()
+        .unwrap();
+    assert_eq!(grad(&x), [0.0, 10.0, 0.0, 16.0, 12.0, 12.0]);
+    x.clear_grad();
+    x.amax_dims(&[1], false)
+        .unwrap()
+        .sum()
+        .unwrap()
+        .backward()
+        .unwrap();
+    assert_eq!(grad(&x), [0.0, 0.0, 1.0, 0.0, 0.5, 0.5]);
+}
+
+#[test]
 fn operations_without_a_rule_are_errors() {
     let x = leaf(&[1.0, 2.0], &[2, 1]);
-    for result in [x.prod(), x.amax(), x.amin()] {
-        assert!(result.unwrap_err().to_string().contains("gradients yet"));
-    }
+    let mut target = Tensor::zeros(vec![2, 1]).unwrap();
+    let result = target.set_index(&[TensorIndex::Ellipsis], &x);
+    assert!(result.unwrap_err().to_string().contains("gradients yet"));
 }
 
 #[test]

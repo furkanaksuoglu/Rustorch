@@ -1,0 +1,181 @@
+//! Random tensors that match PyTorch's CPU generator for the same seed.
+
+use crate::backend::reserve;
+use crate::{layout, DType, Tensor, TensorError};
+use std::f64::consts::PI;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+const N: usize = 624;
+
+/// The 32-bit Mersenne Twister (MT19937), which PyTorch uses on the CPU.
+struct Generator {
+    state: [u32; N],
+    next: usize,
+    /// `normal` makes two samples at a time and keeps the second for the next call.
+    spare_normal: Option<f64>,
+}
+
+impl Generator {
+    /// Like PyTorch, only the lower 32 bits of the seed matter.
+    fn new(seed: u64) -> Self {
+        let mut state = [seed as u32; N];
+        for i in 1..N {
+            let previous = state[i - 1];
+            state[i] = (previous ^ (previous >> 30))
+                .wrapping_mul(1_812_433_253)
+                .wrapping_add(i as u32);
+        }
+        Self {
+            state,
+            next: N,
+            spare_normal: None,
+        }
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        if self.next == N {
+            for i in 0..N {
+                let bits = (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % N] & 0x7fff_ffff);
+                let twist = if bits & 1 == 1 { 0x9908_b0df } else { 0 };
+                self.state[i] = self.state[(i + 397) % N] ^ (bits >> 1) ^ twist;
+            }
+            self.next = 0;
+        }
+        let mut bits = self.state[self.next];
+        self.next += 1;
+        bits ^= bits >> 11;
+        bits ^= (bits << 7) & 0x9d2c_5680;
+        bits ^= (bits << 15) & 0xefc6_0000;
+        bits ^ (bits >> 18)
+    }
+
+    /// Uniform in [0, 1), with the 24 bits that a float32 holds exactly.
+    fn uniform_f32(&mut self) -> f32 {
+        (self.next_u32() & ((1 << 24) - 1)) as f32 / (1u32 << 24) as f32
+    }
+
+    /// Uniform in [0, 1), with the 53 bits that a float64 holds exactly.
+    fn uniform_f64(&mut self) -> f64 {
+        let bits = u64::from(self.next_u32()) << 32 | u64::from(self.next_u32());
+        (bits & ((1 << 53) - 1)) as f64 / (1u64 << 53) as f64
+    }
+
+    fn normal(&mut self) -> f64 {
+        if let Some(spare) = self.spare_normal.take() {
+            return spare;
+        }
+        let angle = 2.0 * PI * self.uniform_f64();
+        let radius = (-2.0 * (-self.uniform_f64()).ln_1p()).sqrt();
+        self.spare_normal = Some(radius * angle.sin());
+        radius * angle.cos()
+    }
+
+    fn uniforms<T>(
+        &mut self,
+        len: usize,
+        uniform: fn(&mut Self) -> T,
+    ) -> Result<Vec<T>, TensorError> {
+        let mut values = reserve(len)?;
+        values.extend((0..len).map(|_| uniform(self)));
+        Ok(values)
+    }
+
+    /// Standard normal samples, made in blocks of 16 as PyTorch does for 16 or more.
+    fn normals<T: Copy>(
+        &mut self,
+        len: usize,
+        uniform: fn(&mut Self) -> T,
+        from_f64: fn(f64) -> T,
+        box_muller: fn(T, T) -> (T, T),
+    ) -> Result<Vec<T>, TensorError> {
+        if len < 16 {
+            return Ok((0..len).map(|_| from_f64(self.normal())).collect());
+        }
+        let transform = |block: &mut [T]| {
+            for i in 0..8 {
+                (block[i], block[i + 8]) = box_muller(block[i], block[i + 8]);
+            }
+        };
+        let mut values = self.uniforms(len, uniform)?;
+        let (blocks, rest) = values.as_chunks_mut::<16>();
+        blocks.iter_mut().for_each(|block| transform(block));
+        if !rest.is_empty() {
+            // The last 16 values are made again, replacing some finished ones.
+            let last = &mut values[len - 16..];
+            last.iter_mut().for_each(|value| *value = uniform(self));
+            transform(last);
+        }
+        Ok(values)
+    }
+}
+
+static GENERATOR: Mutex<Option<Generator>> = Mutex::new(None);
+
+fn lock() -> MutexGuard<'static, Option<Generator>> {
+    GENERATOR.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run `body` with the generator that all threads share, seeding it randomly on first use.
+fn with_generator<R>(body: impl FnOnce(&mut Generator) -> R) -> R {
+    body(lock().get_or_insert_with(|| Generator::new(RandomState::new().build_hasher().finish())))
+}
+
+/// Restart the random numbers of `rand` and `randn` from `seed`.
+pub fn manual_seed(seed: u64) {
+    *lock() = Some(Generator::new(seed));
+}
+
+fn float_error(name: &str) -> TensorError {
+    TensorError(format!("{name} needs a float dtype"))
+}
+
+impl Tensor {
+    /// Uniform random numbers in [0, 1) of a float `dtype`.
+    pub fn rand(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
+        let len = layout(&shape)?.0;
+        with_generator(|generator| match dtype {
+            DType::Float32 => {
+                Self::from_vec(generator.uniforms(len, Generator::uniform_f32)?, shape)
+            }
+            DType::Float64 => {
+                Self::from_vec(generator.uniforms(len, Generator::uniform_f64)?, shape)
+            }
+            _ => Err(float_error("rand")),
+        })
+    }
+
+    /// Normal random numbers with mean 0 and standard deviation 1, of a float `dtype`.
+    pub fn randn(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
+        let len = layout(&shape)?.0;
+        with_generator(|generator| match dtype {
+            DType::Float32 => Self::from_vec(
+                generator.normals(
+                    len,
+                    Generator::uniform_f32,
+                    |value| value as f32,
+                    |u, v| {
+                        let radius = (-2.0 * (1.0 - u).ln()).sqrt();
+                        let angle = (2.0 * PI * f64::from(v)) as f32;
+                        (radius * angle.cos(), radius * angle.sin())
+                    },
+                )?,
+                shape,
+            ),
+            DType::Float64 => Self::from_vec(
+                generator.normals(
+                    len,
+                    Generator::uniform_f64,
+                    |value| value,
+                    |u, v| {
+                        let radius = (-2.0 * (1.0 - u).ln()).sqrt();
+                        let angle = 2.0 * PI * v;
+                        (radius * angle.cos(), radius * angle.sin())
+                    },
+                )?,
+                shape,
+            ),
+            _ => Err(float_error("randn")),
+        })
+    }
+}

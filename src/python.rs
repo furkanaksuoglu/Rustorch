@@ -1203,6 +1203,50 @@ fn py_cross_entropy(
     Ok(input.cross_entropy(&target, ignore_index, self::reduction(reduction)?)?)
 }
 
+/// Accepts -2^63 to 2^64 - 1, like PyTorch; a negative seed counts back from 2^64.
+#[pyfunction]
+#[pyo3(name = "manual_seed")]
+fn py_manual_seed(seed: &Bound<'_, PyInt>) -> PyResult<()> {
+    let seed = seed
+        .extract::<i128>()
+        .ok()
+        .filter(|&seed| seed >= i64::MIN.into() && seed <= u64::MAX.into())
+        .ok_or_else(|| PyValueError::new_err("the seed must fit in 64 bits"))?;
+    crate::manual_seed(seed as u64);
+    Ok(())
+}
+
+/// The size of a new tensor: ints or one sequence of ints.
+fn new_size(size: &Bound<'_, PyTuple>) -> PyResult<Vec<usize>> {
+    if size.is_empty() {
+        return Err(PyTypeError::new_err(
+            "a size is required; use () for zero dimensions",
+        ));
+    }
+    int_args(size)?
+        .into_iter()
+        .map(|size| {
+            usize::try_from(size).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "Trying to create tensor with negative dimension {size}"
+                ))
+            })
+        })
+        .collect()
+}
+
+#[pyfunction]
+#[pyo3(name = "rand", signature = (*size, dtype = "float32"))]
+fn py_rand(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
+    Ok(Tensor::rand(new_size(size)?, dtype.parse()?)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "randn", signature = (*size, dtype = "float32"))]
+fn py_randn(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
+    Ok(Tensor::randn(new_size(size)?, dtype.parse()?)?)
+}
+
 /// Add `rustorch.nn.functional`, importable by that name.
 fn add_functional(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
@@ -1254,5 +1298,8 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_where, module)?)?;
     module.add_function(wrap_pyfunction!(py_cat, module)?)?;
     module.add_function(wrap_pyfunction!(py_stack, module)?)?;
+    module.add_function(wrap_pyfunction!(py_manual_seed, module)?)?;
+    module.add_function(wrap_pyfunction!(py_rand, module)?)?;
+    module.add_function(wrap_pyfunction!(py_randn, module)?)?;
     add_functional(module)
 }

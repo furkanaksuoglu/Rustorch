@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Loss functions
+
+- Add `cross_entropy` and `mse_loss` in `rustorch.nn.functional`, with gradients and the `none`, `mean` and `sum` reductions. In Rust they are `Tensor` methods that take a `Reduction`.
+- `cross_entropy` takes int64 class indices and supports `ignore_index`, inputs without a batch, and extra dimensions. Class probabilities, `weight` and `label_smoothing` are not supported yet.
+- `mse_loss` broadcasts, with PyTorch's warning when the shapes differ.
+- Known differences: `reduction` and `ignore_index` must be passed by name. For an input without a batch and a target of shape `(1)`, `backward` works, where PyTorch 2.9.1 raises a size mismatch.
+
 ## Unreleased — Activation functions
 
 - Add the tensor methods `relu`, `sigmoid`, `tanh`, `softmax(dim)` and `log_softmax(dim)`, with gradients. `sigmoid` and `tanh` convert integer and bool input to float32; `relu` rejects bool; `softmax` and `log_softmax` need a float dtype. PyTorch's optional `dtype` argument is not supported, and a `dim` of None raises a TypeError, not PyTorch's RuntimeError.

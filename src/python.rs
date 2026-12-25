@@ -3,9 +3,9 @@
 // PyResult, which current clippy flags; PyO3 0.23 removed the conversion.
 #![allow(clippy::useless_conversion)]
 
-use crate::{Comparison, DType, Scalar, Tensor, TensorError, TensorIndex};
+use crate::{Comparison, DType, Reduction, Scalar, Tensor, TensorError, TensorIndex};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyUserWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PySlice, PyTuple};
 use std::cell::RefCell;
@@ -1160,6 +1160,64 @@ impl Tensor {
     }
 }
 
+fn reduction(name: &str) -> PyResult<Reduction> {
+    match name {
+        "none" => Ok(Reduction::None),
+        "mean" => Ok(Reduction::Mean),
+        "sum" => Ok(Reduction::Sum),
+        _ => Err(PyValueError::new_err(format!(
+            "{name} is not a valid value for reduction"
+        ))),
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "mse_loss", signature = (input, target, *, reduction = "mean"))]
+fn py_mse_loss(
+    py: Python<'_>,
+    input: PyRef<'_, Tensor>,
+    target: PyRef<'_, Tensor>,
+    reduction: &str,
+) -> PyResult<Tensor> {
+    let reduction = self::reduction(reduction)?;
+    if input.shape != target.shape {
+        let message = format!(
+            "Using a target size ({:?}) that is different to the input size ({:?}). This will \
+             likely lead to incorrect results due to broadcasting. Please ensure they have the \
+             same size.",
+            target.shape, input.shape
+        );
+        PyErr::warn_bound(py, &py.get_type_bound::<PyUserWarning>(), &message, 1)?;
+    }
+    Ok(input.mse_loss(&target, reduction)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "cross_entropy", signature = (input, target, *, ignore_index = -100, reduction = "mean"))]
+fn py_cross_entropy(
+    input: PyRef<'_, Tensor>,
+    target: PyRef<'_, Tensor>,
+    ignore_index: i64,
+    reduction: &str,
+) -> PyResult<Tensor> {
+    Ok(input.cross_entropy(&target, ignore_index, self::reduction(reduction)?)?)
+}
+
+/// Add `rustorch.nn.functional`, importable by that name.
+fn add_functional(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    let functional = PyModule::new_bound(py, "rustorch.nn.functional")?;
+    functional.add_function(wrap_pyfunction!(py_mse_loss, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(py_cross_entropy, &functional)?)?;
+    let nn = PyModule::new_bound(py, "rustorch.nn")?;
+    nn.add("functional", &functional)?;
+    module.add("nn", &nn)?;
+    // `import rustorch.nn.functional` looks here before it searches for files.
+    let modules = py.import_bound("sys")?.getattr("modules")?;
+    modules.set_item("rustorch.nn", nn)?;
+    modules.set_item("rustorch.nn.functional", functional)
+}
+
 thread_local! {
     /// The settings to restore, one for every `no_grad` block this thread is in.
     static NO_GRAD_BLOCKS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
@@ -1196,5 +1254,5 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_where, module)?)?;
     module.add_function(wrap_pyfunction!(py_cat, module)?)?;
     module.add_function(wrap_pyfunction!(py_stack, module)?)?;
-    Ok(())
+    add_functional(module)
 }

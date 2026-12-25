@@ -1,4 +1,4 @@
-use rustorch::{no_grad, DType, Tensor, TensorIndex};
+use rustorch::{no_grad, DType, Reduction, Tensor, TensorIndex};
 
 fn leaf(values: &[f32], shape: &[usize]) -> Tensor {
     let mut tensor = Tensor::new(values.to_vec(), shape.to_vec()).unwrap();
@@ -107,6 +107,24 @@ fn selections_and_joins_send_gradients_to_the_chosen_input() {
     joined.backward_with(Some(&weights), false).unwrap();
     assert_eq!(grad(&x), [0.0, 12.0, 33.0]);
     assert_eq!(grad(&y), [10.0, 10.0, 0.0]);
+}
+
+#[test]
+fn losses_have_values_and_gradients() {
+    let x = leaf(&[0.0, 0.0, 5.0, 1.0], &[2, 2]);
+    let target = Tensor::from_vec(vec![1_i64, -100], vec![2]).unwrap();
+    let loss = x.cross_entropy(&target, -100, Reduction::Mean).unwrap();
+    assert!((loss.cpu_data().unwrap()[0] - 2.0_f32.ln()).abs() < 1e-6);
+    loss.backward().unwrap();
+    assert_eq!(grad(&x), [0.5, -0.5, 0.0, 0.0]);
+    let outside = Tensor::from_vec(vec![1_i64, 2], vec![2]).unwrap();
+    assert!(x.cross_entropy(&outside, -100, Reduction::Sum).is_err());
+    x.clear_grad();
+    let target = Tensor::zeros(vec![2, 2]).unwrap();
+    let loss = x.mse_loss(&target, Reduction::Mean).unwrap();
+    assert_eq!(loss.cpu_data().unwrap(), [6.5]);
+    loss.backward().unwrap();
+    assert_eq!(grad(&x), [0.0, 0.0, 2.5, 0.5]);
 }
 
 #[test]

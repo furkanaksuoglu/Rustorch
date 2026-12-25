@@ -77,18 +77,6 @@ fn layout(shape: &[usize]) -> Result<(usize, Vec<usize>), TensorError> {
     Ok((numel, strides))
 }
 
-fn matmul_rank_error(left: &Tensor, right: &Tensor) -> TensorError {
-    TensorError(format!(
-        "both arguments to matmul need to be at least 1D, but they are {}D and {}D",
-        left.ndim(),
-        right.ndim()
-    ))
-}
-
-fn matmul_batched_error() -> TensorError {
-    TensorError("matmul currently supports only 1-D and 2-D operands".to_string())
-}
-
 /// Wrap a possibly negative dim into `0..bound`, with PyTorch's out-of-range message.
 /// Zero-dimensional tensors use a bound of 1, accepting dim 0 and -1.
 fn wrap_dim(dim: isize, bound: usize) -> Result<usize, TensorError> {
@@ -1948,24 +1936,23 @@ impl Tensor {
         self.permute(&order)
     }
 
-    /// Matrix product of 1-D and 2-D CPU tensors of one dtype, following `torch.matmul`:
-    /// 1-D x 1-D is a dot product, and a 1-D operand is treated as a row (left)
-    /// or column (right) vector whose dimension is removed from the result.
+    /// Matrix product of CPU tensors of one dtype, following `torch.matmul`: the last two
+    /// dimensions are matrices, and the ones before them broadcast. A 1-D operand is treated as
+    /// a row (left) or column (right) whose dimension is removed from the result, so
+    /// 1-D x 1-D is a dot product.
     /// Int64 wraps; bool is rejected unless the product is empty, like PyTorch.
     pub fn matmul(&self, other: &Self) -> Result<Self, TensorError> {
         self.validate()?;
         other.validate()?;
-        let (m, k) = match self.shape[..] {
-            [k] => (1, k),
-            [m, k] => (m, k),
-            [] => return Err(matmul_rank_error(self, other)),
-            _ => return Err(matmul_batched_error()),
+        let (left_batch, m, k) = match self.shape[..] {
+            [ref batch @ .., m, k] => (batch, m, k),
+            [k] => (&[][..], 1, k),
+            [] => return Err(self.matmul_rank_error(other)),
         };
-        let (other_k, n) = match other.shape[..] {
-            [k] => (k, 1),
-            [k, n] => (k, n),
-            [] => return Err(matmul_rank_error(self, other)),
-            _ => return Err(matmul_batched_error()),
+        let (right_batch, other_k, n) = match other.shape[..] {
+            [ref batch @ .., k, n] => (batch, k, n),
+            [k] => (&[][..], k, 1),
+            [] => return Err(self.matmul_rank_error(other)),
         };
         if k != other_k {
             return Err(TensorError(format!(
@@ -1980,26 +1967,41 @@ impl Tensor {
                 other.dtype()
             )));
         }
+        let batch = broadcast_shape(left_batch, right_batch)?;
+        let mut shape = batch.clone();
+        if self.ndim() > 1 {
+            shape.push(m);
+        }
+        if other.ndim() > 1 {
+            shape.push(n);
+        }
+        let (len, strides) = layout(&shape)?;
         if self.dtype() == DType::Bool {
             if self.ndim() == 1 && other.ndim() == 1 {
                 return Err(TensorError("\"dot\" not implemented for 'Bool'".into()));
             }
-            if k > 0 && m * n > 0 {
+            if k > 0 && len > 0 {
                 return Err(TensorError(
                     "\"addmm_impl_cpu_\" not implemented for 'Bool'".into(),
                 ));
             }
         }
-        let mut shape = Vec::with_capacity(2);
-        if self.ndim() == 2 {
-            shape.push(m);
-        }
-        if other.ndim() == 2 {
-            shape.push(n);
-        }
-        let (_, strides) = layout(&shape)?;
+        let storage = if len == 0 || k == 0 {
+            Storage::zeros(Device::Cpu, len, self.dtype())?
+        } else {
+            // Where the matrices of each operand start in its dense values.
+            let starts = |tensor: &Self, own: &[usize]| {
+                let (_, strides) = layout(&tensor.shape)?;
+                let strides = broadcast_strides(own, &strides, batch.len());
+                axis_offsets(&batch.iter().copied().zip(strides).collect::<Vec<_>>())
+            };
+            let (left, right) = (starts(self, left_batch)?, starts(other, right_batch)?);
+            let mut starts = reserve(left.len())?;
+            starts.extend(left.into_iter().zip(right));
+            self.dense()?.matmul(&*other.dense()?, (m, k, n), &starts)?
+        };
         Self {
-            storage: self.dense()?.matmul(&*other.dense()?, m, k, n)?.into(),
+            storage: storage.into(),
             offset: 0,
             node: None,
             shape,
@@ -2008,6 +2010,14 @@ impl Tensor {
         .recorded(&[self, other], |_| {
             Ok(Rule::Matmul(autograd::saved(self, other)?))
         })
+    }
+
+    fn matmul_rank_error(&self, other: &Self) -> TensorError {
+        TensorError(format!(
+            "both arguments to matmul need to be at least 1D, but they are {}D and {}D",
+            self.ndim(),
+            other.ndim()
+        ))
     }
 
     pub fn __matmul__(&self, other: &Self) -> Result<Self, TensorError> {

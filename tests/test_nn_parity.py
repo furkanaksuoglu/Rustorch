@@ -68,7 +68,7 @@ def test_linear_starting_weights(request, size, bias, dtype):
 
 
 @pytest.mark.parametrize("bias", [True, False])
-@pytest.mark.parametrize("shape", [(3,), (5, 3), (0, 3)])
+@pytest.mark.parametrize("shape", [(3,), (5, 3), (0, 3), (2, 5, 3), (2, 2, 2, 3)])
 @pytest.mark.parametrize("result", ["value", "input", "weight"])
 def test_linear_forward(request, shape, bias, result):
     def run(lib):

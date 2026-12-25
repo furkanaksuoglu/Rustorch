@@ -2,7 +2,7 @@
 
 use crate::{DType, Tensor, TensorError};
 
-/// `input @ weight.t() + bias`, for an input of shape (in) or (batch, in).
+/// `input @ weight.t() + bias`, for an input of shape (..., in).
 pub fn linear(
     input: &Tensor,
     weight: &Tensor,

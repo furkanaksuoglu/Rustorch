@@ -1,4 +1,4 @@
-"""Official PyTorch 2.9.1 comparisons for 1-D and 2-D CPU float32 matmul.
+"""Official PyTorch 2.9.1 comparisons for CPU float32 matmul, and for batches of every dtype.
 
 PyTorch delegates float32 matmul to a platform BLAS whose blocking, FMA use and
 accumulation order differ between CPUs. Integer-valued inputs whose dot products
@@ -109,8 +109,39 @@ def test_matmul_invalid_shape(request, shape_a, shape_b):
              errors=({"RuntimeError"}, {"ValueError"}))
 
 
-def test_matmul_batched_is_explicitly_unsupported():
-    # PyTorch broadcasts batched matmul; Rustorch must refuse rather than guess.
-    assert torch.ones(2, 2, 3).matmul(torch.ones(3, 4)).shape == (2, 2, 4)
-    with pytest.raises(ValueError, match="only 1-D and 2-D"):
-        rustorch.Tensor.ones([2, 2, 3]).matmul(rustorch.Tensor.ones([3, 4]))
+# (shape_a, shape_b)
+BATCHES = [
+    ((2, 3, 4), (4, 5)), ((2, 3, 4), (4,)), ((4,), (2, 4, 5)), ((3, 4), (2, 4, 5)), ((2, 3, 4), (2, 4, 5)),
+    ((2, 1, 3, 4), (3, 4, 2)), ((1, 3, 4), (5, 4, 2)), ((2, 3, 5, 4), (2, 3, 4, 5)), ((2, 1, 1, 3, 4), (3, 1, 4, 2)),
+    ((0, 3, 4), (1, 4, 5)), ((2, 3, 0), (2, 0, 5)), ((2, 0, 4), (4, 5)), ((2, 3, 4), (4, 0)), ((2, 3, 0), (0,)),
+    ((2, 3, 4), (3, 4, 5)), ((0, 3, 4), (3, 4, 5)), ((2, 3, 4), (2, 3, 5)), ((2, 3, 4), ()), ((), (2, 3, 4)),
+]
+
+
+@pytest.mark.parametrize("dtype", ["bool", "int64", "float32", "float64"])
+@pytest.mark.parametrize("shape_a,shape_b", BATCHES, ids=str)
+def test_matmul_batches(request, shape_a, shape_b, dtype):
+    a, b = ints(shape_a, 30), ints(shape_b, 31)
+
+    def run(lib):
+        x, y = ((torch.tensor(values).reshape(shape) if lib is torch else rustorch.Tensor(values, list(shape)))
+                .to(getattr(torch, dtype) if lib is torch else dtype) for values, shape in ((a, shape_a), (b, shape_b)))
+        return x @ y
+
+    errors = None
+    try:
+        run(torch)
+    except RuntimeError as error:  # NotImplementedError, for bool, is a subclass.
+        errors = ({type(error).__name__}, {"ValueError"})
+    run_case(Case(test_id=request.node.nodeid, api_id=f"matmul.batch.{dtype}", dtype="float32" if errors else dtype),
+             {"shape_a": shape_a, "shape_b": shape_b, "a": a, "b": b}, lambda: run(torch), lambda: run(rustorch), errors=errors)
+
+
+def test_matmul_batches_of_views(request):
+    """Attention multiplies transposed views."""
+    def run(lib):
+        x = torch.tensor(ints((2, 4, 6), 32)) if lib is torch else rustorch.Tensor(ints((2, 4, 6), 32), [48])
+        x = x.reshape(2, 4, 3, 2).transpose(1, 2)
+        return x[1:] @ x.transpose(-2, -1)
+
+    run_case(Case(test_id=request.node.nodeid, api_id="matmul.batch.views"), {}, lambda: run(torch), lambda: run(rustorch))

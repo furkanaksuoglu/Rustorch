@@ -365,7 +365,30 @@ fn matmul_gradients(
     [left, right]: [Option<Tensor>; 2],
 ) -> Result<Vec<Option<Tensor>>, TensorError> {
     let (a, b) = (&edges[0].shape, &edges[1].shape);
-    let rows = if a.len() == 2 { a[0] } else { 1 };
+    if b.len() > 2 {
+        // One product for each matrix, summed over the dimensions that were broadcast.
+        let row = [&[1], &a[..]].concat();
+        let a_matrix = if a.len() == 1 { &row } else { a };
+        let mut shape = gradient.shape.clone();
+        if a.len() == 1 {
+            shape.insert(shape.len().saturating_sub(1), 1);
+        }
+        let gradient = with_shape(gradient, &shape)?;
+        let for_left = |right: Tensor| {
+            let result = gradient.matmul(&right.transpose(-1, -2)?)?;
+            with_shape(&sum_to(result, a_matrix)?, a)
+        };
+        let for_right = |left: Tensor| {
+            let left = with_shape(&left, a_matrix)?.transpose(-1, -2)?;
+            sum_to(left.matmul(&gradient)?, b)
+        };
+        return Ok(vec![
+            right.map(for_left).transpose()?,
+            left.map(for_right).transpose()?,
+        ]);
+    }
+    // With one matrix on the right, all matrices on the left act as a single tall one.
+    let rows = a[..a.len() - 1].iter().product();
     let columns = if b.len() == 2 { b[1] } else { 1 };
     let gradient = with_shape(gradient, &[rows, columns])?;
     let for_left = |right: Tensor| {

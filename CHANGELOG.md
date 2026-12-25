@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Batched matrix products
+
+- `matmul` and `@` accept tensors of 3 or more dimensions: the last two are matrices and the ones before them broadcast, as in PyTorch, also for gradients. `nn.Linear` accepts inputs of shape `(..., in_features)`.
+
 ## Unreleased — Python 3.14
 
 - Rustorch now installs on Python 3.14 and 3.15, with PyO3 0.30 instead of 0.22. Building the Python package needs Rust 1.85 or newer.

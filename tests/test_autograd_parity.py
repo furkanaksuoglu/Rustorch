@@ -52,6 +52,12 @@ CASES = {
     "matmul_vector": (lambda a, b: a @ b, (2, 3), (3,)), "vector_matmul": (lambda a, b: a @ b, (3,), (3, 2)),
     "matmul_column": (lambda a, b: a @ b, (3, 1), (1, 2)), "matmul_empty": (lambda a, b: a @ b, (2, 0), (0, 3)),
     "matmul_same": (lambda a, b: a @ a @ b, (3, 3), (3,)),
+    "matmul_batch": (lambda a, b: a @ b, (2, 3, 4), (2, 4, 2)), "matmul_batch_matrix": (lambda a, b: a @ b, (2, 3, 4), (4, 2)),
+    "matmul_batch_vector": (lambda a, b: (a @ b * (a @ b + 1)).sum(), (2, 3, 4), (4,)), "matmul_vector_batch": (lambda a, b: (a @ b * (a @ b + 1)).sum(), (4,), (2, 4, 3)),  # No -0.0.
+    "matmul_matrix_batch": (lambda a, b: a @ b, (3, 4), (2, 4, 2)), "matmul_batch_broadcast": (lambda a, b: a @ b, (2, 1, 3, 4), (3, 4, 2)),
+    "matmul_batch_one": (lambda a, b: a @ b, (1, 3, 4), (2, 4, 2)), "matmul_batch_empty": (lambda a, b: a @ b, (2, 3, 0), (2, 0, 2)),
+    "matmul_batch_views": (lambda a, b: a.transpose(-1, -2) @ b.transpose(-1, -2), (2, 4, 3), (2, 2, 4)),
+    "matmul_no_batch": (lambda a, b: a @ b, (0, 3, 4), (1, 4, 2)),
     "neg": (lambda a, b: -a * b, (2, 3), (3,)), "div": (lambda a, b: a / b, (2, 3), (2, 3)),
     "div_broadcast": (lambda a, b: a / (b.abs() + 0.5), (3, 1), (2, 1, 4)), "div_zero_dim": (lambda a, b: a / b, (2, 3), ()),
     "div_scalar": (lambda a, b: a / 3 - 3 / b, (2, 3), (2, 3)), "div_same": (lambda a, b: a / a + b / a, (3,), (3,)),

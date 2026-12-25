@@ -2,6 +2,50 @@
 
 A Rust-native deep learning framework targeting PyTorch's observable behavior across native CPU, Metal/MPS, CUDA and ROCm backends.
 
+## Getting started
+
+Rustorch is not on PyPI yet. Installing it from source needs Python 3.9 to 3.13 (newer versions
+do not work yet) and a [Rust toolchain](https://rustup.rs), on Windows with the MSVC C++ build
+tools. PyTorch is not needed.
+
+```sh
+git clone https://github.com/furkanaksuoglu/Rustorch.git
+cd Rustorch
+python3 -m venv .venv          # Windows: py -3.13 -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
+python -m pip install .
+python examples/classifier.py
+```
+
+Most names are the same as in PyTorch. Dtypes are strings, such as `"int64"`:
+
+```python
+import rustorch
+from rustorch import nn, optim
+from rustorch.nn import functional as F
+from rustorch.safetensors import load_file, save_file
+
+rustorch.manual_seed(0)
+points = rustorch.rand(1000, 2) * 2 - 1
+labels = (points.square().sum(dim=1) < 0.6).to("int64")  # Is the point inside a circle?
+
+model = nn.Sequential(nn.Linear(2, 32), nn.ReLU(), nn.Linear(32, 2))
+optimizer = optim.Adam(model.parameters(), lr=0.01)
+for step in range(300):
+    optimizer.zero_grad()
+    loss = F.cross_entropy(model(points), labels)
+    loss.backward()
+    optimizer.step()
+print(f"loss {loss:.3f}")
+
+save_file(model.state_dict(), "classifier.safetensors")
+model.load_state_dict(load_file("classifier.safetensors"))
+```
+
+[examples/classifier.py](examples/classifier.py) also measures the accuracy on new points. Rustorch
+is in early development and runs on the CPU only; the [changelog](CHANGELOG.md) lists what is
+missing and what differs from PyTorch.
+
 <!-- RUSTORCH-DASHBOARD:START -->
 ## Local engineering dashboard
 
@@ -29,9 +73,7 @@ The production implementation currently covers dense CPU tensors: bool/int64/flo
 
 Rustorch targets macOS, Linux and Windows. Native CPU code uses portable Rust.
 The Python bindings and official PyTorch oracle use Python 3.12 for development.
-The independent CI workflow defines CPU verification jobs for all three
-operating systems. The current verified development evidence comes from macOS
-arm64. Linux and Windows job execution remains pending remote CI.
+CI verifies the CPU implementation on all three operating systems.
 
 On macOS and Linux:
 

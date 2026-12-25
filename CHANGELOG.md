@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Example
+
+- Add `examples/classifier.py`, which trains a small classifier, saves it and loads it again, and a "Getting started" section in the README.
+
 ## Unreleased — Saving and loading weights
 
 - Add `save_file(tensors, filename)` and `load_file(filename)` in `rustorch.safetensors`, for example `save_file(model.state_dict(), "model.safetensors")`. The files are identical to those of the official `safetensors` package. In Rust, use `save_safetensors` and `load_safetensors`. There is still no runtime dependency.

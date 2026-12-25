@@ -12,3 +12,4 @@ ci-evidence/
 gpu-evidence/
 parity-ci.jsonl
 pytest-ci.xml
+*.safetensors

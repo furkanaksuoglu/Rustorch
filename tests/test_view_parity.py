@@ -112,6 +112,10 @@ OVERLAPS = {
     "transposed!": lambda x: assign(x.view(-1)[:9].view(3, 3), ALL, x.view(-1)[:9].view(3, 3).t()),
     "transposed_iadd!": lambda x: operator.iadd(x.view(-1)[:9].view(3, 3), x.view(-1)[:9].view(3, 3).t()),
     "same": lambda x: assign(x, ALL, x), "same_iadd": lambda x: operator.iadd(x, x),
+    # The value's size-1 strides decide whether both sides are the same view.
+    "size_one_same": lambda x: assign(x[0, 0, :2].view(1, 2, 1).unsqueeze(3), ALL, x[0, 0, :2].view(1, 2, 1).permute(1, 0, 2)),
+    "size_one_differs!": lambda x: assign(x[0, 0].view(2, 2, 1).permute(0, 2, 1), ALL,
+                                          x[0, 0].view(2, 2, 1).unsqueeze(3).permute(2, 0, 3, 1)),
     "separate": lambda x: assign(x, 0, x[1]), "separate_iadd": lambda x: operator.iadd(x[0], x[1]),
     "one_element": lambda x: assign(x, ALL, x[1, 1, 1]), "cloned": lambda x: assign(x.view(-1), slice(1, None), x.view(-1)[:-1].clone()),
 }

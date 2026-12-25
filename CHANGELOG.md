@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Embedding
+
+- Add `rustorch.nn.Embedding` and `nn.functional.embedding`, which look up a learned vector for each int64 position. The starting weights equal PyTorch's for the same `manual_seed`. In Rust, use `Embedding` and `embedding`.
+- Known differences: a position out of range raises a ValueError, where PyTorch raises an IndexError. Not supported yet: `padding_idx`, `max_norm`, `scale_grad_by_freq`, `norm_type`, `sparse` and `from_pretrained`.
+
 ## Unreleased — Positions and masks
 
 - Add `rustorch.arange`, `tril`, `triu`, `zeros` and `ones`, and the methods `tril`, `triu` and `masked_fill`, for example `scores.masked_fill(rustorch.tril(rustorch.ones(n, n)) == 0, float("-inf"))`. Gradients flow through `tril`, `triu` and `masked_fill`. In Rust, use `Tensor::arange`, `tril`, `triu`, `masked_fill` and `masked_fill_tensor`.

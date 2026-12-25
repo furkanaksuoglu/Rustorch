@@ -1,6 +1,6 @@
 //! Neural network layers.
 
-use crate::{DType, Tensor, TensorError};
+use crate::{DType, Tensor, TensorError, TensorIndex};
 
 /// `input @ weight.t() + bias`, for an input of shape (..., in).
 pub fn linear(
@@ -12,6 +12,66 @@ pub fn linear(
     match bias {
         Some(bias) => output.add(bias),
         None => Ok(output),
+    }
+}
+
+/// The rows of `weight` at the int64 positions in `input`, always as a copy. The result has the
+/// shape of `input` followed by the length of a row.
+pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError> {
+    let &[rows, _] = &weight.shape[..] else {
+        return Err(TensorError("'weight' must be 2-D".into()));
+    };
+    if input.dtype() != DType::Int64 {
+        return Err(TensorError(format!(
+            "embedding needs int64 positions, but got {}",
+            input.dtype()
+        )));
+    }
+    // Indexing itself would count negative positions from the end.
+    let positions = input.dense()?;
+    let positions = positions
+        .cpu_values::<i64>()
+        .ok_or_else(|| TensorError("internal error: cannot read the positions".into()))?;
+    if positions
+        .iter()
+        .any(|&position| position < 0 || position as usize >= rows)
+    {
+        return Err(TensorError("index out of range in self".into()));
+    }
+    let found = weight.index(&[TensorIndex::Tensor(input)])?;
+    // A zero-dimensional index gives a view of the weights.
+    Ok(if input.ndim() == 0 {
+        found.clone()
+    } else {
+        found
+    })
+}
+
+/// A learned vector for each of the positions 0, 1, ..., like `torch.nn.Embedding`.
+pub struct Embedding {
+    /// Shape (positions, length of a vector).
+    pub weight: Tensor,
+}
+
+impl Embedding {
+    /// Random weights from the generator of `manual_seed`, equal to PyTorch's for the same seed.
+    pub fn new(
+        num_embeddings: usize,
+        embedding_dim: usize,
+        dtype: DType,
+    ) -> Result<Self, TensorError> {
+        let mut weight = Tensor::randn(vec![num_embeddings, embedding_dim], dtype)?;
+        weight.set_requires_grad(true)?;
+        Ok(Self { weight })
+    }
+
+    pub fn forward(&self, input: &Tensor) -> Result<Tensor, TensorError> {
+        embedding(input, &self.weight)
+    }
+
+    /// The tensors to pass to an optimizer.
+    pub fn parameters(&self) -> Vec<&Tensor> {
+        vec![&self.weight]
     }
 }
 

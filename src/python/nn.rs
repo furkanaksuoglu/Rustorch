@@ -1,14 +1,14 @@
 //! `rustorch.nn`: `Parameter`, `Module`, `Sequential` and the layers.
 
-use super::type_name;
-use crate::{Embedding, Linear, Tensor};
+use super::{new_size, type_name};
+use crate::{Embedding, LayerNorm, Linear, Tensor};
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyRecursionError,
-    PyRuntimeError, PyTypeError,
+    PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple};
 use pyo3::{ffi, PyTraverseError, PyVisit};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -557,6 +557,74 @@ impl PyEmbedding {
     }
 }
 
+#[pyclass(name = "LayerNorm", module = "rustorch.nn", extends = Module)]
+pub(super) struct PyLayerNorm {
+    #[pyo3(get)]
+    normalized_shape: Py<PyTuple>,
+    #[pyo3(get)]
+    eps: f64,
+    #[pyo3(get)]
+    elementwise_affine: bool,
+}
+
+#[pymethods]
+impl PyLayerNorm {
+    /// `normalized_shape` is an int or a sequence of ints.
+    #[new]
+    #[pyo3(signature = (normalized_shape, eps = 1e-5, elementwise_affine = true, bias = true, *, dtype = "float32"))]
+    fn new(
+        normalized_shape: &Bound<'_, PyAny>,
+        eps: f64,
+        elementwise_affine: bool,
+        bias: bool,
+        dtype: &str,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let py = normalized_shape.py();
+        let shape = new_size(&PyTuple::new(py, [normalized_shape])?)?;
+        let layer = LayerNorm::new(
+            shape,
+            eps,
+            elementwise_affine,
+            elementwise_affine && bias,
+            dtype.parse()?,
+        )?;
+        let members = PyDict::new(py);
+        for (name, tensor) in [("weight", layer.weight), ("bias", layer.bias)] {
+            let tensor = tensor.map(|tensor| Bound::new(py, (Parameter, tensor)));
+            members.set_item(name, tensor.transpose()?)?;
+        }
+        let layer = Self {
+            normalized_shape: PyTuple::new(py, layer.normalized_shape)?.unbind(),
+            eps,
+            elementwise_affine,
+        };
+        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(layer))
+    }
+
+    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+        let (weight, bias) = (slf.getattr("weight")?, slf.getattr("bias")?);
+        let layer = slf.borrow();
+        py_layer_norm(
+            input,
+            layer.normalized_shape.extract(slf.py())?,
+            weight.extract()?,
+            bias.extract()?,
+            layer.eps,
+        )
+    }
+
+    fn extra_repr(&self, py: Python<'_>) -> PyResult<String> {
+        let shape = self.normalized_shape.bind(py).repr()?;
+        let eps = PyFloat::new(py, self.eps).repr()?;
+        let affine = if self.elementwise_affine {
+            "True"
+        } else {
+            "False"
+        };
+        Ok(format!("{shape}, eps={eps}, elementwise_affine={affine}"))
+    }
+}
+
 /// Runs its layers one after another.
 #[pyclass(module = "rustorch.nn", extends = Module, subclass)]
 pub(super) struct Sequential;
@@ -792,6 +860,75 @@ impl ReLU {
     fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
         Ok(input.relu()?)
     }
+}
+
+/// Whether `approximate` asks for the `tanh` formula of `gelu`.
+fn uses_tanh(approximate: &str) -> PyResult<bool> {
+    match approximate {
+        "none" => Ok(false),
+        "tanh" => Ok(true),
+        _ => Err(PyValueError::new_err(
+            "approximate argument must be either none or tanh.",
+        )),
+    }
+}
+
+#[pyclass(name = "GELU", module = "rustorch.nn", extends = Module)]
+pub(super) struct Gelu {
+    tanh: bool,
+}
+
+#[pymethods]
+impl Gelu {
+    #[new]
+    #[pyo3(signature = (approximate = "none"))]
+    fn new(py: Python<'_>, approximate: &str) -> PyResult<PyClassInitializer<Self>> {
+        let layer = Self {
+            tanh: uses_tanh(approximate)?,
+        };
+        Ok(PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(layer))
+    }
+
+    #[getter]
+    fn approximate(&self) -> &'static str {
+        if self.tanh {
+            "tanh"
+        } else {
+            "none"
+        }
+    }
+
+    fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+        Ok(input.gelu(self.tanh)?)
+    }
+
+    fn extra_repr(&self) -> String {
+        format!("approximate='{}'", self.approximate())
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "gelu", signature = (input, *, approximate = "none"))]
+pub(super) fn py_gelu(input: PyRef<'_, Tensor>, approximate: &str) -> PyResult<Tensor> {
+    Ok(input.gelu(uses_tanh(approximate)?)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "layer_norm", signature = (input, normalized_shape, weight = None, bias = None, eps = 1e-5))]
+pub(super) fn py_layer_norm(
+    input: PyRef<'_, Tensor>,
+    normalized_shape: Vec<usize>,
+    weight: Option<PyRef<'_, Tensor>>,
+    bias: Option<PyRef<'_, Tensor>>,
+    eps: f64,
+) -> PyResult<Tensor> {
+    Ok(crate::layer_norm(
+        &input,
+        &normalized_shape,
+        weight.as_deref(),
+        bias.as_deref(),
+        eps,
+    )?)
 }
 
 #[pyfunction]

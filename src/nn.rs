@@ -75,6 +75,110 @@ impl Embedding {
     }
 }
 
+/// Scale the last dimensions, which must be `normalized_shape`, to mean 0 and variance 1, then
+/// multiply by `weight` and add `bias`. `eps` is added to the variance.
+pub fn layer_norm(
+    input: &Tensor,
+    normalized_shape: &[usize],
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f64,
+) -> Result<Tensor, TensorError> {
+    input.require_float("LayerNormKernelImpl")?;
+    if normalized_shape.is_empty() {
+        return Err(TensorError(
+            "Expected normalized_shape to be at least 1-dimensional, but got []".into(),
+        ));
+    }
+    for (name, tensor) in [("weight", weight), ("bias", bias)] {
+        let Some(tensor) = tensor else { continue };
+        if tensor.shape != normalized_shape {
+            return Err(TensorError(format!(
+                "Expected {name} to be of same shape as normalized_shape, but got {name} of \
+                 shape {:?} and normalized_shape = {normalized_shape:?}",
+                tensor.shape
+            )));
+        }
+        if tensor.dtype() != input.dtype() {
+            return Err(TensorError(format!(
+                "layer_norm: the {name} is {}, but the input is {}",
+                tensor.dtype(),
+                input.dtype()
+            )));
+        }
+    }
+    if !input.shape.ends_with(normalized_shape) {
+        return Err(TensorError(format!(
+            "Given normalized_shape={normalized_shape:?}, expected input with these last \
+             dimensions, but got input of size {:?}",
+            input.shape
+        )));
+    }
+    // shortcut: up to ten steps with a new tensor each; write one kernel if this must be fast.
+    let dims: Vec<isize> = (1..=normalized_shape.len() as isize)
+        .map(|dim| -dim)
+        .collect();
+    let center = |tensor: &Tensor| tensor.sub(&tensor.mean_dims(&dims, true)?);
+    // Twice, because the first mean is rounded: equal numbers must become exactly 0.
+    let centered = center(&center(input)?)?;
+    let variance = centered.square()?.mean_dims(&dims, true)?;
+    let mut output = centered.div(&variance.add_scalar(eps)?.sqrt()?)?;
+    if let Some(weight) = weight {
+        output = output.mul(weight)?;
+    }
+    if let Some(bias) = bias {
+        output = output.add(bias)?;
+    }
+    Ok(output)
+}
+
+/// Normalizes the last dimensions of its input, like `torch.nn.LayerNorm`.
+pub struct LayerNorm {
+    pub normalized_shape: Vec<usize>,
+    pub eps: f64,
+    /// The shape `normalized_shape`, starting with ones.
+    pub weight: Option<Tensor>,
+    /// The shape `normalized_shape`, starting with zeros.
+    pub bias: Option<Tensor>,
+}
+
+impl LayerNorm {
+    pub fn new(
+        normalized_shape: Vec<usize>,
+        eps: f64,
+        weight: bool,
+        bias: bool,
+        dtype: DType,
+    ) -> Result<Self, TensorError> {
+        let parameter = |create: fn(Vec<usize>, DType) -> Result<Tensor, TensorError>| {
+            let mut tensor = create(normalized_shape.clone(), dtype)?;
+            tensor.set_requires_grad(true)?;
+            Ok(tensor)
+        };
+        Ok(Self {
+            weight: weight.then(|| parameter(Tensor::ones_dtype)).transpose()?,
+            bias: bias.then(|| parameter(Tensor::zeros_dtype)).transpose()?,
+            normalized_shape,
+            eps,
+        })
+    }
+
+    pub fn forward(&self, input: &Tensor) -> Result<Tensor, TensorError> {
+        layer_norm(
+            input,
+            &self.normalized_shape,
+            self.weight.as_ref(),
+            self.bias.as_ref(),
+            self.eps,
+        )
+    }
+
+    /// The tensors to pass to an optimizer.
+    pub fn parameters(&self) -> Vec<&Tensor> {
+        self.weight.iter().chain(&self.bias).collect()
+    }
+}
+
 /// A fully connected layer, like `torch.nn.Linear`.
 pub struct Linear {
     /// Shape (out, in).

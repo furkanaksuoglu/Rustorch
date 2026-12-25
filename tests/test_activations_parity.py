@@ -1,7 +1,7 @@
-"""Official PyTorch 2.9.1 comparisons for relu, sigmoid, tanh, softmax and log_softmax.
+"""Official PyTorch 2.9.1 comparisons for relu, sigmoid, tanh, erf, softmax and log_softmax.
 
 relu is compared exactly, except for -0.0: in float32, PyTorch 2.9.1 keeps or drops its sign depending on the
-tensor's length and the element's position, while Rustorch always keeps it. The others use exp, log or tanh, which PyTorch computes with its own
+tensor's length and the element's position, while Rustorch always keeps it. The others use exp, log, tanh or erf, which PyTorch computes with its own
 vectorized library, so they are compared with a tolerance; NaN and infinities must match.
 """
 
@@ -16,7 +16,7 @@ from test_where_clamp_math_parity import DTYPES, SPECIAL, check
 from scripts.differential import SEED
 
 INF, NAN = float("inf"), float("nan")
-ELEMENTWISE = ["relu", "sigmoid", "tanh"]
+ELEMENTWISE = ["relu", "sigmoid", "tanh", "erf"]
 FLOATS = ["float32", "float64"]
 LAYOUTS = {
     "one_dim": ((5,), lambda x: x, 0), "first": ((3, 4), lambda x: x, 0), "last": ((3, 4), lambda x: x, -1),
@@ -34,6 +34,8 @@ SOFTMAX_VALUES = {
 def limits(function, dtype):
     if function == "relu":
         return {"atol": 0.0, "rtol": 0.0}
+    if function == "erf" and dtype == "float32":
+        return {"atol": 1e-6, "rtol": 1e-6}  # PyTorch's own error is up to 5e-7.
     step = 2.0**-52 if dtype == "float64" else 2.0**-23
     return {"atol": 4 * step, "rtol": 8 * step}
 
@@ -69,7 +71,7 @@ def test_random_values(request, function, dtype):
     data = [value * 3 for value in values(1_000)]
     compare(request, f"{function}.random.{dtype}", {"data_seed": SEED + 41},
             lambda lib: getattr(make(lib, data, (len(data),), dtype, False), function)(), dtype,
-            {**limits(function, dtype), "atol": 0.0})
+            limits(function, dtype) if function == "erf" else {**limits(function, dtype), "atol": 0.0})
 
 
 @pytest.mark.parametrize("function", ELEMENTWISE)

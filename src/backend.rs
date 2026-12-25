@@ -378,6 +378,7 @@ pub(super) enum UnaryOp {
     Relu,
     Sigmoid,
     Tanh,
+    Erf,
 }
 
 /// Elementwise arithmetic with PyTorch CPU semantics for one element type.
@@ -406,6 +407,7 @@ pub(super) trait Arith: Element + PartialOrd {
     fn ln(self) -> Self;
     fn sqrt(self) -> Self;
     fn tanh(self) -> Self;
+    fn erf(self) -> Self;
 }
 
 /// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
@@ -462,6 +464,9 @@ impl Arith for bool {
     }
     fn tanh(self) -> Self {
         unreachable!("tanh converts integer and bool input to float32")
+    }
+    fn erf(self) -> Self {
+        unreachable!("erf converts integer and bool input to float32")
     }
 }
 
@@ -520,10 +525,19 @@ impl Arith for i64 {
     fn tanh(self) -> Self {
         unreachable!("tanh converts integer and bool input to float32")
     }
+    fn erf(self) -> Self {
+        unreachable!("erf converts integer and bool input to float32")
+    }
+}
+
+// The C math library, which `std` links too; its own `erf` is not stable yet.
+extern "C" {
+    fn erf(x: f64) -> f64;
+    fn erff(x: f32) -> f32;
 }
 
 macro_rules! float_arith {
-    ($($type:ty),*) => {$(
+    ($($type:ty, $erf:ident);*) => {$(
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -601,11 +615,15 @@ macro_rules! float_arith {
             fn tanh(self) -> Self {
                 <$type>::tanh(self)
             }
+            fn erf(self) -> Self {
+                // SAFETY: this C function takes and returns plain numbers.
+                unsafe { $erf(self) }
+            }
         }
     )*};
 }
 
-float_arith!(f32, f64);
+float_arith!(f32, erff; f64, erf);
 
 /// Whole-tensor reductions producing one value of the input dtype.
 #[derive(Clone, Copy, Debug)]
@@ -772,6 +790,7 @@ fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, Ten
         UnaryOp::Relu => convert(input, |x| if x < T::ZERO { T::ZERO } else { x }),
         UnaryOp::Sigmoid => convert(input, |x| T::ONE.div(T::ONE.add(x.neg().exp()))),
         UnaryOp::Tanh => convert(input, T::tanh),
+        UnaryOp::Erf => convert(input, T::erf),
     }
 }
 

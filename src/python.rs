@@ -946,6 +946,11 @@ impl Tensor {
         self.relu()
     }
 
+    #[pyo3(name = "erf")]
+    fn py_erf(&self) -> Result<Self, TensorError> {
+        self.erf()
+    }
+
     #[pyo3(name = "sigmoid")]
     fn py_sigmoid(&self) -> Result<Self, TensorError> {
         self.sigmoid()
@@ -1688,11 +1693,15 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     functional.add_function(wrap_pyfunction!(py_cross_entropy, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_linear, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_embedding, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_gelu, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_layer_norm, &functional)?)?;
     let nn = PyModule::new(py, "rustorch.nn")?;
     nn.add_class::<nn::Parameter>()?;
     nn.add_class::<nn::Module>()?;
     nn.add_class::<nn::PyLinear>()?;
     nn.add_class::<nn::PyEmbedding>()?;
+    nn.add_class::<nn::PyLayerNorm>()?;
+    nn.add_class::<nn::Gelu>()?;
     nn.add_class::<nn::Sequential>()?;
     nn.add_class::<nn::ReLU>()?;
     nn.add_class::<nn::Sigmoid>()?;

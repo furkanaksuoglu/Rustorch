@@ -8,6 +8,7 @@ use crate::backend::UnaryOp;
 use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex};
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::f64::consts::FRAC_2_SQRT_PI;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -324,6 +325,12 @@ fn unary_gradient(
         ),
         UnaryOp::Sigmoid => gradient.mul(&one_minus(saved)?)?.mul(saved),
         UnaryOp::Tanh => gradient.mul(&one_minus(&saved.mul(saved)?)?),
+        UnaryOp::Erf => saved
+            .square()?
+            .neg()?
+            .exp()?
+            .mul_scalar(FRAC_2_SQRT_PI)?
+            .mul(gradient),
         UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
             "internal error: this operation saves no value".into(),
         )),

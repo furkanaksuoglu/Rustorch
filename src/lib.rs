@@ -22,6 +22,7 @@ mod losses;
 mod nn;
 mod optim;
 mod random;
+mod safetensors;
 pub use autograd::no_grad;
 use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
@@ -30,6 +31,7 @@ pub use losses::Reduction;
 pub use nn::{linear, Linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
+pub use safetensors::{load_safetensors, save_safetensors};
 
 #[cfg(feature = "python")]
 mod python;

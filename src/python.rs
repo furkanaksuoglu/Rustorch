@@ -12,8 +12,11 @@ use pyo3::exceptions::{
     PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError, PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PySlice, PyTuple};
+use pyo3::types::{
+    PyBool, PyDict, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PyMapping, PySlice, PyTuple,
+};
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 mod nn;
 
@@ -1541,7 +1544,53 @@ fn parameters(params: &Bound<'_, PyAny>) -> PyResult<Vec<Py<Tensor>>> {
     Ok(parameters)
 }
 
-/// Add `rustorch.nn`, `rustorch.nn.functional` and `rustorch.optim`, importable by those names.
+/// Wrong files and tensors are a ValueError; other errors keep their type, such as
+/// FileNotFoundError.
+fn file_error(error: std::io::Error) -> PyErr {
+    match error.kind() {
+        // Only our own errors: Windows also reports a folder as InvalidInput.
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            if error.raw_os_error().is_none() =>
+        {
+            PyValueError::new_err(error.to_string())
+        }
+        _ => error.into(),
+    }
+}
+
+#[pyfunction]
+fn save_file(tensors: &Bound<'_, PyMapping>, filename: PathBuf) -> PyResult<()> {
+    let mut found: Vec<(String, PyRef<'_, Tensor>)> = Vec::new();
+    for item in tensors.items()?.iter()? {
+        found.push(item?.extract()?);
+    }
+    let named: Vec<_> = found
+        .iter()
+        .map(|(name, t)| (name.as_str(), &**t))
+        .collect();
+    crate::save_safetensors(filename, &named).map_err(file_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (filename, device = "cpu"))]
+fn load_file<'py>(
+    py: Python<'py>,
+    filename: PathBuf,
+    device: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    if device != "cpu" {
+        return Err(PyValueError::new_err(format!(
+            "device \"{device}\" is not supported, only \"cpu\""
+        )));
+    }
+    let tensors = PyDict::new_bound(py);
+    for (name, tensor) in crate::load_safetensors(filename).map_err(file_error)? {
+        tensors.set_item(name, Bound::new(py, tensor)?)?;
+    }
+    Ok(tensors)
+}
+
+/// Add the submodules, importable by their names.
 fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     let functional = PyModule::new_bound(py, "rustorch.nn.functional")?;
@@ -1570,6 +1619,11 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let modules = py.import_bound("sys")?.getattr("modules")?;
     modules.set_item("rustorch.nn", nn)?;
     modules.set_item("rustorch.nn.functional", functional)?;
+    let safetensors = PyModule::new_bound(py, "rustorch.safetensors")?;
+    safetensors.add_function(wrap_pyfunction!(save_file, &safetensors)?)?;
+    safetensors.add_function(wrap_pyfunction!(load_file, &safetensors)?)?;
+    module.add("safetensors", &safetensors)?;
+    modules.set_item("rustorch.safetensors", safetensors)?;
     modules.set_item("rustorch.optim", optim)
 }
 

@@ -295,7 +295,19 @@ def list_index_retained(library):
     return x.grad
 
 
+def run_twice(function):
+    def run(library):
+        x = leaf(library)
+        y = function(library, x).sum()
+        y.backward()
+        y.backward()
+        return x.grad
+    return run
+
+
 BEHAVIOR = {
+    "maximum_twice!": run_twice(lambda lib, x: x.maximum(x.detach())), "clamp_twice!": run_twice(lambda lib, x: x.clamp(min=0)),
+    "where_twice!": run_twice(lambda lib, x: lib.where(x > 0, x, 0.0)), "cat_twice": run_twice(lambda lib, x: lib.cat([x, x])),
     "view_twice": view_twice, "list_index_twice!": list_index_twice, "list_index_retained": list_index_retained,
     "accumulate": accumulate, "shared_grad": shared_grad, "separate_grads": separate_grads, "reset": reset,
     "zero_in_place": zero_in_place, "retain": retain, "twice!": twice, "twice_without_saved_values": twice_without_saved_values,
@@ -335,11 +347,29 @@ VIEWS = {
     "list_of_view": lambda x: x.transpose(0, 2)[[3, 0, 3], 1:], "view_of_list": lambda x: x[[1, 1]].transpose(0, 1)[2],
 }
 
+NAN = float("nan")
+A = [1.0, 2.0, 3.0, NAN, 1.0, -0.0, 5.0, float("inf"), -1.0, 1.0, 3.0, 1.0]
+B = [1.0, 3.0, 2.0, 1.0, NAN, 0.0, 5.0, float("inf"), 0.0, 2.0, 2.0, 1.0]
+C = [2.0, 3.5, 2.5, 2.0, 2.0, 0.0, 1.0, 1.0, NAN, 1.0, 1.0, 1.0]
+
+# Functions of the library and three (3, 4) tensors made from A, B and C, with ties, NaN and crossed bounds.
+SELECTIONS = {
+    "maximum": lambda lib, a, b, c: lib.where(c > 1, a.maximum(b), c), "minimum": lambda lib, a, b, c: a.minimum(b) + c,
+    "maximum_same": lambda lib, a, b, c: a.maximum(a) + b + c, "maximum_broadcast": lambda lib, a, b, c: a.maximum(b[1]) + b.minimum(c[:, :1]),
+    "clamp": lambda lib, a, b, c: a.clamp(b, c), "clamp_min": lambda lib, a, b, c: a.clamp(b, None) + c, "clamp_max": lambda lib, a, b, c: a.clamp(None, c) + b,
+    "clamp_broadcast": lambda lib, a, b, c: a.clamp(b[0], c[:, 1:2]), "relu": lambda lib, a, b, c: a.clamp(min=0) + b.clamp(max=2) + c.clamp(1, 2.0),
+    "clamp_nan": lambda lib, a, b, c: a.clamp(min=NAN) + b.clamp(NAN, 2) + c.clamp(max=NAN), "clamp_crossed": lambda lib, a, b, c: a.clamp(3, 1) + b + c,
+    "where": lambda lib, a, b, c: lib.where(a > b, b, c) + a, "where_number": lambda lib, a, b, c: lib.where(a > 1, b, 0.0) + lib.where(b > 1, 1.0, c) + a,
+    "where_broadcast": lambda lib, a, b, c: lib.where(a[:, :1] > 0, b[0], c) + a,
+    "cat": lambda lib, a, b, c: lib.cat([a, b[:1], c, a]), "cat_dim": lambda lib, a, b, c: lib.cat([a, b[:, 1:3], c[:, :0], c], -1),
+    "stack": lambda lib, a, b, c: lib.stack([a, b, c, b]), "stack_last": lambda lib, a, b, c: lib.stack([a, b, c], -1),
+    "stack_zero_dim": lambda lib, a, b, c: lib.stack([a[0, 0], b[1, 1], c[2, 2]]),
+    "stack_empty": lambda lib, a, b, c: lib.stack([a[0, :0], b[0, :0], c[0, :0]], 1),
+    "cat_skips_empty": lambda lib, a, b, c: lib.cat([a, b[0, :0], c]),
+}
+
 UNSUPPORTED = {
-    "maximum": lambda x: x.maximum(x),
-    "minimum": lambda x: x.minimum(x), "clamp": lambda x: x.clamp(0, 1), "clamp_tensor": lambda x: x.clamp(x.detach(), None),
     "prod": lambda x: x.prod(), "amax": lambda x: x.amax(), "amin": lambda x: x.amin(0),
-    "where": lambda x: rustorch.where(x > 0, x, 0.0), "cat": lambda x: rustorch.cat([x, x]), "stack": lambda x: rustorch.stack([x, x]),
     "assign_value": lambda x: rustorch.Tensor.zeros([3, 2]).__setitem__(slice(None), x),
     "in_place_value": lambda x: rustorch.Tensor.zeros([3, 2]).__iadd__(x), "in_place_result": lambda x: (x * 1).__iadd__(1),
     "in_place_row": lambda x: x[0].__iadd__(1), "assign_result": lambda x: (x * 1).__setitem__(0, 1.0),
@@ -396,6 +426,16 @@ def test_failed_backward_changes_no_gradient():
     assert y.grad is None and x.grad.data == [2.0, -4.0, 1.0]
 
 
+def test_clamp_with_bounds_of_different_shapes():
+    # PyTorch 2.9.1 raises here: "output with shape [] doesn't match the broadcast shape [3]".
+    x, low = make(rustorch, [-1.0], ()), make(rustorch, [0.0], ())
+    high = make(rustorch, [2.0, 0.5, -2.0], (3,))
+    out = x.clamp(low, high)
+    assert out.data == [0.0, 0.0, -2.0]
+    out.sum().backward()
+    assert (x.grad.data, low.grad.data, high.grad.data) == ([0.0], [2.0], [0.0, 0.0, 1.0])
+
+
 def test_no_grad_object_shared_by_threads():
     shared, x = rustorch.no_grad(), leaf(rustorch)
     shared.__enter__()
@@ -420,6 +460,44 @@ def test_wrong_operand_types_are_reported_first():
     x = leaf(rustorch)
     with pytest.raises(TypeError):
         x += "a"
+
+
+@pytest.mark.parametrize("leaf", range(3))
+@pytest.mark.parametrize("dtypes", ["float32", "float64", "mixed"])
+@pytest.mark.parametrize("name", SELECTIONS)
+def test_selection_gradients(request, name, dtypes, leaf):
+    kinds = ["float32", "float64", "float32"] if dtypes == "mixed" else [dtypes] * 3
+
+    def run(library):
+        leaves = [make(library, values, (3, 4), kind) for values, kind in zip((A, B, C), kinds)]
+        out = SELECTIONS[name](library, *leaves)
+        out.backward(make(library, numbers(out.shape, 5), out.shape, str(out.dtype).removeprefix("torch."), False))
+        return leaves[leaf].grad
+
+    compare(request, f"backward.{name}", {"leaf": leaf, "dtypes": kinds}, lambda: run(torch), lambda: run(rustorch))
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_neural_network_training(request, index):
+    """A two-layer ReLU network gets the same weights as PyTorch after 100 steps."""
+    def run(library):
+        x = make(library, numbers((8, 3), 2), (8, 3), "float64", False)
+        y = (x[:, :1] * x[:, 1:2] - x[:, 2:]).clamp(max=1)
+        w1, b1 = make(library, numbers((3, 6), 4), (3, 6), "float64"), make(library, numbers((6,), 1), (6,), "float64")
+        w2, b2 = make(library, numbers((6, 1), 3), (6, 1), "float64"), make(library, [0.0], (1,), "float64")
+        parameters, losses = [w1, b1, w2, b2], []
+        for _ in range(100):
+            loss = ((x @ w1 + b1).clamp(min=0) @ w2 + b2 - y).square().mean()
+            loss.backward()
+            losses.append(loss.detach())
+            with library.no_grad():
+                for parameter in parameters:
+                    parameter -= parameter.grad * 0.05
+                    parameter.grad = None
+        assert (losses[-1] < losses[0] * 0.1), "training must reduce the loss"
+        return parameters[index].detach()
+
+    compare(request, "autograd.network", {"parameter": index}, lambda: run(torch), lambda: run(rustorch), atol=1e-9, rtol=1e-9)
 
 
 @pytest.mark.parametrize("name", VIEWS)

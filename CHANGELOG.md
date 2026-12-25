@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Autograd for where, clamp, maximum, minimum, cat and stack
+
+- Add gradients for `where`, `clamp` with number or tensor bounds, `maximum`, `minimum`, `cat` and `stack`, with PyTorch's rules for ties, NaN and crossed bounds. `t.clamp(min=0)` can be used as ReLU (its gradient at exactly 0 is 1, unlike `torch.relu`, which gives 0), so small neural networks can be trained; a test trains one for 100 steps and compares every weight with PyTorch.
+- Known difference: `backward` through `clamp` works for tensor bounds of different shapes, where PyTorch 2.9.1 can raise a shape error.
+- Assignment, in-place operators, `prod`, `amax` and `amin` still raise an error on tensors that require gradients.
+
 ## Unreleased — Autograd for views and indexing
 
 - Add gradients for `reshape`, `view`, `flatten`, `squeeze`, `unsqueeze`, `transpose`, `permute`, `t()`, `.T`, `contiguous` and every kind of indexing, including lists, index tensors and masks. An element that is selected several times gets the sum of its gradients. Looping over a tensor that requires gradients works.

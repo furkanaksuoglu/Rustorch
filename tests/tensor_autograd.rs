@@ -97,9 +97,22 @@ fn views_and_indexing_have_gradients() {
 }
 
 #[test]
+fn selections_and_joins_send_gradients_to_the_chosen_input() {
+    let x = leaf(&[-1.0, 0.0, 2.0], &[3]);
+    let y = leaf(&[1.0, 0.0, 1.0], &[3]);
+    let relu = x.clamp_scalar(Some(0.0.into()), None).unwrap();
+    let largest = x.maximum(&y).unwrap();
+    let joined = Tensor::cat(&[&relu, &largest], 0).unwrap();
+    let weights = Tensor::new(vec![1.0, 2.0, 3.0, 10.0, 20.0, 30.0], vec![6]).unwrap();
+    joined.backward_with(Some(&weights), false).unwrap();
+    assert_eq!(grad(&x), [0.0, 12.0, 33.0]);
+    assert_eq!(grad(&y), [10.0, 10.0, 0.0]);
+}
+
+#[test]
 fn operations_without_a_rule_are_errors() {
     let x = leaf(&[1.0, 2.0], &[2, 1]);
-    for result in [x.prod(), x.maximum(&x), x.amax()] {
+    for result in [x.prod(), x.amax(), x.amin()] {
         assert!(result.unwrap_err().to_string().contains("gradients yet"));
     }
 }
@@ -127,5 +140,15 @@ fn a_changed_view_shape_is_an_error_in_backward() {
     let mut view = x.index(&first).unwrap().index(&first).unwrap();
     view.shape = vec![5];
     assert!(view.sum().unwrap().backward().is_err());
+    assert!(x.grad().is_none());
+}
+
+#[test]
+fn a_changed_result_rank_is_an_error_in_backward() {
+    let x = leaf(&[1.0, 2.0], &[1, 2]);
+    let mut double = x.add(&x).unwrap();
+    double.shape = vec![2];
+    double.strides = vec![1];
+    assert!(double.sum().unwrap().backward().is_err());
     assert!(x.grad().is_none());
 }

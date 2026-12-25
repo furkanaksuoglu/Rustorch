@@ -5,12 +5,18 @@
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
 use crate::backend::UnaryOp;
-use crate::{Comparison, DType, IndexTarget, Tensor, TensorError};
+use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+const ALL: TensorIndex<'static> = TensorIndex::Slice {
+    start: None,
+    stop: None,
+    step: 1,
+};
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -63,9 +69,28 @@ pub(crate) enum Rule {
     Slice(usize, Vec<usize>),
     /// Index tensors: the position of each result element in a contiguous input.
     Elements(Mutex<Option<Arc<Vec<usize>>>>),
+    /// `where`, `clamp`, `maximum` and `minimum`: each result element comes from one input.
+    Select(Mutex<Option<Selection>>),
+    /// `cat`, or `stack` if `dim` is new.
+    Join {
+        dim: usize,
+        new_dim: bool,
+    },
+}
+
+/// Where each input receives the gradient of the result.
+pub(crate) struct Selection {
+    /// One bool mask per input; None for all false.
+    masks: Vec<Option<Tensor>>,
+    /// Where two inputs were equal, so that each gets half of the gradient.
+    ties: Option<Tensor>,
 }
 
 impl Rule {
+    pub(crate) fn select(masks: Vec<Option<Tensor>>, ties: Option<Tensor>) -> Self {
+        Self::Select(Mutex::new(Some(Selection { masks, ties })))
+    }
+
     pub(crate) fn elements(offsets: Vec<usize>) -> Self {
         Self::Elements(Mutex::new(Some(Arc::new(offsets))))
     }
@@ -167,6 +192,57 @@ pub(crate) fn save(tensor: &Tensor) -> Result<Saved, TensorError> {
     Ok(Mutex::new(Some([Some(tensor.snapshot()?), None])))
 }
 
+/// Where every given condition holds; None if none is given.
+pub(crate) fn both(
+    first: Option<Result<Tensor, TensorError>>,
+    second: Option<Result<Tensor, TensorError>>,
+) -> Result<Option<Tensor>, TensorError> {
+    match (first.transpose()?, second.transpose()?) {
+        (Some(first), Some(second)) => first.bitwise_and(&second).map(Some),
+        (first, second) => Ok(first.or(second)),
+    }
+}
+
+/// `maximum` (`loses` is Lt) or `minimum` (Gt). As in PyTorch, both inputs get the whole
+/// gradient where either is NaN.
+pub(crate) fn extremum_rule(
+    left: &Tensor,
+    right: &Tensor,
+    loses: Comparison,
+) -> Result<Rule, TensorError> {
+    let keeps = |a: &Tensor, b: &Tensor| a.compare(b, loses)?.bitwise_not().map(Some);
+    Ok(Rule::select(
+        vec![keeps(left, right)?, keeps(right, left)?],
+        Some(left.compare(right, Comparison::Eq)?),
+    ))
+}
+
+/// `clamp` with tensor bounds: the masks of the input, then of the bounds that are given.
+pub(crate) fn clamp_rule(
+    input: &Tensor,
+    min: Option<&Tensor>,
+    max: Option<&Tensor>,
+) -> Result<Rule, TensorError> {
+    let mut masks = vec![both(
+        min.map(|min| input.compare(min, Comparison::Ge)),
+        max.map(|max| input.compare(max, Comparison::Le)),
+    )?];
+    if let Some(min) = min {
+        masks.push(both(
+            Some(input.compare(min, Comparison::Lt)),
+            max.map(|max| min.compare(max, Comparison::Lt)),
+        )?);
+    }
+    if let Some(max) = max {
+        let above = input.compare(max, Comparison::Gt)?;
+        masks.push(Some(match min {
+            Some(min) => above.bitwise_or(&max.compare(min, Comparison::Lt)?)?,
+            None => above,
+        }));
+    }
+    Ok(Rule::select(masks, None))
+}
+
 /// -1, 0 or 1 for each element; 0 for NaN, as PyTorch uses for `abs`.
 fn sign(tensor: &Tensor) -> Result<Tensor, TensorError> {
     let is = |comparison| tensor.compare_scalar(0.0, comparison)?.to(tensor.dtype());
@@ -201,7 +277,13 @@ fn sum_to(gradient: Tensor, shape: &[usize]) -> Result<Tensor, TensorError> {
     if gradient.shape == shape {
         return Ok(gradient);
     }
-    let added = gradient.ndim() - shape.len();
+    // Only a caller that changed the public `shape` of a result can get this error.
+    let added = gradient.ndim().checked_sub(shape.len()).ok_or_else(|| {
+        TensorError(format!(
+            "a gradient of shape {:?} does not fit an input of shape {shape:?}",
+            gradient.shape
+        ))
+    })?;
     let dims: Vec<isize> = (0..gradient.ndim())
         .filter(|&dim| dim < added || (shape[dim - added] == 1 && gradient.shape[dim] != 1))
         .map(|dim| dim as isize)
@@ -337,6 +419,55 @@ impl Node {
                     .storage
                     .write(|output| output.scatter_add(&offsets, &values))?;
                 vec![Some(result)]
+            }
+            Rule::Select(selection) => {
+                let Selection { masks, ties } =
+                    take_saved(selection, retain_graph, |selection| Selection {
+                        masks: selection
+                            .masks
+                            .iter()
+                            .map(|mask| mask.as_ref().map(Tensor::alias))
+                            .collect(),
+                        ties: selection.ties.as_ref().map(Tensor::alias),
+                    })?;
+                let gradient = match ties {
+                    Some(ties) => Tensor::where_cond(&ties, &gradient.div_scalar(2.0)?, &gradient)?,
+                    None => gradient,
+                };
+                let zero = Tensor::zeros_dtype(Vec::new(), gradient.dtype())?;
+                masks
+                    .into_iter()
+                    .zip(&self.inputs)
+                    .map(|(mask, edge)| {
+                        mask.filter(|_| edge.node.is_some())
+                            .map(|mask| Tensor::where_cond(&mask, &gradient, &zero))
+                            .transpose()
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+            Rule::Join { dim, new_dim } => {
+                let mut start = 0;
+                let mut gradients = Vec::with_capacity(self.inputs.len());
+                for input in &self.inputs {
+                    // `cat` skips tensors of shape [0], whatever the shape of the others.
+                    let size = match (new_dim, &input.shape[..]) {
+                        (true, _) => 1,
+                        (false, [0]) => 0,
+                        (false, shape) => shape[*dim],
+                    };
+                    let mut index = vec![ALL; *dim];
+                    index.push(TensorIndex::Slice {
+                        start: Some(start),
+                        stop: Some(start + size as isize),
+                        step: 1,
+                    });
+                    start += size as isize;
+                    gradients.push(match input.node {
+                        Some(_) => Some(with_shape(&gradient.index(&index)?, &input.shape)?),
+                        None => None,
+                    });
+                }
+                gradients
             }
             Rule::Neg => vec![Some(gradient.neg()?)],
             Rule::Unary(operation, saved) => {

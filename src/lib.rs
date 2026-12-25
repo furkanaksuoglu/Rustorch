@@ -2157,6 +2157,26 @@ impl Tensor {
         self.binary_scalar(scalar.into(), BinaryOp::BitXor, false)
     }
 
+    /// The value of a tensor with exactly one element. float32 values are widened to f64.
+    pub fn item(&self) -> Result<Scalar, TensorError> {
+        if self.numel() != 1 {
+            return Err(TensorError(format!(
+                "a Tensor with {} elements cannot be converted to Scalar",
+                self.numel()
+            )));
+        }
+        let dense = self.dense()?;
+        let value = match self.dtype() {
+            DType::Bool => dense.cpu_values::<bool>().map(|v| Scalar::Bool(v[0])),
+            DType::Int64 => dense.cpu_values::<i64>().map(|v| Scalar::Int(v[0])),
+            DType::Float32 => dense
+                .cpu_values::<f32>()
+                .map(|v| Scalar::Float(v[0].into())),
+            DType::Float64 => dense.cpu_values::<f64>().map(|v| Scalar::Float(v[0])),
+        };
+        value.ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))
+    }
+
     /// The truth value of a one-element tensor, like Python's `bool(tensor)`.
     pub fn is_truthy(&self) -> Result<bool, TensorError> {
         match self.numel() {

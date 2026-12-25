@@ -8,7 +8,9 @@ use crate::{
     TensorError, TensorIndex,
 };
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyUserWarning, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError, PyUserWarning, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PySlice, PyTuple};
 use std::cell::RefCell;
@@ -37,6 +39,20 @@ fn int_dim(value: &Bound<'_, PyAny>) -> PyResult<isize> {
         )));
     }
     value.extract()
+}
+
+/// An optimizer setting. Tensors are rejected, although they convert to a float: PyTorch
+/// follows later changes to such a tensor, and a copied value would not.
+fn setting(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if value.is_instance_of::<Tensor>() {
+        return Err(PyTypeError::new_err("must be real number, not Tensor"));
+    }
+    value.extract()
+}
+
+fn two_settings(values: &Bound<'_, PyAny>) -> PyResult<[f64; 2]> {
+    let [first, second]: [Bound<'_, PyAny>; 2] = values.extract()?;
+    Ok([setting(&first)?, setting(&second)?])
 }
 
 /// The `dim` of `cat` and `stack`: one int, so None and sequences are rejected.
@@ -502,6 +518,15 @@ fn in_place(
     Ok(this.overwrite(result)?)
 }
 
+impl Tensor {
+    /// `item`, with the error of Python's `float(tensor)` and `int(tensor)`.
+    fn python_scalar(&self) -> PyResult<Scalar> {
+        self.item().map_err(|_| {
+            PyValueError::new_err("only one element tensors can be converted to Python scalars")
+        })
+    }
+}
+
 #[pymethods]
 impl Tensor {
     /// Values must already match `dtype`; element conversion raises TypeError.
@@ -611,6 +636,91 @@ impl Tensor {
             DType::Float32 => list::<f32>(self, py),
             DType::Float64 => list::<f64>(self, py),
         }
+    }
+
+    /// The values as nested lists, or one number for a 0-dimensional tensor.
+    fn tolist<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.shape.is_empty() {
+            return self.py_item(py);
+        }
+        let mut list = self.py_data(py)?.into_bound(py).downcast_into::<PyList>()?;
+        // Group the innermost dimension first.
+        for dim in (1..self.shape.len()).rev() {
+            let size = self.shape[dim];
+            let count = self.shape[..dim]
+                .iter()
+                .try_fold(1usize, |count, &size| count.checked_mul(size))
+                .ok_or_else(|| PyValueError::new_err("tensor has too many dimensions to list"))?;
+            let grouped = PyList::empty_bound(py);
+            for row in 0..count {
+                grouped.append(list.get_slice(row * size, (row + 1) * size))?;
+            }
+            list = grouped;
+        }
+        Ok(list.into_any())
+    }
+
+    #[pyo3(name = "item")]
+    fn py_item<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(match self.item()? {
+            Scalar::Bool(value) => value.into_py(py),
+            Scalar::Int(value) => value.into_py(py),
+            Scalar::Float(value) => value.into_py(py),
+        }
+        .into_bound(py))
+    }
+
+    /// A copy for NumPy. Without this, NumPy would call `float` and lose the shape.
+    #[pyo3(signature = (dtype = None, copy = None))]
+    fn __array__<'py>(
+        &self,
+        py: Python<'py>,
+        dtype: Option<&Bound<'py, PyAny>>,
+        copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.requires_grad() {
+            return Err(PyRuntimeError::new_err(
+                "Can't convert a Tensor that requires grad to NumPy. Use tensor.detach() first.",
+            ));
+        }
+        if copy == Some(false) {
+            return Err(PyValueError::new_err(
+                "a Tensor cannot share its memory with NumPy; a copy is needed",
+            ));
+        }
+        let array = py
+            .import_bound("numpy")?
+            .call_method1("array", (self.py_data(py)?, self.dtype().name()))?
+            .call_method1("reshape", (PyTuple::new_bound(py, &self.shape),))?;
+        match dtype {
+            Some(dtype) => array.call_method1("astype", (dtype,)),
+            None => Ok(array),
+        }
+    }
+
+    fn __float__(&self) -> PyResult<f64> {
+        Ok(match self.python_scalar()? {
+            Scalar::Bool(value) => f64::from(u8::from(value)),
+            Scalar::Int(value) => value as f64,
+            Scalar::Float(value) => value,
+        })
+    }
+
+    /// Rounds toward zero; Python itself raises for NaN and infinity.
+    fn __int__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.python_scalar()?;
+        self.py_item(py)?.call_method0("__int__")
+    }
+
+    /// `f"{loss:.3f}"` formats the number in a 0-dimensional tensor.
+    fn __format__<'py>(slf: &Bound<'py, Self>, spec: &str) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        if slf.borrow().shape.is_empty() && slf.is_exact_instance_of::<Self>() {
+            let item = slf.borrow().py_item(py)?;
+            return item.call_method1("__format__", (spec,));
+        }
+        let object = py.get_type_bound::<PyAny>();
+        object.call_method1("__format__", (slf, spec))
     }
 
     #[getter(device)]
@@ -1268,8 +1378,9 @@ impl PyOptimizer {
     }
 
     #[setter]
-    fn set_lr(&mut self, lr: f64) {
-        self.optimizer.set_lr(lr);
+    fn set_lr(&mut self, lr: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.optimizer.set_lr(setting(lr)?);
+        Ok(())
     }
 
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -1295,10 +1406,10 @@ impl PySgd {
     #[allow(clippy::too_many_arguments)] // PyTorch's arguments.
     fn new(
         params: &Bound<'_, PyAny>,
-        lr: f64,
-        momentum: f64,
-        dampening: f64,
-        weight_decay: f64,
+        #[pyo3(from_py_with = "setting")] lr: f64,
+        #[pyo3(from_py_with = "setting")] momentum: f64,
+        #[pyo3(from_py_with = "setting")] dampening: f64,
+        #[pyo3(from_py_with = "setting")] weight_decay: f64,
         nesterov: bool,
         maximize: bool,
     ) -> PyResult<(Self, PyOptimizer)> {
@@ -1333,10 +1444,10 @@ impl PyAdam {
     #[pyo3(signature = (params, lr = 1e-3, betas = [0.9, 0.999], eps = 1e-8, weight_decay = 0.0, amsgrad = false, *, maximize = false))]
     fn new(
         params: &Bound<'_, PyAny>,
-        lr: f64,
-        betas: [f64; 2],
-        eps: f64,
-        weight_decay: f64,
+        #[pyo3(from_py_with = "setting")] lr: f64,
+        #[pyo3(from_py_with = "two_settings")] betas: [f64; 2],
+        #[pyo3(from_py_with = "setting")] eps: f64,
+        #[pyo3(from_py_with = "setting")] weight_decay: f64,
         amsgrad: bool,
         maximize: bool,
     ) -> PyResult<(Self, PyOptimizer)> {
@@ -1363,10 +1474,10 @@ impl PyAdamW {
     #[pyo3(signature = (params, lr = 1e-3, betas = [0.9, 0.999], eps = 1e-8, weight_decay = 1e-2, amsgrad = false, *, maximize = false))]
     fn new(
         params: &Bound<'_, PyAny>,
-        lr: f64,
-        betas: [f64; 2],
-        eps: f64,
-        weight_decay: f64,
+        #[pyo3(from_py_with = "setting")] lr: f64,
+        #[pyo3(from_py_with = "two_settings")] betas: [f64; 2],
+        #[pyo3(from_py_with = "setting")] eps: f64,
+        #[pyo3(from_py_with = "setting")] weight_decay: f64,
         amsgrad: bool,
         maximize: bool,
     ) -> PyResult<PyClassInitializer<Self>> {

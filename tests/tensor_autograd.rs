@@ -295,3 +295,11 @@ fn a_changed_result_rank_is_an_error_in_backward() {
     assert!(double.sum().unwrap().backward().is_err());
     assert!(x.grad().is_none());
 }
+
+#[test]
+fn item_reads_one_element() {
+    let values = Tensor::from_vec(vec![1.5f32, 2.5], vec![2]).unwrap();
+    assert!(values.item().is_err());
+    let total = values.sum().unwrap().item().unwrap();
+    assert!(matches!(total, rustorch::Scalar::Float(value) if value == 4.0));
+}

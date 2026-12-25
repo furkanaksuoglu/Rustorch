@@ -1694,6 +1694,7 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     functional.add_function(wrap_pyfunction!(nn::py_linear, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_embedding, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_gelu, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_dropout, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_layer_norm, &functional)?)?;
     let nn = PyModule::new(py, "rustorch.nn")?;
     nn.add_class::<nn::Parameter>()?;
@@ -1703,6 +1704,8 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     nn.add_class::<nn::PyLayerNorm>()?;
     nn.add_class::<nn::Gelu>()?;
     nn.add_class::<nn::Sequential>()?;
+    nn.add_class::<nn::ModuleList>()?;
+    nn.add_class::<nn::Dropout>()?;
     nn.add_class::<nn::ReLU>()?;
     nn.add_class::<nn::Sigmoid>()?;
     nn.add_class::<nn::Tanh>()?;

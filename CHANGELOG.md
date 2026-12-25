@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — ModuleList and Dropout
+
+- Add `rustorch.nn.ModuleList`, with `append`, `extend`, `len`, iteration, indexing, slicing and replacing, and `nn.Dropout` with `nn.functional.dropout`. In Rust, use `Tensor::dropout`.
+- On macOS, `Dropout` drops the same elements as PyTorch for the same `manual_seed`. Where PyTorch uses Intel's MKL, as on most Linux and Windows computers, it has another random generator for this, so it drops other elements there, and the random numbers after it differ too. It also drops other elements of transposed tensors, because it follows the order in memory.
+- Known differences: `inplace=True` raises `NotImplementedError`, and `Dropout` with a probability of NaN raises an error when it is created, not when it is called. Not supported yet: `insert`, `pop`, `del` and `+` on `ModuleList`.
+
 ## Unreleased — LayerNorm and GELU
 
 - Add `rustorch.nn.LayerNorm` and `GELU`, and `layer_norm` and `gelu` in `nn.functional`. `GELU(approximate="tanh")` uses the faster formula of GPT-2. Add the tensor method `erf`. In Rust, use `LayerNorm`, `layer_norm`, `Tensor::gelu` and `Tensor::erf`.

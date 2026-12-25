@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — Views
+
+- **Behavior change: indexing with integers, slices, `None` and `...`, and `transpose`, `permute`, `t()`, `.T`, `view`, `flatten`, `squeeze` and `unsqueeze`, now return views that share memory with the source, as in PyTorch.** Writing to one changes the other, so `t[0][1] = 5` now changes `t`. `reshape`, `flatten` and `contiguous` copy only when the strides require it, and `to` with the same dtype shares the data. Use `clone()` for an independent copy. Lists, index tensors and masks still return copies.
+- In-place operators write through views: `row = t[0]; row += 1` changes `t`.
+- `view` raises when the data cannot be shared, and writing to a slice or in place while reading an overlapping view (`t[1:] = t[:-1]`) raises, both as in PyTorch.
+- Add `clone`, `contiguous` and `is_contiguous` in Python, and `contiguous` and `is_contiguous` in Rust.
+- Known difference: results of math, `clone()` and dtype conversion are always contiguous; PyTorch often keeps the memory order of a noncontiguous input. Values are the same.
+- Known difference: PyTorch detects overlaps only between tensors without gaps. For others, such as `x -= x[:, :1]`, it can read values it has already overwritten; Rustorch reads all values before writing, so results can differ.
+- Known difference: PyTorch also refuses writes through lists, index tensors and masks when the value shares the tensor's memory (`t[[0]] = t[1]`). Rustorch reads the value first, so these work.
+- Known difference: an empty view can report stride 1 where PyTorch reports 0.
+- Math on a noncontiguous view copies it first.
+- Tests that expected contiguous copies now expect PyTorch's view strides.
+
 ## Unreleased — Shared storage
 
 - Tensor storage can now be shared between tensors, in preparation for views. Results do not change: every tensor still has its own storage, and the existing tests pass. Three Rust tests that compared data addresses now use `shares_storage`, and one needed a type adjustment.

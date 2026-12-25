@@ -26,7 +26,7 @@ fn integers_slices_and_new_axes() {
     let column = x.index(&[all(), TensorIndex::Select(1)]).unwrap();
     assert_eq!(
         (column.shape.clone(), column.strides.clone()),
-        (vec![2, 4], vec![4, 1])
+        (vec![2, 4], vec![12, 1])
     );
     assert_eq!(
         column.cpu_data().unwrap(),

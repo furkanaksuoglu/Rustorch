@@ -106,3 +106,60 @@ fn clones_are_independent() {
     copy.set_index_scalar(&[ALL], 9i64).unwrap();
     assert_eq!(original.cpu_values::<i64>(), grid().cpu_values::<i64>());
 }
+
+#[test]
+fn views_share_writes_and_reject_overlaps() {
+    let x = grid();
+    let mut column = x.index(&[ALL, TensorIndex::Select(1)]).unwrap();
+    assert!(column.shares_storage(&x) && !column.is_contiguous());
+    column.set_index_scalar(&[ALL], 9i64).unwrap();
+    assert_eq!(x.cpu_values::<i64>().unwrap(), &[0, 9, 2, 3, 9, 5]);
+    let copy = column.contiguous().unwrap();
+    assert!(copy.is_contiguous() && !copy.shares_storage(&x));
+
+    let mut flat = x.view(&[-1]).unwrap();
+    let part = |start, stop| {
+        [TensorIndex::Slice {
+            start,
+            stop,
+            step: 1,
+        }]
+    };
+    let head = flat.index(&part(None, Some(-1))).unwrap();
+    let error = flat.set_index(&part(Some(1), None), &head).unwrap_err();
+    assert!(error.to_string().contains("clone()"));
+    assert_eq!(x.cpu_values::<i64>().unwrap(), &[0, 9, 2, 3, 9, 5]);
+    assert!(x.t().unwrap().view(&[-1]).is_err());
+}
+
+#[test]
+fn invalid_public_strides_are_errors() {
+    for strides in [
+        vec![0, 1],
+        vec![1, 1],
+        vec![4, 1],
+        vec![usize::MAX, 1],
+        vec![1],
+    ] {
+        let mut x = grid();
+        x.strides = strides;
+        assert!(x.neg().is_err());
+        assert!(x.cpu_values::<i64>().is_none());
+    }
+}
+
+#[test]
+fn huge_strides_of_empty_tensors_do_not_overflow() {
+    let mut empty = Tensor::new(vec![], vec![0, 3]).unwrap();
+    empty.strides = vec![1, usize::MAX];
+    let tail = TensorIndex::Slice {
+        start: Some(2),
+        stop: None,
+        step: 1,
+    };
+    assert_eq!(
+        empty.index(&[ALL, TensorIndex::Select(2)]).unwrap().shape,
+        [0]
+    );
+    assert_eq!(empty.index(&[ALL, tail]).unwrap().shape, [0, 1]);
+}

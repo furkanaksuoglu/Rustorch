@@ -1,10 +1,7 @@
 """Official PyTorch 2.9.1 comparisons for reshape, view, flatten, squeeze, unsqueeze,
 transpose, permute, t() and .T on every dtype.
 
-reshape, view, flatten, squeeze and unsqueeze of a contiguous tensor are contiguous
-in PyTorch too, so they are compared exactly, including strides. PyTorch returns
-transpose, permute, t() and .T as strided views; Rustorch returns contiguous copies
-with the same values, so those are compared against a fresh contiguous clone.
+Results are compared exactly, including the strides of views.
 """
 
 import math
@@ -58,7 +55,6 @@ CASES = [
     ("t", (2, 3), ()), ("t", (3,), ()), ("t", (), ()), ("t", (2, 3, 4), ()),
     ("T", (2, 3), None), ("T", (3,), None), ("T", (2, 3, 4), None), ("T", (), None),
 ]
-VIEWS = {"transpose", "permute", "t", "T"}
 
 
 def call(tensor, operation, arguments):
@@ -90,10 +86,7 @@ def test_shape_operation(request, dtype, operation, shape, arguments):
     candidate_tensor = rustorch.Tensor(values, list(shape), dtype=dtype)
 
     def reference():
-        result = call(reference_tensor, operation, arguments)
-        # Rustorch returns contiguous copies where PyTorch returns strided views. A fresh
-        # contiguous clone is the reference: `.contiguous()` keeps view strides when empty.
-        return result.clone(memory_format=torch.contiguous_format) if operation in VIEWS else result
+        return call(reference_tensor, operation, arguments)
 
     errors = expected_error(reference)
     before = [snapshot(reference_tensor), snapshot(candidate_tensor)]
@@ -109,9 +102,10 @@ def test_shape_operation(request, dtype, operation, shape, arguments):
              errors=errors, postcheck=None if errors else unchanged)
 
 
-def test_transpose_is_a_contiguous_copy():
+def test_transpose_is_a_view():
     tensor = rustorch.Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
     transposed = tensor.t()
-    assert transposed.strides == [2, 1]  # PyTorch's view would have strides (1, 3)
+    assert transposed.strides == [1, 3]
     assert transposed.data == [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
-    assert tensor.data == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    transposed[0, 1] = 9
+    assert tensor.data == [1.0, 2.0, 3.0, 9.0, 5.0, 6.0]

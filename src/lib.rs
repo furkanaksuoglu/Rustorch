@@ -92,6 +92,10 @@ fn wrap_dim(dim: isize, bound: usize) -> Result<usize, TensorError> {
 
 /// Flat storage offsets of every coordinate over `axes` (size, stride), in row-major order.
 fn axis_offsets(axes: &[(usize, usize)]) -> Result<Vec<usize>, TensorError> {
+    // Checked first: the dimensions before an empty one may be huge.
+    if axes.iter().any(|&(size, _)| size == 0) {
+        return Ok(Vec::new());
+    }
     let mut offsets = vec![0];
     for &(size, stride) in axes {
         let mut next = reserve(offsets.len().saturating_mul(size))?;
@@ -273,11 +277,16 @@ enum ValueRule {
     Match,
 }
 
-/// The elements an index selects: their storage offsets in row-major order of `shape`.
-struct IndexTarget {
-    offsets: Vec<usize>,
-    shape: Vec<usize>,
-    rule: ValueRule,
+/// The elements an index selects.
+enum IndexTarget {
+    /// Basic indexing: a view that shares the tensor's storage.
+    View(Tensor),
+    /// Index tensors: storage offsets in row-major order of `shape`.
+    Elements {
+        offsets: Vec<usize>,
+        shape: Vec<usize>,
+        rule: ValueRule,
+    },
 }
 
 /// One index tensor while an index is resolved: positions along the view dimension `dim`.
@@ -311,6 +320,10 @@ fn slice_range(
     (first as usize, len as usize)
 }
 
+const OVERLAP: &str = "unsupported operation: some elements of the input tensor and the \
+     written-to tensor refer to a single memory location. Please clone() the tensor before \
+     performing the operation.";
+
 const BOOL_MASK_HINT: &str =
     "If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.";
 
@@ -340,14 +353,16 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, TensorError> 
     Ok(shape)
 }
 
-/// Dense tensor metadata and backend-owned storage.
+/// Tensor metadata and backend storage, which views share with the tensor they come from.
 ///
-/// Storage is contiguous CPU memory of one `DType`. Every operation supports
+/// Storage is CPU memory of one `DType`; `strides` say how to step through it. Every operation supports
 /// every dtype, following PyTorch's type promotion and per-dtype rules.
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "rustorch"))]
 #[derive(Debug)]
 pub struct Tensor {
     storage: SharedStorage,
+    /// The storage position of the first element.
+    offset: usize,
     pub shape: Vec<usize>,
     pub strides: Vec<usize>,
 }
@@ -355,11 +370,19 @@ pub struct Tensor {
 /// Copies the data: changing the clone never changes the original.
 impl Clone for Tensor {
     fn clone(&self) -> Self {
-        Self {
+        let copy = || -> Result<Self, TensorError> {
+            Ok(Self {
+                storage: Arc::unwrap_or_clone(self.dense()?).into(),
+                offset: 0,
+                shape: self.shape.clone(),
+                strides: layout(&self.shape)?.1,
+            })
+        };
+        // Metadata that a caller made invalid stays invalid in the clone.
+        copy().unwrap_or_else(|_| Self {
             storage: Storage::clone(&self.storage.read()).into(),
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
-        }
+            ..self.alias()
+        })
     }
 }
 
@@ -380,6 +403,7 @@ impl Tensor {
         }
         Ok(Self {
             storage: Storage::from_host(data, Device::Cpu).into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -397,6 +421,7 @@ impl Tensor {
         let (len, strides) = layout(&shape)?;
         Ok(Self {
             storage: Storage::zeros(Device::Cpu, len, dtype)?.into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -412,6 +437,7 @@ impl Tensor {
         }?;
         Ok(Self {
             storage: storage.into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -433,20 +459,24 @@ impl Tensor {
 
     /// Copy out host CPU data in row-major order when the tensor's dtype matches `T`.
     pub fn cpu_values<T: Element>(&self) -> Option<Vec<T>> {
-        self.storage.read().cpu_values().map(<[T]>::to_vec)
+        self.dense().ok()?.cpu_values().map(<[T]>::to_vec)
     }
 
-    /// Return a new tensor converted to `dtype` with PyTorch CPU casting rules.
+    /// Convert to `dtype` with PyTorch CPU casting rules.
     ///
-    /// Unlike `torch.Tensor.to`, converting to the same dtype returns a copy
-    /// rather than `self`. Float-to-int64 conversion of NaN, infinities and
-    /// out-of-range values is undefined in PyTorch; here it saturates and NaN becomes 0.
+    /// Like `torch.Tensor.to`, converting to the same dtype shares the data instead of
+    /// copying it. Float-to-int64 conversion of NaN, infinities and out-of-range values is
+    /// undefined in PyTorch; here it saturates and NaN becomes 0.
     pub fn to(&self, dtype: DType) -> Result<Self, TensorError> {
         self.validate()?;
+        if self.dtype() == dtype {
+            return Ok(self.alias());
+        }
         Ok(Self {
-            storage: self.storage.read().cast(dtype)?.into(),
+            storage: self.dense()?.cast(dtype)?.into(),
+            offset: 0,
             shape: self.shape.clone(),
-            strides: self.strides.clone(),
+            strides: layout(&self.shape)?.1,
         })
     }
 
@@ -456,7 +486,9 @@ impl Tensor {
     }
 
     pub fn numel(&self) -> usize {
-        self.storage.len()
+        self.shape
+            .iter()
+            .fold(1, |len: usize, &size| len.saturating_mul(size))
     }
 
     pub fn ndim(&self) -> usize {
@@ -470,29 +502,176 @@ impl Tensor {
         };
         format!(
             "rustorch.Tensor(data={}, shape={:?}, strides={:?}{dtype})",
-            self.storage.read().preview(),
+            self.dense()
+                .map_or_else(|error| error.to_string(), |storage| storage.preview()),
             self.shape,
             self.strides
         )
     }
 
+    /// Another tensor over the same storage; writes to one are visible in the other.
+    fn view_of(&self, offset: usize, shape: Vec<usize>, strides: Vec<usize>) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            offset,
+            shape,
+            strides,
+        }
+    }
+
+    fn alias(&self) -> Self {
+        self.view_of(self.offset, self.shape.clone(), self.strides.clone())
+    }
+
+    /// Whether the elements lie next to each other in row-major order.
+    pub fn is_contiguous(&self) -> bool {
+        let mut expected = 1usize;
+        self.numel() == 0
+            || self
+                .shape
+                .iter()
+                .zip(&self.strides)
+                .rev()
+                .all(|(&size, &stride)| {
+                    let matches = size == 1 || stride == expected;
+                    expected = expected.saturating_mul(size);
+                    matches
+                })
+    }
+
+    /// The tensor itself (sharing its data) if it is contiguous, otherwise a contiguous copy.
+    pub fn contiguous(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        if self.is_contiguous() {
+            return Ok(self.alias());
+        }
+        Ok(Self {
+            storage: Arc::unwrap_or_clone(self.dense()?).into(),
+            offset: 0,
+            shape: self.shape.clone(),
+            strides: layout(&self.shape)?.1,
+        })
+    }
+
     // The original Rust API exposes shape and strides publicly. Validate them before
-    // indexing storage so a caller's mutation cannot silently corrupt results.
+    // indexing storage: every element must be inside it, and no two may share a position.
     fn validate(&self) -> Result<(), TensorError> {
-        let (len, strides) = layout(&self.shape)?;
-        if len != self.storage.len() || strides != self.strides {
+        let (len, dense) = layout(&self.shape)?;
+        let fits = |extent: usize| {
+            self.offset
+                .checked_add(extent)
+                .is_some_and(|end| end <= self.storage.len())
+        };
+        if self.strides == dense && fits(len) {
+            return Ok(());
+        }
+        let mut axes: Vec<(usize, usize)> = self
+            .strides
+            .iter()
+            .copied()
+            .zip(self.shape.iter().copied())
+            .filter(|&(_, size)| size != 1)
+            .collect();
+        axes.sort_unstable();
+        let mut extent = Some(1usize);
+        for &(stride, size) in &axes {
+            extent = extent
+                .filter(|&extent| stride >= extent.max(1))
+                .and_then(|extent| {
+                    stride
+                        .checked_mul(size.saturating_sub(1))?
+                        .checked_add(extent)
+                });
+        }
+        let valid = if len == 0 {
+            axes.iter().all(|&(stride, _)| stride > 0)
+        } else {
+            extent.is_some_and(fits)
+        };
+        if self.strides.len() != self.ndim() || !valid {
             return Err(TensorError("Inconsistent tensor storage or strides".into()));
         }
         Ok(())
     }
 
-    /// Share the storage when it already has `dtype`, otherwise convert a copy.
-    fn storage_as(&self, dtype: DType) -> Result<Arc<Storage>, TensorError> {
-        if self.dtype() == dtype {
-            Ok(self.storage.read())
-        } else {
-            Ok(Arc::new(self.storage.read().cast(dtype)?))
+    /// The elements in row-major order, shared if the storage already holds exactly those.
+    fn dense(&self) -> Result<Arc<Storage>, TensorError> {
+        self.validate()?;
+        let (storage, len) = (self.storage.read(), self.numel());
+        if self.is_contiguous() {
+            if len == storage.len() {
+                return Ok(storage);
+            }
+            // An empty view may start past the end of the storage.
+            let start = if len == 0 { 0 } else { self.offset };
+            return Ok(Arc::new(storage.slice(start, len)?));
         }
+        // shortcut: strided tensors are copied through an offset table before any math; add
+        // strided kernels if math on transposed or stepped tensors must be fast.
+        Ok(Arc::new(storage.gather(&self.offsets()?)?))
+    }
+
+    /// The storage position of every element in row-major order.
+    fn offsets(&self) -> Result<Vec<usize>, TensorError> {
+        let axes: Vec<_> = self
+            .shape
+            .iter()
+            .copied()
+            .zip(self.strides.iter().copied())
+            .collect();
+        let mut offsets = axis_offsets(&axes)?;
+        offsets.iter_mut().for_each(|offset| *offset += self.offset);
+        Ok(offsets)
+    }
+
+    /// `dense()` converted to `dtype`.
+    fn storage_as(&self, dtype: DType) -> Result<Arc<Storage>, TensorError> {
+        let storage = self.dense()?;
+        if self.dtype() == dtype {
+            Ok(storage)
+        } else {
+            Ok(Arc::new(storage.cast(dtype)?))
+        }
+    }
+
+    /// Whether PyTorch refuses to write to `self` while reading `other`: they share some
+    /// elements but are not the same view. Like PyTorch, only tensors without gaps are checked.
+    fn partially_overlaps(&self, other: &Self) -> bool {
+        // The storage range of a tensor that fills it completely, in any dimension order.
+        let range = |tensor: &Self| {
+            let mut axes: Vec<_> = tensor.strides.iter().zip(&tensor.shape).collect();
+            axes.retain(|&(_, &size)| size != 1);
+            axes.sort_unstable();
+            let mut expected = 1;
+            axes.iter()
+                .all(|&(&stride, &size)| {
+                    let matches = stride == expected;
+                    expected *= size;
+                    matches
+                })
+                .then(|| tensor.offset..tensor.offset + tensor.numel())
+        };
+        if !self.shares_storage(other) || self.numel() == 0 || other.numel() == 0 {
+            return false;
+        }
+        match (range(self), range(other)) {
+            (Some(a), Some(b)) if a == b => self.strides != other.strides,
+            (Some(a), Some(b)) => a.start < b.end && b.start < a.end,
+            _ => false,
+        }
+    }
+
+    /// Overwrite every element, visibly to all tensors that share the storage.
+    /// `result` must be a new tensor of the same shape and dtype.
+    #[cfg(feature = "python")]
+    fn overwrite(&self, result: Self) -> Result<(), TensorError> {
+        if self.is_contiguous() && self.numel() == self.storage.len() {
+            let data = result.dense()?;
+            drop(result);
+            self.storage.replace(Arc::unwrap_or_clone(data));
+            return Ok(());
+        }
+        self.assign(&IndexTarget::View(self.alias()), &result)
     }
 
     fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
@@ -518,12 +697,13 @@ impl Tensor {
             (UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sqrt, DType::Bool | DType::Int64) => {
                 self.storage_as(DType::Float32)?
             }
-            _ => self.storage.read(),
+            _ => self.storage_as(self.dtype())?,
         };
         Ok(Self {
             storage: input.unary(operation)?.into(),
+            offset: 0,
             shape: self.shape.clone(),
-            strides: self.strides.clone(),
+            strides: layout(&self.shape)?.1,
         })
     }
 
@@ -573,12 +753,17 @@ impl Tensor {
         let other_storage = other.storage_as(dtype)?;
         let storage = input.storage_as(dtype)?.where_select(
             &other_storage,
-            &condition.storage.read(),
+            &*condition.storage_as(DType::Bool)?,
             &shape,
-            [condition, input, other].map(|tensor| tensor.broadcast_strides(shape.len())),
+            [
+                condition.broadcast_strides(shape.len())?,
+                input.broadcast_strides(shape.len())?,
+                other.broadcast_strides(shape.len())?,
+            ],
         )?;
         Ok(Self {
             storage: storage.into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -673,6 +858,7 @@ impl Tensor {
             .collect::<Result<Vec<_>, TensorError>>()?;
         Ok(Self {
             storage: Storage::concat(&parts, dtype, outer, len)?.into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -822,7 +1008,7 @@ impl Tensor {
             }
             // PyTorch accumulates bool sums and products in int64.
             (ReduceOp::Sum | ReduceOp::Prod, DType::Bool) => self.storage_as(DType::Int64)?,
-            _ => self.storage.read(),
+            _ => self.storage_as(self.dtype())?,
         };
         let shape: Vec<usize> = (0..self.ndim())
             .filter_map(|dim| match (reduced.contains(&dim), keepdim) {
@@ -836,10 +1022,11 @@ impl Tensor {
             // Every dimension is reduced: one output over the whole contiguous storage.
             input.reduce(operation)?
         } else {
+            let (_, input_strides) = layout(&self.shape)?;
             let axes = |keep: bool| -> Vec<(usize, usize)> {
                 (0..self.ndim())
                     .filter(|dim| reduced.contains(dim) != keep)
-                    .map(|dim| (self.shape[dim], self.strides[dim]))
+                    .map(|dim| (self.shape[dim], input_strides[dim]))
                     .collect()
             };
             // shortcut: gathers each output's elements through an offset table (one
@@ -852,6 +1039,7 @@ impl Tensor {
         };
         Ok(Self {
             storage: storage.into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -908,22 +1096,46 @@ impl Tensor {
         self.reduce(ReduceOp::Amin)
     }
 
-    /// The same values with a new contiguous shape.
-    fn with_shape(&self, shape: Vec<usize>) -> Result<Self, TensorError> {
-        let (len, strides) = layout(&shape)?;
-        if len != self.numel() {
-            return Err(TensorError("Inconsistent tensor storage or strides".into()));
+    /// The strides that show the same elements as `shape` without copying, if there are any.
+    /// Follows PyTorch's `computeStride`: a dimension of `shape` may only span dimensions
+    /// of `self` that are next to each other in storage.
+    fn view_strides(&self, shape: &[usize]) -> Result<Option<Vec<usize>>, TensorError> {
+        if shape == self.shape && self.numel() == 0 {
+            return Ok(Some(self.strides.clone()));
         }
-        Ok(Self {
-            storage: Storage::clone(&self.storage.read()).into(),
-            shape,
-            strides,
-        })
+        let (len, mut strides) = layout(shape)?;
+        if len == 0 || self.ndim() == 0 {
+            return Ok(Some(strides));
+        }
+        let mut remaining = shape.len();
+        let (mut block, mut viewed) = (1, 1);
+        let mut base = self.strides[self.ndim() - 1];
+        for dim in (0..self.ndim()).rev() {
+            block *= self.shape[dim];
+            let ends = dim == 0
+                || (self.shape[dim - 1] != 1
+                    && self.strides[dim - 1] != base.saturating_mul(block));
+            if !ends {
+                continue;
+            }
+            while remaining > 0 && (viewed < block || shape[remaining - 1] == 1) {
+                remaining -= 1;
+                strides[remaining] = base.saturating_mul(viewed);
+                viewed *= shape[remaining];
+            }
+            if viewed != block {
+                return Ok(None);
+            }
+            if dim > 0 {
+                base = self.strides[dim - 1];
+                (block, viewed) = (1, 1);
+            }
+        }
+        Ok(Some(strides))
     }
 
-    /// Return the same values with a new shape, inferring at most one `-1`
-    /// dimension, like `torch.reshape`. The result is a contiguous copy.
-    pub fn reshape(&self, shape: &[isize]) -> Result<Self, TensorError> {
+    /// Check a requested shape and fill in its `-1`.
+    fn resolve_shape(&self, shape: &[isize]) -> Result<Vec<usize>, TensorError> {
         self.validate()?;
         let numel = self.numel();
         let invalid = || {
@@ -965,12 +1177,35 @@ impl Tensor {
                 resolved[index] = numel / known;
             }
         }
-        self.with_shape(resolved)
+        Ok(resolved)
     }
 
-    /// `torch.Tensor.view` for contiguous tensors, which is the same as `reshape`.
+    /// The same elements in row-major order with another shape; one dimension may be `-1`.
+    /// Shares the data if the strides allow it, otherwise copies, like PyTorch.
+    pub fn reshape(&self, shape: &[isize]) -> Result<Self, TensorError> {
+        let shape = self.resolve_shape(shape)?;
+        if let Some(strides) = self.view_strides(&shape)? {
+            return Ok(self.view_of(self.offset, shape, strides));
+        }
+        Ok(Self {
+            storage: Arc::unwrap_or_clone(self.dense()?).into(),
+            offset: 0,
+            strides: layout(&shape)?.1,
+            shape,
+        })
+    }
+
+    /// Like `reshape`, but an error if the data cannot be shared.
     pub fn view(&self, shape: &[isize]) -> Result<Self, TensorError> {
-        self.reshape(shape)
+        let shape = self.resolve_shape(shape)?;
+        let Some(strides) = self.view_strides(&shape)? else {
+            return Err(TensorError(
+                "view size is not compatible with input tensor's size and stride (at least one \
+                 dimension spans across two contiguous subspaces). Use .reshape(...) instead."
+                    .into(),
+            ));
+        };
+        Ok(self.view_of(self.offset, shape, strides))
     }
 
     /// Merge dims `start..=end` into one; a zero-dimensional tensor becomes shape `[1]`.
@@ -984,24 +1219,22 @@ impl Tensor {
             ));
         }
         if rank == 0 {
-            return self.with_shape(vec![1]);
+            return self.reshape(&[1]);
         }
-        let mut shape = self.shape[..start].to_vec();
-        shape.push(self.shape[start..=end].iter().product());
-        shape.extend_from_slice(&self.shape[end + 1..]);
-        self.with_shape(shape)
+        if start == end {
+            return Ok(self.alias());
+        }
+        // Tensor sizes fit isize, which `layout` checks.
+        let mut shape: Vec<isize> = self.shape[..start].iter().map(|&s| s as isize).collect();
+        shape.push(self.shape[start..=end].iter().product::<usize>() as isize);
+        shape.extend(self.shape[end + 1..].iter().map(|&size| size as isize));
+        self.reshape(&shape)
     }
 
     /// Remove every size-1 dimension.
     pub fn squeeze(&self) -> Result<Self, TensorError> {
         self.validate()?;
-        self.with_shape(
-            self.shape
-                .iter()
-                .copied()
-                .filter(|&size| size != 1)
-                .collect(),
-        )
+        Ok(self.without_dims(|dim| self.shape[dim] == 1))
     }
 
     /// Remove the listed dimensions that have size 1; others are left unchanged.
@@ -1017,32 +1250,50 @@ impl Tensor {
             }
             selected.push(dim);
         }
-        let shape = (0..self.ndim())
-            .filter(|dim| !(selected.contains(dim) && self.shape[*dim] == 1))
-            .map(|dim| self.shape[dim])
-            .collect();
-        self.with_shape(shape)
+        Ok(self.without_dims(|dim| selected.contains(&dim) && self.shape[dim] == 1))
+    }
+
+    /// A view without the size-1 dimensions that `removed` picks.
+    fn without_dims(&self, removed: impl Fn(usize) -> bool) -> Self {
+        let (shape, strides) = (0..self.ndim())
+            .filter(|&dim| !removed(dim))
+            .map(|dim| (self.shape[dim], self.strides[dim]))
+            .unzip();
+        self.view_of(self.offset, shape, strides)
+    }
+
+    /// The stride PyTorch reports for a new size-1 dimension placed before `dim`.
+    fn new_axis_stride(&self, dim: usize) -> usize {
+        if dim < self.ndim() {
+            self.shape[dim].saturating_mul(self.strides[dim])
+        } else {
+            1
+        }
     }
 
     /// Insert a size-1 dimension at `dim`, which may be `-(ndim + 1)..=ndim`.
     pub fn unsqueeze(&self, dim: isize) -> Result<Self, TensorError> {
         self.validate()?;
         let dim = wrap_dim(dim, self.ndim() + 1)?;
-        let mut shape = self.shape.clone();
+        let (mut shape, mut strides) = (self.shape.clone(), self.strides.clone());
         shape.insert(dim, 1);
-        self.with_shape(shape)
+        strides.insert(dim, self.new_axis_stride(dim));
+        Ok(self.view_of(self.offset, shape, strides))
     }
 
     /// Indexing, like Python's `t[1, :, None, ...]`, `t[mask]` or `t[:, [0, 2]]`.
-    /// The result is a contiguous copy; PyTorch returns a view for basic indexing.
+    /// Integers, slices, `None` and `...` return a view that shares the data; index tensors,
+    /// masks and bools return a copy.
     pub fn index(&self, indices: &[TensorIndex<'_>]) -> Result<Self, TensorError> {
-        let target = self.resolve_index(indices)?;
-        let (_, strides) = layout(&target.shape)?;
-        Ok(Self {
-            storage: self.storage.read().gather(&target.offsets)?.into(),
-            shape: target.shape,
-            strides,
-        })
+        match self.resolve_index(indices)? {
+            IndexTarget::View(view) => Ok(view),
+            IndexTarget::Elements { offsets, shape, .. } => Ok(Self {
+                storage: self.storage.read().gather(&offsets)?.into(),
+                offset: 0,
+                strides: layout(&shape)?.1,
+                shape,
+            }),
+        }
     }
 
     /// Boolean-mask indexing, like `t[mask]`: `mask` covers the leading dimensions and
@@ -1079,30 +1330,55 @@ impl Tensor {
     }
 
     /// Write `value` to the elements of `target`; nothing is written if this fails.
-    fn assign(&mut self, target: &IndexTarget, value: &Self) -> Result<(), TensorError> {
+    fn assign(&self, target: &IndexTarget, value: &Self) -> Result<(), TensorError> {
         value.validate()?;
+        let (target_shape, rule) = match target {
+            IndexTarget::View(view) => (&view.shape, ValueRule::Convert),
+            IndexTarget::Elements { shape, rule, .. } => (shape, *rule),
+        };
         // PyTorch ignores the leading size-1 dimensions of a value.
         let extra = value.shape.iter().take_while(|&&size| size == 1).count();
         let shape = &value.shape[extra..];
-        let covered = target.shape.len().checked_sub(shape.len());
+        let covered = target_shape.len().checked_sub(shape.len());
         let Some(covered) = covered.filter(|&covered| {
             shape
                 .iter()
-                .zip(&target.shape[covered..])
+                .zip(&target_shape[covered..])
                 .all(|(&size, &wanted)| size == 1 || size == wanted)
         }) else {
             return Err(TensorError(format!(
                 "shape mismatch: value tensor of shape {:?} cannot be broadcast to indexing \
                  result of shape {:?}",
-                value.shape, target.shape
+                value.shape, target_shape
             )));
         };
+        if let IndexTarget::View(view) = target {
+            // A value that repeats or is a single number is never refused.
+            if value.ndim() > 0 && value.numel() == view.numel() {
+                let mut source = value.alias();
+                if value.shape != view.shape {
+                    source = source.without_dims(|dim| dim < extra);
+                    for _ in 0..covered {
+                        // PyTorch expands a zero-dimensional value with stride 0.
+                        let stride = match source.ndim() {
+                            0 => 0,
+                            _ => source.new_axis_stride(0),
+                        };
+                        source.strides.insert(0, stride);
+                        source.shape.insert(0, 1);
+                    }
+                }
+                if view.partially_overlaps(&source) {
+                    return Err(TensorError(OVERLAP.into()));
+                }
+            }
+        }
         let dtype = self.dtype();
         let storage = match value.one_scalar() {
-            Some(scalar) if target.rule == ValueRule::Mask => {
-                checked_scalar_tensor(scalar, dtype)?.storage.read()
+            Some(scalar) if rule == ValueRule::Mask => {
+                checked_scalar_tensor(scalar, dtype)?.dense()?
             }
-            _ if target.rule != ValueRule::Convert && value.dtype() != dtype => {
+            _ if rule != ValueRule::Convert && value.dtype() != dtype => {
                 return Err(TensorError(format!(
                     "Index put requires the source and destination dtypes match, got {} for \
                      the destination and {} for the source.",
@@ -1113,23 +1389,34 @@ impl Tensor {
             _ => value.storage_as(dtype)?,
         };
         // Offsets for the dimensions the value has; they repeat over the ones before.
-        let strides = broadcast_strides(shape, &value.strides[extra..], shape.len());
-        let axes: Vec<_> = target.shape[covered..]
+        let strides = broadcast_strides(shape, &layout(shape)?.1, shape.len());
+        let axes: Vec<_> = target_shape[covered..]
             .iter()
             .copied()
             .zip(strides)
             .collect();
-        if !target.offsets.is_empty() {
+        let positions;
+        let positions = match target {
+            IndexTarget::View(view) => {
+                positions = view.offsets()?;
+                &positions
+            }
+            IndexTarget::Elements { offsets, .. } => offsets,
+        };
+        if !positions.is_empty() {
             let offsets = axis_offsets(&axes)?;
             self.storage
-                .write(|output| output.scatter(&target.offsets, &storage, &offsets))?;
+                .write(|output| output.scatter(positions, &storage, &offsets))?;
         }
         Ok(())
     }
 
     /// The value of a one-element tensor.
     fn one_scalar(&self) -> Option<Scalar> {
-        let storage = self.storage.read();
+        if self.numel() != 1 {
+            return None;
+        }
+        let storage = self.dense().ok()?;
         if let Some(&[value]) = storage.cpu_values::<bool>() {
             Some(Scalar::Bool(value))
         } else if let Some(&[value]) = storage.cpu_values::<i64>() {
@@ -1215,7 +1502,8 @@ impl Tensor {
                 "too many indices for tensor of dimension {rank}"
             )));
         }
-        let (mut dim, mut base, mut axes) = (0, 0, Vec::with_capacity(rank + items.len()));
+        let (mut dim, mut base, mut axes) =
+            (0, self.offset, Vec::with_capacity(rank + items.len()));
         let mut selectors: Vec<IndexPositions> = Vec::new();
         for index in &items {
             match *index {
@@ -1231,7 +1519,8 @@ impl Tensor {
                             "index {position} is out of bounds for dimension {dim} with size {size}"
                         )));
                     }
-                    base += wrapped as usize * self.strides[dim];
+                    // Only an empty tensor, which reads nothing, can have strides that wrap.
+                    base = base.wrapping_add((wrapped as usize).wrapping_mul(self.strides[dim]));
                     dim += 1;
                 }
                 TensorIndex::Slice { start, stop, step } => {
@@ -1240,19 +1529,18 @@ impl Tensor {
                     }
                     let (first, len) = slice_range(start, stop, step, self.shape[dim]);
                     if len > 0 {
-                        base += first * self.strides[dim];
+                        base = base.wrapping_add(first.wrapping_mul(self.strides[dim]));
                     }
-                    // The step only matters when more than one position is selected; then
-                    // step * (len - 1) < size, so the product cannot overflow.
-                    let stride = if len > 1 {
-                        self.strides[dim] * step as usize
-                    } else {
-                        0
-                    };
+                    // A step past the end keeps one element; like PyTorch, its stride may wrap.
+                    let mut stride = self.strides[dim].wrapping_mul(step as usize);
+                    if len == 0 {
+                        // Only size-1 dimensions may have stride 0.
+                        stride = stride.max(1);
+                    }
                     axes.push((len, stride));
                     dim += 1;
                 }
-                TensorIndex::NewAxis => axes.push((1, 0)),
+                TensorIndex::NewAxis => axes.push((1, self.new_axis_stride(dim))),
                 TensorIndex::Bool(keep) => {
                     // A bool selects from a new size-1 dimension.
                     let positions = if keep { vec![0] } else { Vec::new() };
@@ -1264,7 +1552,7 @@ impl Tensor {
                     axes.push((1, 0));
                 }
                 TensorIndex::Tensor(tensor) => {
-                    let storage = tensor.storage.read();
+                    let storage = tensor.dense()?;
                     if let Some(flags) = storage.cpu_values::<bool>() {
                         let covered = &self.shape[dim..dim + tensor.ndim()];
                         if let Some(axis) =
@@ -1278,27 +1566,40 @@ impl Tensor {
                                 dim + axis
                             )));
                         }
-                        // The covered dimensions are contiguous, so they act as one.
-                        let positions: Vec<i64> = (0..)
+                        let mut positions: Vec<i64> = (0..)
                             .zip(flags)
                             .filter_map(|(position, &keep)| keep.then_some(position))
                             .collect();
+                        let axis = if tensor.ndim() == 0 {
+                            (1, 0)
+                        } else if (dim + 1..dim + tensor.ndim()).all(|d| {
+                            self.strides[d - 1] == self.shape[d].wrapping_mul(self.strides[d])
+                        }) {
+                            // The covered dimensions are contiguous, so they act as one.
+                            (flags.len(), self.strides[dim + tensor.ndim() - 1])
+                        } else {
+                            // Turn positions into storage offsets: an axis with stride 1.
+                            let sub_axes: Vec<_> = (dim..dim + tensor.ndim())
+                                .map(|d| (self.shape[d], self.strides[d]))
+                                .collect();
+                            let offsets = axis_offsets(&sub_axes)?;
+                            for position in &mut positions {
+                                *position = offsets[*position as usize] as i64;
+                            }
+                            (offsets.last().map_or(0, |last| last + 1), 1)
+                        };
                         selectors.push(IndexPositions {
                             dim: axes.len(),
                             shape: vec![positions.len()],
                             positions,
                         });
-                        let stride = match tensor.ndim() {
-                            0 => 0,
-                            covered => self.strides[dim + covered - 1],
-                        };
-                        axes.push((flags.len(), stride));
+                        axes.push(axis);
                         dim += tensor.ndim();
-                    } else if let Some(positions) = tensor.cpu_values::<i64>() {
+                    } else if let Some(positions) = storage.cpu_values::<i64>() {
                         selectors.push(IndexPositions {
                             dim: axes.len(),
                             shape: tensor.shape.clone(),
-                            positions,
+                            positions: positions.to_vec(),
                         });
                         axes.push((self.shape[dim], self.strides[dim]));
                         dim += 1;
@@ -1312,8 +1613,11 @@ impl Tensor {
             }
         }
         axes.extend((dim..rank).map(|d| (self.shape[d], self.strides[d])));
+        if selectors.is_empty() {
+            let (shape, strides) = axes.into_iter().unzip();
+            return Ok(IndexTarget::View(self.view_of(base, shape, strides)));
+        }
         let rule = match &selectors[..] {
-            [] => ValueRule::Convert,
             [_] if items.iter().any(|index| {
                 matches!(index, TensorIndex::Tensor(mask)
                     if mask.dtype() == DType::Bool && mask.ndim() > 0)
@@ -1341,7 +1645,6 @@ impl Tensor {
             })?;
         }
         let split = match &selectors[..] {
-            [] => axes.len(),
             [first, ..]
                 if selectors
                     .iter()
@@ -1373,23 +1676,14 @@ impl Tensor {
         }
         if shape.contains(&0) {
             // Like PyTorch, positions are not checked when nothing is selected.
-            return Ok(IndexTarget {
+            return Ok(IndexTarget::Elements {
                 offsets: Vec::new(),
                 shape,
                 rule,
             });
         }
 
-        // shortcut: one usize per selected element; strided views would avoid the table.
-        if selectors.is_empty() {
-            let mut offsets = axis_offsets(&axes)?;
-            offsets.iter_mut().for_each(|offset| *offset += base);
-            return Ok(IndexTarget {
-                offsets,
-                shape,
-                rule,
-            });
-        }
+        // shortcut: one usize per selected element.
         let count = selected.iter().product();
         let mut selected_offsets = reserve(count)?;
         selected_offsets.resize(count, base);
@@ -1421,15 +1715,14 @@ impl Tensor {
                 offsets.extend(after.iter().map(|inner| outer + middle + inner));
             }
         }
-        Ok(IndexTarget {
+        Ok(IndexTarget::Elements {
             offsets,
             shape,
             rule,
         })
     }
 
-    /// Reorder dimensions, like `torch.permute`. Unlike PyTorch's strided view,
-    /// the result is a contiguous copy with the same values, shape and dtype.
+    /// Reorder dimensions, like `torch.permute`: a view that shares the data.
     pub fn permute(&self, dims: &[isize]) -> Result<Self, TensorError> {
         self.validate()?;
         let rank = self.ndim();
@@ -1452,20 +1745,11 @@ impl Tensor {
             order.push(dim);
         }
         let shape: Vec<usize> = order.iter().map(|&dim| self.shape[dim]).collect();
-        let axes: Vec<(usize, usize)> = order
-            .iter()
-            .map(|&dim| (self.shape[dim], self.strides[dim]))
-            .collect();
-        let (_, strides) = layout(&shape)?;
-        Ok(Self {
-            // shortcut: copies through an offset table; strided views would avoid the copy.
-            storage: self.storage.read().gather(&axis_offsets(&axes)?)?.into(),
-            shape,
-            strides,
-        })
+        let strides = order.iter().map(|&dim| self.strides[dim]).collect();
+        Ok(self.view_of(self.offset, shape, strides))
     }
 
-    /// Swap two dimensions (a contiguous copy; PyTorch returns a strided view).
+    /// Swap two dimensions: a view that shares the data.
     pub fn transpose(&self, dim0: isize, dim1: isize) -> Result<Self, TensorError> {
         let rank = self.ndim();
         let (dim0, dim1) = (wrap_dim(dim0, rank.max(1))?, wrap_dim(dim1, rank.max(1))?);
@@ -1544,11 +1828,8 @@ impl Tensor {
         }
         let (_, strides) = layout(&shape)?;
         Ok(Self {
-            storage: self
-                .storage
-                .read()
-                .matmul(&other.storage.read(), m, k, n)?
-                .into(),
+            storage: self.dense()?.matmul(&*other.dense()?, m, k, n)?.into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -1612,14 +1893,15 @@ impl Tensor {
         if check_same_shape(&self.shape, &other.shape).is_ok() {
             return Ok(Self {
                 storage: kernel(&left, &right, None)?.into(),
+                offset: 0,
                 shape: self.shape.clone(),
-                strides: self.strides.clone(),
+                strides: layout(&self.shape)?.1,
             });
         }
         let shape = broadcast_shape(&self.shape, &other.shape)?;
         let (len, strides) = layout(&shape)?;
-        let left_strides = self.broadcast_strides(shape.len());
-        let right_strides = other.broadcast_strides(shape.len());
+        let left_strides = self.broadcast_strides(shape.len())?;
+        let right_strides = other.broadcast_strides(shape.len())?;
         let storage = kernel(
             &left,
             &right,
@@ -1633,6 +1915,7 @@ impl Tensor {
         )?;
         Ok(Self {
             storage: storage.into(),
+            offset: 0,
             shape,
             strides,
         })
@@ -1699,8 +1982,13 @@ impl Tensor {
         }
     }
 
-    fn broadcast_strides(&self, rank: usize) -> Vec<usize> {
-        broadcast_strides(&self.shape, &self.strides, rank)
+    /// Strides that broadcast the data of `dense()` to `rank` dimensions.
+    fn broadcast_strides(&self, rank: usize) -> Result<Vec<usize>, TensorError> {
+        Ok(broadcast_strides(
+            &self.shape,
+            &layout(&self.shape)?.1,
+            rank,
+        ))
     }
 
     pub fn add(&self, other: &Self) -> Result<Self, TensorError> {

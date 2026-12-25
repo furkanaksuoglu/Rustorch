@@ -1,10 +1,6 @@
 """Official PyTorch 2.9.1 comparisons for list and tensor indexing and for `t[...] = value`.
 
-Not compared, because Rustorch differs on purpose:
-- A nested list as the whole index, which PyTorch reads as a tuple with a deprecation warning.
-- Assigning a tensor to an overlapping part of itself (`x[1:] = x[:-1]`), which PyTorch rejects;
-  Rustorch indexing returns copies, so it works.
-- Chained assignment (`x[0][1] = 5`), which changes `x` in PyTorch but only a copy in Rustorch.
+Not compared, because Rustorch differs on purpose: a nested list as the whole index, which PyTorch reads as a tuple with a deprecation warning.
 """
 
 import operator
@@ -263,11 +259,12 @@ def test_differences_from_torch():
     assert x.data == [2, 0, 1]
     x[x] = x  # The index and the value are read before anything is written.
     assert x.data == [0, 1, 2]
-    x[1:] = x[:-1]
-    assert x.data == [0, 0, 1]
+    with pytest.raises(ValueError, match="clone"):
+        x[1:] = x[:-1]
+    assert x.data == [0, 1, 2]
     grid = rustorch.Tensor.zeros([2, 2])
-    grid[0][1] = 5  # Changes a copy.
-    assert grid.data == [0.0] * 4
+    grid[0][1] = 5
+    assert grid.data == [0.0, 5.0, 0.0, 0.0]
     for ambiguous in ([[0, 1], [1, 0]], [(0, 1)]):
         with pytest.raises(TypeError, match="nested list"):
             grid[ambiguous]

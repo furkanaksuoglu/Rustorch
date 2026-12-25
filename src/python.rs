@@ -670,6 +670,17 @@ impl Tensor {
         .into_bound(py))
     }
 
+    /// For `copy.deepcopy(model.state_dict())`, which keeps the current weights.
+    fn __deepcopy__(slf: &Bound<'_, Self>, _memo: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let tensor = slf.borrow();
+        if tensor.requires_grad() || !slf.is_exact_instance_of::<Self>() {
+            return Err(PyTypeError::new_err(
+                "cannot copy a Parameter or a Tensor that requires grad; use tensor.detach().clone()",
+            ));
+        }
+        Ok(tensor.snapshot()?)
+    }
+
     /// A copy for NumPy. Without this, NumPy would call `float` and lose the shape.
     #[pyo3(signature = (dtype = None, copy = None))]
     fn __array__<'py>(

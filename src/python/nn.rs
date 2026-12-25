@@ -4,10 +4,11 @@ use super::type_name;
 use crate::{Linear, Tensor};
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyRecursionError,
-    PyTypeError,
+    PyRuntimeError, PyTypeError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyIterator, PyList, PySlice, PyString, PyTuple, PyType};
+use pyo3::sync::GILOnceCell;
+use pyo3::types::{PyDict, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple, PyType};
 use pyo3::{ffi, PyTraverseError, PyVisit};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -135,6 +136,46 @@ impl Module {
         }
         Ok(found)
     }
+
+    /// Every parameter with its name in `state_dict`: a shared one appears under each name.
+    fn state<'py>(
+        slf: &Bound<'py, Self>,
+        prefix: &str,
+        found: &mut Vec<(String, Bound<'py, Parameter>)>,
+    ) -> PyResult<()> {
+        let _nested = Nested::enter()?;
+        for (key, value) in Self::members(slf) {
+            if let Ok(parameter) = value.downcast_into::<Parameter>() {
+                found.push((join(prefix, &key.extract::<String>()?), parameter));
+            }
+        }
+        for (name, child) in Self::children(slf)? {
+            Self::state(&child, &join(prefix, &name), found)?;
+        }
+        Ok(())
+    }
+}
+
+/// The result of `load_state_dict`, a named tuple as in PyTorch.
+fn incompatible_keys(
+    py: Python<'_>,
+    missing: Vec<String>,
+    unexpected: Vec<String>,
+) -> PyResult<Bound<'_, PyAny>> {
+    static TYPE: GILOnceCell<PyObject> = GILOnceCell::new();
+    let class = TYPE.get_or_try_init(py, || -> PyResult<PyObject> {
+        let fields = ("_IncompatibleKeys", ("missing_keys", "unexpected_keys"));
+        let class = py
+            .import_bound("collections")?
+            .call_method1("namedtuple", fields)?;
+        Ok(class.unbind())
+    })?;
+    class.bind(py).call1((missing, unexpected))
+}
+
+fn quoted(names: &[String]) -> String {
+    let names: Vec<_> = names.iter().map(|name| format!("\"{name}\"")).collect();
+    names.join(", ")
 }
 
 fn join(prefix: &str, name: &str) -> String {
@@ -280,6 +321,99 @@ impl Module {
         PyList::new_bound(slf.py(), items.collect::<Vec<_>>())
             .as_any()
             .iter()
+    }
+
+    /// The parameters by name. They share their memory with the model.
+    fn state_dict<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let mut found = Vec::new();
+        Self::state(slf, "", &mut found)?;
+        let result = ordered_dict(slf.py())?.call0()?;
+        for (name, parameter) in found {
+            let tensor = parameter.borrow().as_super().detach();
+            result.set_item(name, Bound::new(slf.py(), tensor)?)?;
+        }
+        Ok(result)
+    }
+
+    /// Copies values into the parameters. If anything does not fit, nothing is changed.
+    #[pyo3(signature = (state_dict, strict = true))]
+    fn load_state_dict<'py>(
+        slf: &Bound<'py, Self>,
+        state_dict: &Bound<'py, PyAny>,
+        strict: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = state_dict.downcast::<PyMapping>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "Expected state_dict to be dict-like, got {}.",
+                type_name(state_dict)
+            ))
+        })?;
+        let mut parameters = Vec::new();
+        Self::state(slf, "", &mut parameters)?;
+        let mut unexpected = Vec::new();
+        let names: HashSet<&str> = parameters.iter().map(|(name, _)| name.as_str()).collect();
+        for key in state.keys()?.iter()? {
+            let key: String = key?.extract()?;
+            if !names.contains(key.as_str()) {
+                unexpected.push(key);
+            }
+        }
+        let (mut missing, mut misfits, mut copies) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, parameter) in &parameters {
+            if !state.contains(name)? {
+                missing.push(name.clone());
+                continue;
+            }
+            let value = state.get_item(name)?;
+            let Ok(value) = value.downcast_into::<Tensor>() else {
+                misfits.push(format!(
+                    "While copying the parameter named \"{name}\", expected a Tensor."
+                ));
+                continue;
+            };
+            let (from, to) = (
+                value.borrow().py_shape(),
+                parameter.borrow().as_super().py_shape(),
+            );
+            if from != to {
+                misfits.push(format!(
+                    "size mismatch for {name}: copying a param with shape {from:?} from \
+                     checkpoint, the shape in current model is {to:?}."
+                ));
+            }
+            copies.push((parameter, value));
+        }
+        let mut errors = Vec::new();
+        if strict && !missing.is_empty() {
+            errors.push(format!(
+                "Missing key(s) in state_dict: {}. ",
+                quoted(&missing)
+            ));
+        }
+        if strict && !unexpected.is_empty() {
+            errors.push(format!(
+                "Unexpected key(s) in state_dict: {}. ",
+                quoted(&unexpected)
+            ));
+        }
+        errors.append(&mut misfits);
+        if !errors.is_empty() {
+            return Err(PyRuntimeError::new_err(format!(
+                "Error(s) in loading state_dict for {}:\n\t{}",
+                type_name(slf),
+                errors.join("\n\t")
+            )));
+        }
+        crate::no_grad(|| -> PyResult<()> {
+            for (parameter, value) in copies {
+                let value = value.borrow().snapshot()?;
+                let parameter = parameter.borrow();
+                let parameter = parameter.as_super();
+                parameter.overwrite(value.to(parameter.dtype())?)?;
+            }
+            Ok(())
+        })?;
+        incompatible_keys(slf.py(), missing, unexpected)
     }
 
     fn zero_grad(slf: &Bound<'_, Self>) -> PyResult<()> {

@@ -668,18 +668,23 @@ fn gather_reduce<T: Arith>(
     Ok(output)
 }
 
-/// Multiply row-major `m x k` and `k x n` matrices into a new `m x n` matrix.
+/// Multiply row-major `m x k` and `k x n` matrices, a pair for each of the `starts` in `left`
+/// and `right`, into `m x n` matrices one after the other.
 fn matmul_values<T: Arith>(
     left: &[T],
     right: &[T],
     (m, k, n): (usize, usize, usize),
+    starts: &[(usize, usize)],
 ) -> Result<Vec<T>, TensorError> {
     // Accumulating from +0.0 matches PyTorch's sign for zero results.
-    let mut output = reserve_zeroed::<T>(m * n)?;
-    if n > 0 {
+    let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
+    let matrices = output.chunks_exact_mut(m * n);
+    for (matrix, &(left_start, right_start)) in matrices.zip(starts) {
+        let left = &left[left_start..left_start + m * k];
+        let right = &right[right_start..right_start + k * n];
         // i-p-j order streams contiguous rows of both `right` and `output`.
-        for (row, left_row) in output.chunks_exact_mut(n).zip(left.chunks_exact(k.max(1))) {
-            for (&scale, right_row) in left_row.iter().take(k).zip(right.chunks_exact(n)) {
+        for (row, left_row) in matrix.chunks_exact_mut(n).zip(left.chunks_exact(k)) {
+            for (&scale, right_row) in left_row.iter().zip(right.chunks_exact(n)) {
                 for (out, &value) in row.iter_mut().zip(right_row) {
                     *out = out.add(scale.mul(value));
                 }
@@ -1159,9 +1164,15 @@ impl Storage {
         Ok(keep_dtype!(self, input => gather_reduce(input, operation, bases, offsets)?))
     }
 
-    /// Multiply row-major `m x k` and `k x n` matrices of the same dtype.
-    pub fn matmul(&self, other: &Self, m: usize, k: usize, n: usize) -> Result<Self, TensorError> {
-        same_dtype!(self, other, (left, right) => matmul_values(left, right, (m, k, n))?)
+    /// Multiply row-major `m x k` and `k x n` matrices of the same dtype, one pair for each of
+    /// the `starts`. No size may be 0.
+    pub fn matmul(
+        &self,
+        other: &Self,
+        sizes: (usize, usize, usize),
+        starts: &[(usize, usize)],
+    ) -> Result<Self, TensorError> {
+        same_dtype!(self, other, (left, right) => matmul_values(left, right, sizes, starts)?)
     }
 
     pub fn binary_contiguous(

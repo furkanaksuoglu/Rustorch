@@ -57,17 +57,28 @@ fn matmul_zero_sizes() {
 }
 
 #[test]
-fn matmul_rejects_invalid_and_unsupported_shapes() {
+fn matmul_rejects_invalid_shapes() {
     let ones = |shape: Vec<usize>| Tensor::ones(shape).unwrap();
 
     assert!(ones(vec![2, 3]).matmul(&ones(vec![4, 5])).is_err());
     assert!(ones(vec![3]).matmul(&ones(vec![4])).is_err());
     assert!(ones(vec![]).matmul(&ones(vec![3])).is_err());
-    let batched = ones(vec![2, 2, 3]).matmul(&ones(vec![3, 4]));
-    assert!(batched
-        .unwrap_err()
-        .to_string()
-        .contains("only 1-D and 2-D"));
+    assert!(ones(vec![2, 2, 3]).matmul(&ones(vec![3, 3, 4])).is_err());
+}
+
+#[test]
+fn matmul_broadcasts_batches() {
+    let left = Tensor::new((0..12).map(|v| v as f32).collect(), vec![2, 2, 3]).unwrap();
+    let right = Tensor::new(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![3, 2]).unwrap();
+    let product = left.matmul(&right).unwrap();
+    assert_eq!(product.shape, vec![2, 2, 2]);
+    assert_eq!(
+        product.cpu_data().unwrap(),
+        &[2.0, 3.0, 8.0, 9.0, 14.0, 15.0, 20.0, 21.0]
+    );
+    // A huge number of empty matrices needs no memory.
+    let empty = Tensor::zeros(vec![1 << 40, 0, 3]).unwrap();
+    assert_eq!(empty.matmul(&right).unwrap().shape, vec![1 << 40, 0, 2]);
 }
 
 #[test]

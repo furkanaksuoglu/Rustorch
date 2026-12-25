@@ -28,7 +28,7 @@ use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 pub use losses::Reduction;
-pub use nn::{linear, Linear};
+pub use nn::{embedding, linear, Embedding, Linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};

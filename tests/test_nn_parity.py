@@ -85,6 +85,83 @@ def test_linear_forward(request, shape, bias, result):
     check(request, f"nn.linear.{result}", {"shape": shape, "bias": bias}, lambda: run(torch), lambda: run(rustorch), atol=5e-6, rtol=5e-6)
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("size", [(5, 3), (1, 1), (65, 32), (3, 0), (0, 3)])
+def test_embedding_starting_weights(request, size, dtype):
+    def run(lib):
+        lib.manual_seed(11)
+        layer = lib.nn.Embedding(*size, dtype=dtype_of(lib, dtype))
+        assert layer.weight.requires_grad and (layer.num_embeddings, layer.embedding_dim) == size
+        assert repr(layer) == f"Embedding{size}"
+        return lib.cat([flat(lib, layer), lib.rand(1, dtype=dtype_of(lib, dtype))])
+
+    limit = 5e-6 if dtype == "float32" else 1e-14  # As in test_random_parity.py: randn rounds differently on x86.
+    check(request, "nn.embedding.weights", {"size": size}, lambda: run(torch), lambda: run(rustorch), atol=limit, rtol=limit)
+
+
+@pytest.mark.parametrize("positions,shape", [([1, 4, 1, 0], (2, 2)), ([2], ()), ([], (2, 0)), ([3], (1, 1, 1))])
+@pytest.mark.parametrize("result", ["value", "gradient"])
+def test_embedding_lookup(request, positions, shape, result):
+    def run(lib):
+        weight = make(lib, numbers((5, 3), 1), (5, 3))
+        out = lib.nn.functional.embedding(make(lib, positions, shape, "int64", False), weight)
+        if result == "value":
+            return out.detach()
+        (out * (out + 1)).sum().backward()
+        return weight.grad
+
+    check(request, f"nn.embedding.{result}", {"positions": positions, "shape": shape}, lambda: run(torch), lambda: run(rustorch))
+
+
+@pytest.mark.parametrize("positions,shape,dtype,weight", [
+    ([5], (1,), "int64", (5, 3)), ([-1], (1,), "int64", (5, 3)), ([5], (), "int64", (5, 3)), ([-1], (), "int64", (5, 3)),
+    ([0], (1,), "int64", (0, 3)), ([1.0], (1,), "float32", (5, 3)), ([True], (1,), "bool", (5, 3)),
+    ([1], (1,), "int64", (5,)), ([1], (1,), "int64", (5, 3, 1))])
+def test_embedding_errors(positions, shape, dtype, weight):
+    for lib in (torch, rustorch):
+        with pytest.raises((RuntimeError, IndexError, ValueError)):
+            lib.nn.functional.embedding(make(lib, positions, shape, dtype, False), lib.ones(*weight))
+
+
+def test_embedding_returns_a_copy():
+    for lib in (torch, rustorch):
+        layer = lib.nn.Embedding(3, 2)
+        before = layer.weight.tolist()
+        with lib.no_grad():
+            for shape in ((), (1,)):
+                row = layer(make(lib, [1], shape, "int64", False))
+                row += 1
+        assert layer.weight.tolist() == before
+
+
+def test_embedding_state_dict():
+    for lib in (torch, rustorch):
+        first, second = lib.nn.Embedding(3, 2), lib.nn.Embedding(3, 2)
+        assert list(first.state_dict()) == ["weight"]
+        second.load_state_dict(first.state_dict())
+        positions = make(lib, [2, 0], (2,), "int64", False)
+        assert first(positions).tolist() == second(positions).tolist()
+
+
+def test_next_letter_model(request):
+    """Embeddings of letters and positions, trained like the start of a GPT."""
+    def run(lib):
+        lib.manual_seed(5)
+        letters, places, head = lib.nn.Embedding(7, 16), lib.nn.Embedding(4, 16), lib.nn.Linear(16, 7)
+        text = make(lib, [(i * i + 1) % 7 for i in range(33)], (33,), "int64", False)
+        x, y = text[:32].reshape(8, 4), text[1:]
+        optimizer = lib.optim.AdamW([*letters.parameters(), *places.parameters(), *head.parameters()], lr=0.05)
+        for _ in range(30):
+            optimizer.zero_grad()
+            loss = lib.nn.functional.cross_entropy(head(letters(x) + places(lib.arange(4))).view(32, 7), y)
+            loss.backward()
+            optimizer.step()
+        assert loss.item() < 0.7
+        return loss.detach()
+
+    check(request, "nn.next_letter", {}, lambda: run(torch), lambda: run(rustorch), atol=1e-3, rtol=1e-3)
+
+
 @pytest.mark.parametrize("name,lr", [("SGD", 0.5), ("Adam", 0.05)])
 def test_model_training(request, name, lr):
     def run(lib):

@@ -1,7 +1,7 @@
 //! `rustorch.nn`: `Parameter`, `Module`, `Sequential` and the layers.
 
 use super::type_name;
-use crate::{Linear, Tensor};
+use crate::{Embedding, Linear, Tensor};
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyRecursionError,
     PyRuntimeError, PyTypeError,
@@ -520,6 +520,43 @@ impl PyLinear {
     }
 }
 
+#[pyclass(name = "Embedding", module = "rustorch.nn", extends = Module)]
+pub(super) struct PyEmbedding {
+    #[pyo3(get)]
+    num_embeddings: usize,
+    #[pyo3(get)]
+    embedding_dim: usize,
+}
+
+#[pymethods]
+impl PyEmbedding {
+    #[new]
+    #[pyo3(signature = (num_embeddings, embedding_dim, *, dtype = "float32"))]
+    fn new(
+        py: Python<'_>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        dtype: &str,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let layer = Embedding::new(num_embeddings, embedding_dim, dtype.parse()?)?;
+        let members = PyDict::new(py);
+        members.set_item("weight", Bound::new(py, (Parameter, layer.weight))?)?;
+        let layer = Self {
+            num_embeddings,
+            embedding_dim,
+        };
+        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(layer))
+    }
+
+    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+        py_embedding(input, slf.getattr("weight")?.extract()?)
+    }
+
+    fn extra_repr(&self) -> String {
+        format!("{}, {}", self.num_embeddings, self.embedding_dim)
+    }
+}
+
 /// Runs its layers one after another.
 #[pyclass(module = "rustorch.nn", extends = Module, subclass)]
 pub(super) struct Sequential;
@@ -755,6 +792,15 @@ impl ReLU {
     fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
         Ok(input.relu()?)
     }
+}
+
+#[pyfunction]
+#[pyo3(name = "embedding")]
+pub(super) fn py_embedding(
+    input: PyRef<'_, Tensor>,
+    weight: PyRef<'_, Tensor>,
+) -> PyResult<Tensor> {
+    Ok(crate::embedding(&input, &weight)?)
 }
 
 #[pyfunction]

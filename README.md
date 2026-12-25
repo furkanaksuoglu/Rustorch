@@ -4,14 +4,14 @@ A Rust-native deep learning framework targeting PyTorch's observable behavior ac
 
 ## Getting started
 
-Rustorch is not on PyPI yet. Installing it from source needs Python 3.9 to 3.13 (newer versions
-do not work yet) and a [Rust toolchain](https://rustup.rs), on Windows with the MSVC C++ build
-tools. PyTorch is not needed.
+Rustorch is not on PyPI yet. Installing it from source needs Python 3.9 to 3.15 and a current
+[Rust toolchain](https://rustup.rs), on Windows with the MSVC C++ build tools. PyTorch is not
+needed.
 
 ```sh
 git clone https://github.com/furkanaksuoglu/Rustorch.git
 cd Rustorch
-python3 -m venv .venv          # Windows: py -3.13 -m venv .venv
+python3 -m venv .venv          # Windows: py -m venv .venv
 source .venv/bin/activate      # Windows: .venv\Scripts\activate
 python -m pip install .
 python examples/classifier.py

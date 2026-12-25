@@ -2,11 +2,45 @@
 
 use super::type_name;
 use crate::{Linear, Tensor};
-use pyo3::exceptions::{PyAttributeError, PyKeyError, PyNotImplementedError, PyTypeError};
+use pyo3::exceptions::{
+    PyAttributeError, PyKeyError, PyNotImplementedError, PyRecursionError, PyTypeError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
 use pyo3::{ffi, PyTraverseError, PyVisit};
+use std::cell::Cell;
 use std::collections::HashSet;
+
+/// How many modules may be inside each other in a call, `train` or `repr`. Python's own limit
+/// does not stop native calls before they overflow the stack, which ends the process.
+const MAX_NESTING: usize = 200;
+
+thread_local! {
+    static NESTING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one level of nesting until it is dropped.
+struct Nested;
+
+impl Nested {
+    fn enter() -> PyResult<Self> {
+        NESTING.with(|depth| {
+            if depth.get() >= MAX_NESTING {
+                return Err(PyRecursionError::new_err(format!(
+                    "maximum recursion depth exceeded: more than {MAX_NESTING} nested modules"
+                )));
+            }
+            depth.set(depth.get() + 1);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        NESTING.with(|depth| depth.set(depth.get() - 1));
+    }
+}
 
 /// A tensor that `Module.parameters` finds. It shares its memory with `data`.
 #[pyclass(module = "rustorch.nn", extends = Tensor)]
@@ -220,6 +254,7 @@ impl Module {
         args: &Bound<'py, PyTuple>,
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let _nested = Nested::enter()?;
         if !slf.hasattr("forward")? {
             return Err(PyNotImplementedError::new_err(format!(
                 "Module [{}] is missing the required \"forward\" function",
@@ -256,6 +291,7 @@ impl Module {
     /// Goes through the children's own `train`, which a subclass may override.
     #[pyo3(signature = (mode = true))]
     fn train<'py>(slf: &Bound<'py, Self>, mode: bool) -> PyResult<Bound<'py, Self>> {
+        let _nested = Nested::enter()?;
         slf.borrow_mut().training = mode;
         for (_, child) in Self::children(slf)? {
             child.call_method1("train", (mode,))?;
@@ -264,6 +300,7 @@ impl Module {
     }
 
     fn eval<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let _nested = Nested::enter()?;
         slf.call_method1("train", (false,))
     }
 
@@ -273,6 +310,7 @@ impl Module {
     }
 
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let _nested = Nested::enter()?;
         let extra: String = slf.call_method0("extra_repr")?.extract()?;
         let mut lines: Vec<String> = extra.lines().map(String::from).collect();
         let short = lines.len() <= 1;

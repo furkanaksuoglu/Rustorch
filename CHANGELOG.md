@@ -3,6 +3,9 @@
 ## Unreleased — Modules and linear layers
 
 - Add `rustorch.nn.Module`, `Parameter` and `Linear`, and `nn.functional.linear`. Subclass `Module`, call `super().__init__()` and define `forward`, as in PyTorch. Models support `parameters()`, `named_parameters()`, `zero_grad()`, `train()`, `eval()`, and assigning, replacing and deleting layers.
+- Module calls, `train()`, `eval()` and `repr` may be at most 200 levels deep inside each
+  other, also when one module calls itself; more raise `RecursionError`. PyTorch's limit
+  comes from Python's recursion limit.
 - Known differences: layers may be assigned before `super().__init__()`, and a parameter may be replaced with a layer; PyTorch raises an error for both.
 - `Linear` starts with the same weights as PyTorch for the same `manual_seed`. In Rust, `Linear` has `forward` and `parameters`.
 - Not supported yet: buffers, hooks, `state_dict`, `modules()`, `children()`, `apply()`, `to()`, `copy.deepcopy` and pickling, subclassing `Linear` or `Parameter`, and inputs of 3 or more dimensions.

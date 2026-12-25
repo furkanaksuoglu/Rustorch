@@ -1,6 +1,7 @@
 """Official PyTorch 2.9.1 comparisons for Module, Parameter and Linear."""
 
 import gc
+import threading
 
 import pytest
 import rustorch
@@ -254,6 +255,53 @@ class Token:
 
     def __del__(self):
         self.freed.append(True)
+
+
+def test_deep_nesting_raises_instead_of_overflowing_the_stack():
+    class Nested(rustorch.nn.Module):
+        def forward(self, x):
+            return self.child(x) if hasattr(self, "child") else x
+
+        def train(self, mode=True):
+            return super().train(mode)
+
+        def __repr__(self):
+            return super().__repr__()
+
+    def nest(count):
+        root = last = Nested()
+        for _ in range(count - 1):
+            last.child = Nested()
+            last = last.child
+        return root
+
+    class Loop(rustorch.nn.Module):
+        def train(self, mode=True):
+            return self.eval()
+
+    results = []
+
+    def run():
+        with pytest.raises(RecursionError):
+            Loop().eval()
+        for count in (200, 201, 200):
+            model = nest(count)
+            for action in (lambda: model(1), model.train, lambda: repr(model)):
+                try:
+                    action()
+                    results.append("ok")
+                except RecursionError:
+                    results.append("error")
+
+    # Windows gives the main thread of Python about 2 MB, so 1 MB has a margin.
+    previous = threading.stack_size(1024 * 1024)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+    assert results == ["ok"] * 3 + ["error"] * 3 + ["ok"] * 3
 
 
 def test_repr_that_changes_the_parent():

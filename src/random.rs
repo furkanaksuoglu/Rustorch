@@ -145,6 +145,35 @@ impl Tensor {
         })
     }
 
+    /// Uniform random numbers from `low` to `high`, like `torch.Tensor.uniform_`.
+    pub(crate) fn uniform(
+        shape: Vec<usize>,
+        low: f64,
+        high: f64,
+        dtype: DType,
+    ) -> Result<Self, TensorError> {
+        let len = layout(&shape)?.0;
+        // PyTorch's kernel also rounds the multiplication and addition only once.
+        with_generator(|generator| match dtype {
+            DType::Float32 => {
+                let (low, high) = (low as f32, high as f32);
+                let mut values = generator.uniforms(len, Generator::uniform_f32)?;
+                for value in &mut values {
+                    *value = value.mul_add(high - low, low);
+                }
+                Self::from_vec(values, shape)
+            }
+            DType::Float64 => {
+                let mut values = generator.uniforms(len, Generator::uniform_f64)?;
+                for value in &mut values {
+                    *value = value.mul_add(high - low, low);
+                }
+                Self::from_vec(values, shape)
+            }
+            _ => Err(float_error("uniform")),
+        })
+    }
+
     /// Normal random numbers with mean 0 and standard deviation 1, of a float `dtype`.
     pub fn randn(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
         let len = layout(&shape)?.0;

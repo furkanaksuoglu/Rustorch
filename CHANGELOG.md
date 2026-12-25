@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Positions and masks
+
+- Add `rustorch.arange`, `tril`, `triu`, `zeros` and `ones`, and the methods `tril`, `triu` and `masked_fill`, for example `scores.masked_fill(rustorch.tril(rustorch.ones(n, n)) == 0, float("-inf"))`. Gradients flow through `tril`, `triu` and `masked_fill`. In Rust, use `Tensor::arange`, `tril`, `triu`, `masked_fill` and `masked_fill_tensor`.
+- Known differences: `arange` rounds each value on its own, so with uneven steps the last digit can differ from PyTorch's, which depends on the CPU. `arange(start=3)` counts to 3, where PyTorch raises an error, and it does not accept tensors or NumPy integers. Numbers near 2^63 give the right result in `arange`, `tril` and `triu`, where PyTorch overflows. An int64 `arange` with a step such as 0.5, which becomes 0, raises an error, where PyTorch returns nothing.
+
 ## Unreleased — Batched matrix products
 
 - `matmul` and `@` accept tensors of 3 or more dimensions: the last two are matrices and the ones before them broadcast, as in PyTorch, also for gradients. `nn.Linear` accepts inputs of shape `(..., in_features)`.

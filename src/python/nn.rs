@@ -1,4 +1,4 @@
-//! `rustorch.nn`: `Parameter`, `Module`, `Sequential` and the layers.
+//! `rustorch.nn`: `Parameter`, `Module`, `Sequential`, `ModuleList` and the layers.
 
 use super::{new_size, type_name};
 use crate::{Embedding, LayerNorm, Linear, Tensor};
@@ -135,6 +135,52 @@ impl Module {
             }
         }
         Ok(found)
+    }
+
+    /// The layers and their names. A layer replaced by None keeps its place, and calling the
+    /// model then raises an error.
+    fn layers<'py>(slf: &Bound<'py, Self>) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
+        Self::members(slf)
+            .into_iter()
+            .filter(|(_, value)| !value.is_instance_of::<Parameter>())
+            .map(|(name, value)| Ok((name.extract()?, value)))
+            .collect()
+    }
+
+    fn add_layer(slf: &Bound<'_, Self>, name: &str, module: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !module.is_none() && !module.is_instance_of::<Self>() {
+            return Err(PyTypeError::new_err(format!(
+                "{} is not a Module subclass",
+                type_name(module)
+            )));
+        }
+        if name.is_empty() || name.contains('.') {
+            return Err(PyKeyError::new_err(format!(
+                "module name can't be empty or contain \".\", got: \"{name}\""
+            )));
+        }
+        let members = Self::members(slf);
+        if !members.contains(name)? && slf.hasattr(name)? {
+            return Err(PyKeyError::new_err(format!(
+                "attribute '{name}' already exists"
+            )));
+        }
+        members.set_item(name, module)
+    }
+
+    fn layer<'py>(slf: &Bound<'py, Self>, index: isize) -> PyResult<(String, Bound<'py, PyAny>)> {
+        let mut layers = Self::layers(slf)?;
+        let position = if index < 0 {
+            index.checked_add_unsigned(layers.len())
+        } else {
+            Some(index)
+        };
+        match position.and_then(|position| usize::try_from(position).ok()) {
+            Some(position) if position < layers.len() => Ok(layers.swap_remove(position)),
+            _ => Err(PyIndexError::new_err(format!(
+                "index {index} is out of range"
+            ))),
+        }
     }
 
     /// Every parameter with its name in `state_dict`: a shared one appears under each name.
@@ -443,16 +489,26 @@ impl Module {
         let extra: String = slf.call_method0("extra_repr")?.extract()?;
         let mut lines: Vec<String> = extra.lines().map(String::from).collect();
         let short = lines.len() <= 1;
-        let children = match slf.cast::<Sequential>() {
-            Ok(model) => Sequential::layers(model)?,
-            Err(_) => Self::children(slf)?
+        let is_list = slf.is_instance_of::<ModuleList>();
+        let children = if is_list || slf.is_instance_of::<Sequential>() {
+            Self::layers(slf)?
+        } else {
+            Self::children(slf)?
                 .into_iter()
                 .map(|(name, child)| (name, child.into_any()))
-                .collect(),
+                .collect()
         };
+        let mut texts = Vec::new();
         for (name, child) in &children {
-            let text = child.repr()?.to_string().replace('\n', "\n  ");
-            lines.push(format!("({name}): {text}"));
+            texts.push((name, child.repr()?.to_string().replace('\n', "\n  ")));
+        }
+        // A list shows equal neighbors as one line, like "(0-3): 4 x Block()".
+        for group in texts.chunk_by(|(_, a), (_, b)| is_list && a == b) {
+            let ((first, text), (last, _)) = (&group[0], &group[group.len() - 1]);
+            lines.push(match group.len() {
+                1 => format!("({first}): {text}"),
+                count => format!("({first}-{last}): {count} x {text}"),
+            });
         }
         let content = if short && children.is_empty() {
             extra
@@ -630,51 +686,11 @@ impl PyLayerNorm {
 pub(super) struct Sequential;
 
 impl Sequential {
-    /// The layers and their names. A layer replaced by None keeps its place, and calling the
-    /// model then raises an error.
-    fn layers<'py>(slf: &Bound<'py, Self>) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
-        Module::members(slf.cast()?)
-            .into_iter()
-            .filter(|(_, value)| !value.is_instance_of::<Parameter>())
-            .map(|(name, value)| Ok((name.extract()?, value)))
-            .collect()
-    }
-
-    /// Adds a layer to `members`, those of the model `owner`.
-    fn add(
-        owner: &Bound<'_, PyAny>,
-        members: &Bound<'_, PyDict>,
-        name: &str,
-        module: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        if !module.is_none() && !module.is_instance_of::<Module>() {
-            return Err(PyTypeError::new_err(format!(
-                "{} is not a Module subclass",
-                type_name(module)
-            )));
-        }
-        if name.is_empty() || name.contains('.') {
-            return Err(PyKeyError::new_err(format!(
-                "module name can't be empty or contain \".\", got: \"{name}\""
-            )));
-        }
-        if !members.contains(name)? && owner.hasattr(name)? {
-            return Err(PyKeyError::new_err(format!(
-                "attribute '{name}' already exists"
-            )));
-        }
-        members.set_item(name, module)
-    }
-
     /// `layers` are modules, or one `OrderedDict` with their names.
-    fn add_all(
-        owner: &Bound<'_, PyAny>,
-        members: &Bound<'_, PyDict>,
-        layers: &Bound<'_, PyTuple>,
-    ) -> PyResult<()> {
+    fn add_all(slf: &Bound<'_, Module>, layers: &Bound<'_, PyTuple>) -> PyResult<()> {
         if layers.len() == 1 {
             let first = layers.get_item(0)?;
-            if first.is_instance(&ordered_dict(owner.py())?)? {
+            if first.is_instance(&ordered_dict(slf.py())?)? {
                 for item in first.call_method0("items")?.try_iter()? {
                     let (name, module): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
                     let name: String = name.extract().map_err(|_| {
@@ -683,30 +699,15 @@ impl Sequential {
                             type_name(&name)
                         ))
                     })?;
-                    Self::add(owner, members, &name, &module)?;
+                    Module::add_layer(slf, &name, &module)?;
                 }
                 return Ok(());
             }
         }
         for (index, module) in layers.iter().enumerate() {
-            Self::add(owner, members, &index.to_string(), &module)?;
+            Module::add_layer(slf, &index.to_string(), &module)?;
         }
         Ok(())
-    }
-
-    fn layer<'py>(slf: &Bound<'py, Self>, index: isize) -> PyResult<(String, Bound<'py, PyAny>)> {
-        let mut layers = Self::layers(slf)?;
-        let position = if index < 0 {
-            index.checked_add_unsigned(layers.len())
-        } else {
-            Some(index)
-        };
-        match position.and_then(|position| usize::try_from(position).ok()) {
-            Some(position) if position < layers.len() => Ok(layers.swap_remove(position)),
-            _ => Err(PyIndexError::new_err(format!(
-                "index {index} is out of range"
-            ))),
-        }
     }
 }
 
@@ -729,14 +730,14 @@ impl Sequential {
 
     #[pyo3(signature = (*layers))]
     fn __init__(slf: &Bound<'_, Self>, layers: &Bound<'_, PyTuple>) -> PyResult<()> {
-        Self::add_all(slf, &Module::members(slf.cast()?), layers)
+        Self::add_all(slf.as_super(), layers)
     }
 
     fn forward<'py>(
         slf: &Bound<'py, Self>,
         input: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        Self::layers(slf)?
+        Module::layers(slf.as_super())?
             .into_iter()
             .try_fold(input, |value, (_, layer)| layer.call1((value,)))
     }
@@ -747,16 +748,16 @@ impl Sequential {
         module: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, Self>> {
         let name = Self::__len__(slf)?.to_string();
-        Self::add(slf, &Module::members(slf.cast()?), &name, module)?;
+        Module::add_layer(slf.as_super(), &name, module)?;
         Ok(slf.clone())
     }
 
     fn __len__(slf: &Bound<'_, Self>) -> PyResult<usize> {
-        Ok(Self::layers(slf)?.len())
+        Ok(Module::layers(slf.as_super())?.len())
     }
 
     fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
-        let layers = Self::layers(slf)?;
+        let layers = Module::layers(slf.as_super())?;
         PyList::new(slf.py(), layers.into_iter().map(|(_, layer)| layer))?.try_iter()
     }
 
@@ -766,20 +767,152 @@ impl Sequential {
         index: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if index.is_instance_of::<PySlice>() {
-            let layers = Self::layers(slf)?.into_iter();
+            let layers = Module::layers(slf.as_super())?.into_iter();
             let chosen = PyList::new(slf.py(), layers.collect::<Vec<_>>())?
                 .as_any()
                 .get_item(index)?;
             let named = ordered_dict(slf.py())?.call1((chosen,))?;
             return slf.get_type().call1((named,));
         }
-        Ok(Self::layer(slf, index.extract()?)?.1)
+        Ok(Module::layer(slf.as_super(), index.extract()?)?.1)
     }
 
     fn __setitem__(slf: &Bound<'_, Self>, index: isize, module: &Bound<'_, PyAny>) -> PyResult<()> {
-        let (name, _) = Self::layer(slf, index)?;
+        let (name, _) = Module::layer(slf.as_super(), index)?;
         slf.setattr(name.as_str(), module)
     }
+}
+
+/// A list of modules whose parameters belong to the model that holds it. It cannot be called.
+#[pyclass(module = "rustorch.nn", extends = Module, subclass)]
+pub(super) struct ModuleList;
+
+#[pymethods]
+impl ModuleList {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(
+        py: Python<'_>,
+        _args: &Bound<'_, PyTuple>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(Self)
+    }
+
+    #[pyo3(signature = (modules = None))]
+    fn __init__(slf: &Bound<'_, Self>, modules: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        if let Some(modules) = modules {
+            Self::extend(slf, modules)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a module at the end and returns the list itself.
+    fn append<'py>(
+        slf: &Bound<'py, Self>,
+        module: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, Self>> {
+        let name = Self::__len__(slf)?.to_string();
+        Module::add_layer(slf.as_super(), &name, module)?;
+        Ok(slf.clone())
+    }
+
+    /// Adds the modules of any iterable at the end and returns the list itself.
+    fn extend<'py>(
+        slf: &Bound<'py, Self>,
+        modules: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, Self>> {
+        // Collected first, because `modules` may be this list.
+        let modules: Vec<_> = modules.try_iter()?.collect::<PyResult<_>>()?;
+        for module in &modules {
+            Self::append(slf, module)?;
+        }
+        Ok(slf.clone())
+    }
+
+    fn __len__(slf: &Bound<'_, Self>) -> PyResult<usize> {
+        Ok(Module::layers(slf.as_super())?.len())
+    }
+
+    fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let modules = Module::layers(slf.as_super())?;
+        PyList::new(slf.py(), modules.into_iter().map(|(_, module)| module))?.try_iter()
+    }
+
+    /// One module, or for a slice a new list of the same type that shares its modules.
+    fn __getitem__<'py>(
+        slf: &Bound<'py, Self>,
+        index: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if index.is_instance_of::<PySlice>() {
+            let modules = Module::layers(slf.as_super())?;
+            let modules = PyList::new(slf.py(), modules.into_iter().map(|(_, module)| module))?;
+            return slf.get_type().call1((modules.as_any().get_item(index)?,));
+        }
+        Ok(Module::layer(slf.as_super(), index.extract()?)?.1)
+    }
+
+    fn __setitem__(slf: &Bound<'_, Self>, index: isize, module: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (name, _) = Module::layer(slf.as_super(), index)?;
+        slf.setattr(name.as_str(), module)
+    }
+}
+
+fn reject_inplace(inplace: bool) -> PyResult<()> {
+    if inplace {
+        return Err(PyNotImplementedError::new_err(
+            "dropout with inplace=True is not supported",
+        ));
+    }
+    Ok(())
+}
+
+/// While training, replaces random elements by 0 and scales up the others.
+#[pyclass(module = "rustorch.nn", extends = Module)]
+pub(super) struct Dropout {
+    #[pyo3(get)]
+    p: f64,
+}
+
+#[pymethods]
+impl Dropout {
+    #[new]
+    #[pyo3(signature = (p = 0.5, inplace = false))]
+    fn new(py: Python<'_>, p: f64, inplace: bool) -> PyResult<PyClassInitializer<Self>> {
+        reject_inplace(inplace)?;
+        crate::random::check_probability(p)?;
+        Ok(
+            PyClassInitializer::from(Module::with_members(PyDict::new(py)))
+                .add_subclass(Self { p }),
+        )
+    }
+
+    #[getter]
+    fn inplace(&self) -> bool {
+        false
+    }
+
+    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+        let training = slf.as_super().borrow().training;
+        Ok(input.dropout(slf.borrow().p, training)?)
+    }
+
+    fn extra_repr(&self, py: Python<'_>) -> PyResult<String> {
+        let p = PyFloat::new(py, self.p).repr()?;
+        Ok(format!("p={p}, inplace=False"))
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "dropout", signature = (input, p = 0.5, training = true, inplace = false))]
+pub(super) fn py_dropout(
+    input: PyRef<'_, Tensor>,
+    p: f64,
+    training: bool,
+    inplace: bool,
+) -> PyResult<Tensor> {
+    reject_inplace(inplace)?;
+    Ok(input.dropout(p, training)?)
 }
 
 /// A layer without settings that calls the tensor method of the same name.

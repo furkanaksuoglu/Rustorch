@@ -126,6 +126,15 @@ pub fn manual_seed(seed: u64) {
     *lock() = Some(Generator::new(seed));
 }
 
+pub(crate) fn check_probability(p: f64) -> Result<(), TensorError> {
+    if (0.0..=1.0).contains(&p) {
+        return Ok(());
+    }
+    Err(TensorError(format!(
+        "dropout probability has to be between 0 and 1, but got {p}"
+    )))
+}
+
 fn float_error(name: &str) -> TensorError {
     TensorError(format!("{name} needs a float dtype"))
 }
@@ -172,6 +181,34 @@ impl Tensor {
             }
             _ => Err(float_error("uniform")),
         })
+    }
+
+    /// While `training`, replace each element by 0 with probability `p` and divide the others by
+    /// `1 - p`, like `torch.nn.functional.dropout`. Otherwise, or if `p` is 0, this is the same
+    /// tensor again.
+    pub fn dropout(&self, p: f64, training: bool) -> Result<Self, TensorError> {
+        check_probability(p)?;
+        self.validate()?;
+        if !training || p == 0.0 || self.numel() == 0 {
+            return Ok(self.alias());
+        }
+        self.require_float("dropout")?;
+        if p == 1.0 {
+            return self.mul_scalar(0.0);
+        }
+        let mut mask = reserve(self.numel())?;
+        with_generator(|generator| {
+            let factor = 1.0 / (1.0 - p);
+            mask.extend((0..self.numel()).map(|_| {
+                if generator.uniform_f64() < 1.0 - p {
+                    factor
+                } else {
+                    0.0
+                }
+            }));
+        });
+        let mask = Self::from_vec(mask, self.shape.clone())?.to(self.dtype())?;
+        self.mul(&mask)
     }
 
     /// Normal random numbers with mean 0 and standard deviation 1, of a float `dtype`.

@@ -22,7 +22,11 @@ pub fn save_safetensors(path: impl AsRef<Path>, tensors: &[(&str, &Tensor)]) -> 
     let (header, tensors) = plan(tensors)?;
     // For a link, replace the file it points to.
     let path = fs::canonicalize(&path).unwrap_or_else(|_| path.as_ref().to_owned());
-    let permissions = fs::metadata(&path).ok().map(|data| data.permissions());
+    // Not those of a folder, which do not fit a file.
+    let permissions = fs::metadata(&path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .map(|data| data.permissions());
     if permissions.as_ref().is_some_and(|p| p.readonly()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

@@ -1548,7 +1548,10 @@ fn parameters(params: &Bound<'_, PyAny>) -> PyResult<Vec<Py<Tensor>>> {
 /// FileNotFoundError.
 fn file_error(error: std::io::Error) -> PyErr {
     match error.kind() {
-        std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => {
+        // Only our own errors: Windows also reports a folder as InvalidInput.
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            if error.raw_os_error().is_none() =>
+        {
             PyValueError::new_err(error.to_string())
         }
         _ => error.into(),

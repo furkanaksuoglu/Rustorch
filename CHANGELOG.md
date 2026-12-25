@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Copying model weights
+
+- Add `Module.state_dict()` and `load_state_dict(state_dict, strict=True)`, with the same names as in PyTorch. As there, `state_dict()` shares its memory with the model; `copy.deepcopy(model.state_dict())` keeps the current weights.
+- Known differences: when loading fails, no weight is changed, where PyTorch 2.9.1 still loads those that fit. A layer that overrides `state_dict` is only asked when it is the outermost one. Loading a weight from a tensor that overlaps it works, where PyTorch raises an error. Loading a tensor of shape `(1)` into a 0-dimensional weight is an error, where PyTorch allows it. After `copy.deepcopy`, tensors that shared memory, such as tied weights, are separate.
+- Not supported yet: the arguments `prefix`, `keep_vars`, `destination` and `assign`, the `state_dict` of optimizers, saving to a file, and `copy.deepcopy` of models, parameters and tensors that require gradients.
+
 ## Unreleased — Reading values
 
 - Add `item()`, `tolist()`, `float(tensor)`, `int(tensor)` and formatting such as `f"{loss:.3f}"`. In Rust, `Tensor::item` returns a `Scalar`.
@@ -22,7 +28,7 @@
   comes from Python's recursion limit.
 - Known differences: layers may be assigned before `super().__init__()`, and a parameter may be replaced with a layer; PyTorch raises an error for both.
 - `Linear` starts with the same weights as PyTorch for the same `manual_seed`. In Rust, `Linear` has `forward` and `parameters`.
-- Not supported yet: buffers, hooks, `state_dict`, `modules()`, `children()`, `apply()`, `to()`, `copy.deepcopy` and pickling, subclassing `Linear` or `Parameter`, and inputs of 3 or more dimensions.
+- Not supported yet: buffers, hooks, `modules()`, `children()`, `apply()`, `to()`, `copy.deepcopy` and pickling, subclassing `Linear` or `Parameter`, and inputs of 3 or more dimensions.
 
 ## Unreleased — Adam and AdamW optimizers
 

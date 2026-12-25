@@ -303,3 +303,19 @@ fn item_reads_one_element() {
     let total = values.sum().unwrap().item().unwrap();
     assert!(matches!(total, rustorch::Scalar::Float(value) if value == 4.0));
 }
+
+#[test]
+fn safetensors_files_keep_names_and_values() {
+    let path = std::env::temp_dir().join(format!("rustorch-{}.safetensors", std::process::id()));
+    let weight = Tensor::from_vec(vec![1.5f64, -2.0], vec![2, 1]).unwrap();
+    rustorch::save_safetensors(&path, &[("weight", &weight)]).unwrap();
+    let loaded = rustorch::load_safetensors(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].0, "weight");
+    assert_eq!(loaded[0].1.shape, [2, 1]);
+    assert_eq!(
+        loaded[0].1.sum().unwrap().item().unwrap(),
+        rustorch::Scalar::Float(-0.5)
+    );
+}

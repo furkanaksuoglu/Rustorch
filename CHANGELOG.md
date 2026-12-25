@@ -1,10 +1,17 @@
 # Changelog
 
+## Unreleased — Saving and loading weights
+
+- Add `save_file(tensors, filename)` and `load_file(filename)` in `rustorch.safetensors`, for example `save_file(model.state_dict(), "model.safetensors")`. The files are identical to those of the official `safetensors` package. In Rust, use `save_safetensors` and `load_safetensors`. There is still no runtime dependency.
+- Saving writes a temporary file next to the target and then replaces the target, so a failure keeps the earlier version. The new file has the permissions of the one it replaces, and read-only files are not replaced.
+- Differences from the official package: tensors that share memory, such as tied weights, are saved separately, and noncontiguous tensors are saved too, where it raises an error. A wrong file raises a ValueError, not a `SafetensorError`. The argument `metadata`, and the metadata in a file, are not supported; loading ignores it.
+- Files with other dtypes, such as F16, BF16 and I32, cannot be loaded yet.
+
 ## Unreleased — Copying model weights
 
 - Add `Module.state_dict()` and `load_state_dict(state_dict, strict=True)`, with the same names as in PyTorch. As there, `state_dict()` shares its memory with the model; `copy.deepcopy(model.state_dict())` keeps the current weights.
 - Known differences: when loading fails, no weight is changed, where PyTorch 2.9.1 still loads those that fit. A layer that overrides `state_dict` is only asked when it is the outermost one. Loading a weight from a tensor that overlaps it works, where PyTorch raises an error. Loading a tensor of shape `(1)` into a 0-dimensional weight is an error, where PyTorch allows it. After `copy.deepcopy`, tensors that shared memory, such as tied weights, are separate.
-- Not supported yet: the arguments `prefix`, `keep_vars`, `destination` and `assign`, the `state_dict` of optimizers, saving to a file, and `copy.deepcopy` of models, parameters and tensors that require gradients.
+- Not supported yet: the arguments `prefix`, `keep_vars`, `destination` and `assign`, the `state_dict` of optimizers, and `copy.deepcopy` of models, parameters and tensors that require gradients.
 
 ## Unreleased — Reading values
 

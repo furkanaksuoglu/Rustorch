@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — A small GPT
+
+- Add `examples/gpt.py`, which trains a small GPT on Shakespeare in a few minutes, saves it, and writes new text. The first run downloads the text, about 1 MB. With `--text` it learns from another file.
+
 ## Unreleased — Sampling
 
 - Add `rustorch.randint`, `multinomial`, `argmax` and `argmin`, the last three also as tensor methods. In Rust, use the methods of `Tensor` with these names.

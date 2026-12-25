@@ -1357,7 +1357,11 @@ impl Tensor {
             if value.ndim() > 0 && value.numel() == view.numel() {
                 let mut source = value.alias();
                 if value.shape != view.shape {
-                    source = source.without_dims(|dim| dim < extra);
+                    // PyTorch calls `view` here, which also resets the strides of size-1
+                    // dimensions; the overlap check compares them.
+                    if let Some(strides) = value.view_strides(shape)? {
+                        source = value.view_of(value.offset, shape.to_vec(), strides);
+                    }
                     for _ in 0..covered {
                         // PyTorch expands a zero-dimensional value with stride 0.
                         let stride = match source.ndim() {

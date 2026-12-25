@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Overlap checks with size-1 dimensions
+
+- Fix `a[...] = b` when both share memory and `b` has reordered size-1 dimensions: a few such writes raised the overlap error where PyTorch allows them, or the reverse.
+
 ## Unreleased — Views
 
 - **Behavior change: indexing with integers, slices, `None` and `...`, and `transpose`, `permute`, `t()`, `.T`, `view`, `flatten`, `squeeze` and `unsqueeze`, now return views that share memory with the source, as in PyTorch.** Writing to one changes the other, so `t[0][1] = 5` now changes `t`. `reshape`, `flatten` and `contiguous` copy only when the strides require it, and `to` with the same dtype shares the data. Use `clone()` for an independent copy. Lists, index tensors and masks still return copies.

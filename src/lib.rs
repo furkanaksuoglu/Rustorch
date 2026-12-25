@@ -1396,6 +1396,72 @@ impl Tensor {
         self.reduce(ReduceOp::Amin)
     }
 
+    /// The int64 position of the largest element along `dim`, or in the flattened tensor without
+    /// a `dim`. The first of equal elements wins, and NaN counts as the largest.
+    pub fn argmax(&self, dim: Option<isize>, keepdim: bool) -> Result<Self, TensorError> {
+        self.arg_extremum("argmax", dim, keepdim)
+    }
+
+    /// The position of the smallest element, like `argmax`; NaN counts as the smallest.
+    pub fn argmin(&self, dim: Option<isize>, keepdim: bool) -> Result<Self, TensorError> {
+        self.arg_extremum("argmin", dim, keepdim)
+    }
+
+    fn arg_extremum(
+        &self,
+        name: &str,
+        dim: Option<isize>,
+        keepdim: bool,
+    ) -> Result<Self, TensorError> {
+        self.validate()?;
+        if self.dtype() == DType::Bool {
+            return Err(TensorError(format!(
+                "{name}(): does not support bool input"
+            )));
+        }
+        let dim = dim
+            .map(|dim| wrap_dim(dim, self.ndim().max(1)))
+            .transpose()?;
+        // The size of a group, how far apart its elements are, and the result's shape.
+        let (len, inner, shape) = match dim.filter(|_| self.ndim() > 0) {
+            Some(dim) => {
+                let mut shape = self.shape.clone();
+                if keepdim {
+                    shape[dim] = 1;
+                } else {
+                    shape.remove(dim);
+                }
+                if self.shape[dim] == 0 {
+                    return Err(TensorError(format!(
+                        "{name}(): Expected reduction dim {dim} to have non-zero size."
+                    )));
+                }
+                let inner = if self.numel() == 0 {
+                    0
+                } else {
+                    self.shape[dim + 1..].iter().product()
+                };
+                (self.shape[dim], inner, shape)
+            }
+            None if self.numel() == 0 => {
+                return Err(TensorError(format!(
+                    "{name}(): Expected reduction dim to be specified for input.numel() == 0."
+                )))
+            }
+            None => (
+                self.numel(),
+                1,
+                vec![1; if keepdim { self.ndim() } else { 0 }],
+            ),
+        };
+        let positions = if inner == 0 {
+            Vec::new()
+        } else {
+            self.dense()?.arg_extremum(len, inner, name == "argmax")?
+        };
+        Self::from_vec(positions, shape)
+    }
+
     /// The strides that show the same elements as `shape` without copying, if there are any.
     /// Follows PyTorch's `computeStride`: a dimension of `shape` may only span dimensions
     /// of `self` that are next to each other in storage.

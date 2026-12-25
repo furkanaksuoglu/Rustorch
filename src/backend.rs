@@ -1173,6 +1173,55 @@ impl Storage {
         }))
     }
 
+    /// For groups of `len` elements that are `inner` apart, the position of the largest (or
+    /// smallest) one in its group: the first of equal ones, and the first NaN before all others.
+    /// No size may be 0.
+    pub fn arg_extremum(
+        &self,
+        len: usize,
+        inner: usize,
+        largest: bool,
+    ) -> Result<Vec<i64>, TensorError> {
+        fn compute<T: Copy>(
+            input: &[T],
+            (len, inner): (usize, usize),
+            better: impl Fn(T, T) -> bool,
+        ) -> Result<Vec<i64>, TensorError> {
+            let mut output = reserve(input.len() / len)?;
+            for block in input.chunks_exact(len * inner) {
+                for start in 0..inner {
+                    let mut best = 0;
+                    for position in 1..len {
+                        if better(block[start + position * inner], block[start + best * inner]) {
+                            best = position;
+                        }
+                    }
+                    output.push(best as i64);
+                }
+            }
+            Ok(output)
+        }
+        let sizes = (len, inner);
+        let Self::Cpu(input) = self;
+        match (input, largest) {
+            (CpuData::Bool(_), _) => Err(TensorError("argmax does not support bool".into())),
+            (CpuData::Int64(input), true) => compute(input, sizes, |a, b| a > b),
+            (CpuData::Int64(input), false) => compute(input, sizes, |a, b| a < b),
+            (CpuData::Float32(input), true) => {
+                compute(input, sizes, |a, b| a > b || (a.is_nan() && !b.is_nan()))
+            }
+            (CpuData::Float32(input), false) => {
+                compute(input, sizes, |a, b| a < b || (a.is_nan() && !b.is_nan()))
+            }
+            (CpuData::Float64(input), true) => {
+                compute(input, sizes, |a, b| a > b || (a.is_nan() && !b.is_nan()))
+            }
+            (CpuData::Float64(input), false) => {
+                compute(input, sizes, |a, b| a < b || (a.is_nan() && !b.is_nan()))
+            }
+        }
+    }
+
     /// Reduce, for each output base offset, the elements at `base + offset`.
     pub fn reduce_gathered(
         &self,

@@ -61,6 +61,16 @@ impl Generator {
         (bits & ((1 << 53) - 1)) as f64 / (1u64 << 53) as f64
     }
 
+    /// A whole number below `range`.
+    fn below(&mut self, range: u64) -> u64 {
+        // PyTorch uses 64 bits once 32 would make some numbers noticeably more likely.
+        if range >= 1 << 28 {
+            (u64::from(self.next_u32()) << 32 | u64::from(self.next_u32())) % range
+        } else {
+            u64::from(self.next_u32()) % range
+        }
+    }
+
     fn normal(&mut self) -> f64 {
         if let Some(spare) = self.spare_normal.take() {
             return spare;
@@ -181,6 +191,117 @@ impl Tensor {
             }
             _ => Err(float_error("uniform")),
         })
+    }
+
+    /// Random int64 numbers from `low` up to but not including `high`.
+    pub fn randint(low: i64, high: i64, shape: Vec<usize>) -> Result<Self, TensorError> {
+        if low >= high {
+            return Err(TensorError(format!(
+                "random_ expects 'from' to be less than 'to', but got from={low} >= to={high}"
+            )));
+        }
+        let len = layout(&shape)?.0;
+        let range = high.abs_diff(low);
+        let mut values = reserve(len)?;
+        with_generator(|generator| {
+            values.extend((0..len).map(|_| low.wrapping_add_unsigned(generator.below(range))));
+        });
+        Self::from_vec(values, shape)
+    }
+
+    /// Choose `num_samples` positions from each row of a 1-D or 2-D tensor, where each element
+    /// is the weight of its position, like `torch.multinomial`. Without `replacement`, a row
+    /// gives every position at most once.
+    pub fn multinomial(&self, num_samples: usize, replacement: bool) -> Result<Self, TensorError> {
+        self.validate()?;
+        let (rows, choices) = match self.shape[..] {
+            [choices] => (1, choices),
+            [rows, choices] => (rows, choices),
+            _ => return Err(TensorError("prob_dist must be 1 or 2 dim".into())),
+        };
+        let single = match self.dtype() {
+            DType::Float32 => true,
+            DType::Float64 => false,
+            dtype => {
+                return Err(TensorError(format!(
+                    "multinomial only supports floating-point dtypes for input, got: {dtype}"
+                )))
+            }
+        };
+        if num_samples == 0 {
+            return Err(TensorError("cannot sample n_sample <= 0 samples".into()));
+        }
+        if !replacement && num_samples > choices {
+            return Err(TensorError(
+                "cannot sample n_sample > prob_dist.size(-1) samples without replacement".into(),
+            ));
+        }
+        let weights = self.to(DType::Float64)?.dense()?;
+        let weights = weights
+            .cpu_values::<f64>()
+            .ok_or_else(|| TensorError("internal error: cannot read the weights".into()))?;
+        if weights.iter().any(|&w| !w.is_finite() || w < 0.0) {
+            return Err(TensorError(
+                "probability tensor contains either `inf`, `nan` or element < 0".into(),
+            ));
+        }
+        let mut shape = self.shape.clone();
+        shape[self.ndim() - 1] = num_samples;
+        let len = layout(&shape)?.0;
+        if rows > 0
+            && (choices == 0
+                || weights
+                    .chunks_exact(choices)
+                    .any(|row| row.iter().all(|&w| w == 0.0)))
+        {
+            return Err(TensorError(
+                "invalid multinomial distribution (sum of probabilities <= 0)".into(),
+            ));
+        }
+        // PyTorch calculates in the dtype of the weights.
+        let round = |value: f64| {
+            if single {
+                f64::from(value as f32)
+            } else {
+                value
+            }
+        };
+        let mut chosen = reserve(len)?;
+        let mut row_values: Vec<f64> = reserve(choices)?;
+        let mut order: Vec<usize> = reserve(choices)?;
+        with_generator(|generator| {
+            for row in weights.chunks_exact(choices.max(1)) {
+                row_values.clear();
+                if replacement && num_samples > 1 {
+                    // Find random numbers in the running total of the weights.
+                    let mut total = 0.0;
+                    row_values.extend(row.iter().map(|&weight| {
+                        total = round(total + weight);
+                        total
+                    }));
+                    row_values
+                        .iter_mut()
+                        .for_each(|sum| *sum = round(*sum / total));
+                    row_values[choices - 1] = 1.0;
+                    chosen.extend((0..num_samples).map(|_| {
+                        let uniform = generator.uniform_f64();
+                        row_values.partition_point(|&sum| sum < uniform) as i64
+                    }));
+                } else {
+                    // The largest weights after dividing by exponential random numbers.
+                    row_values.extend(
+                        row.iter().map(|&weight| {
+                            round(weight / round(-(-generator.uniform_f64()).ln_1p()))
+                        }),
+                    );
+                    order.clear();
+                    order.extend(0..choices);
+                    order.sort_by(|&a, &b| row_values[b].total_cmp(&row_values[a]));
+                    chosen.extend(order[..num_samples].iter().map(|&position| position as i64));
+                }
+            }
+        });
+        Self::from_vec(chosen, shape)
     }
 
     /// While `training`, replace each element by 0 with probability `p` and divide the others by

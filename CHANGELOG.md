@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Autograd for prod, amax and amin
+
+- Add gradients for `prod`, `amax` and `amin` over all or selected dimensions, with PyTorch's rules: equal extremes share the gradient, and `prod` never divides by zero when some elements are 0.
+- Every operation on float tensors now supports gradients, except assignment and in-place operators, which still raise an error on tensors that require them.
+
 ## Unreleased — Autograd for where, clamp, maximum, minimum, cat and stack
 
 - Add gradients for `where`, `clamp` with number or tensor bounds, `maximum`, `minimum`, `cat` and `stack`, with PyTorch's rules for ties, NaN and crossed bounds. `t.clamp(min=0)` can be used as ReLU (its gradient at exactly 0 is 1, unlike `torch.relu`, which gives 0), so small neural networks can be trained; a test trains one for 100 steps and compares every weight with PyTorch.

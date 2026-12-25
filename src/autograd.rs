@@ -61,6 +61,10 @@ pub(crate) enum Rule {
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
     Mean(Vec<usize>),
+    /// Also the reduced dimension (None for all), and the saved input and result.
+    Product(Vec<usize>, Option<usize>, Saved),
+    /// `amax` and `amin`, saving the input and the result.
+    Extremum(Vec<usize>, Saved),
     /// `reshape`, `squeeze` and others that keep the order of the elements.
     Reshape,
     /// The input dimension that each result dimension comes from.
@@ -190,6 +194,47 @@ pub(crate) fn saved_quotient(left: &Tensor, right: &Tensor) -> Result<Saved, Ten
 /// Save the one value that a derivative needs.
 pub(crate) fn save(tensor: &Tensor) -> Result<Saved, TensorError> {
     Ok(Mutex::new(Some([Some(tensor.snapshot()?), None])))
+}
+
+/// Save the input and the result of a reduction.
+pub(crate) fn save_with_result(input: &Tensor, result: &Tensor) -> Result<Saved, TensorError> {
+    Ok(Mutex::new(Some([
+        Some(input.snapshot()?),
+        Some(result.snapshot()?),
+    ])))
+}
+
+/// The gradient of `prod` over `dim` (all dimensions if None), with PyTorch's formulas.
+/// `gradient` and `result` have size 1 in the reduced dimensions.
+fn product_gradient(
+    gradient: &Tensor,
+    input: &Tensor,
+    result: &Tensor,
+    dim: Option<usize>,
+) -> Result<Tensor, TensorError> {
+    if input.ndim() == 0 {
+        return Ok(gradient.alias());
+    }
+    let is_zero = input
+        .compare_scalar(0.0, Comparison::Eq)?
+        .to(DType::Int64)?;
+    let zeros = is_zero.sum()?;
+    if zeros.compare_scalar(0, Comparison::Eq)?.is_truthy()? {
+        return gradient.mul(&result.div(input)?);
+    }
+    if dim.is_none() && zeros.compare_scalar(1, Comparison::Gt)?.is_truthy()? {
+        return Tensor::zeros_dtype(input.shape.clone(), input.dtype());
+    }
+    // Dividing by zero is impossible: multiply all the other elements instead.
+    let (len, inner) = match dim {
+        Some(dim) => (input.shape[dim], input.shape[dim + 1..].iter().product()),
+        None => (input.numel(), 1),
+    };
+    let others = Tensor {
+        storage: input.dense()?.products_of_others(len, inner)?.into(),
+        ..input.snapshot()?
+    };
+    gradient.mul(&others)
 }
 
 /// Where every given condition holds; None if none is given.
@@ -480,6 +525,26 @@ impl Node {
                 vec![Some(gradient.neg()?.mul(&result.mul(&result)?)?)]
             }
             Rule::Sum(kept) => vec![Some(expand(&gradient, kept, &self.inputs[0])?)],
+            Rule::Product(kept, dim, saved) => {
+                let [input, result] = take(saved)?;
+                let result = with_shape(&one(result)?, kept)?;
+                let gradient = with_shape(&gradient, kept)?;
+                vec![Some(product_gradient(
+                    &gradient,
+                    &one(input)?,
+                    &result,
+                    *dim,
+                )?)]
+            }
+            Rule::Extremum(kept, saved) => {
+                let [input, result] = take(saved)?;
+                // Equal extremes share the gradient; NaN gives 0 / 0 = NaN, as in PyTorch.
+                let chosen =
+                    one(input)?.compare(&with_shape(&one(result)?, kept)?, Comparison::Eq)?;
+                let count = sum_to(chosen.to(DType::Int64)?, kept)?;
+                let gradient = with_shape(&gradient, kept)?;
+                vec![Some(gradient.mul(&chosen)?.div(&count)?)]
+            }
             Rule::Mean(kept) => {
                 let input = &self.inputs[0];
                 let size = |shape: &[usize]| shape.iter().product::<usize>();

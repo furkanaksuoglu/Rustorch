@@ -1043,6 +1043,51 @@ impl Storage {
         Ok(())
     }
 
+    /// For every element, the product of the other elements in its group of `len`, which are
+    /// `inner` apart. Multiplies the products before and after it, so zeros are no problem.
+    /// Like PyTorch's `cumprod`, float32 keeps the running products in float64.
+    pub fn products_of_others(&self, len: usize, inner: usize) -> Result<Self, TensorError> {
+        fn products<T: Arith + Cast>(
+            input: &[T],
+            len: usize,
+            inner: usize,
+            round: impl Fn(f64) -> T,
+        ) -> Result<Vec<T>, TensorError> {
+            let mut output = reserve(input.len())?;
+            output.resize(input.len(), T::ONE);
+            let block = len * inner;
+            if block == 0 {
+                return Ok(output);
+            }
+            for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
+                for start in 0..inner {
+                    let positions = || (start..block).step_by(inner);
+                    let mut before = 1.0;
+                    for at in positions() {
+                        output[at] = round(before);
+                        before *= input[at].to_f64();
+                    }
+                    let mut after = 1.0;
+                    for at in positions().rev() {
+                        output[at] = output[at].mul(round(after));
+                        after *= input[at].to_f64();
+                    }
+                }
+            }
+            Ok(output)
+        }
+        let Self::Cpu(input) = self;
+        Ok(Self::Cpu(match input {
+            CpuData::Float32(input) => {
+                CpuData::Float32(products(input, len, inner, |value| value as f32)?)
+            }
+            CpuData::Float64(input) => {
+                CpuData::Float64(products(input, len, inner, |value| value)?)
+            }
+            _ => return Err(TensorError("products_of_others needs a float dtype".into())),
+        }))
+    }
+
     /// Reduce, for each output base offset, the elements at `base + offset`.
     pub fn reduce_gathered(
         &self,

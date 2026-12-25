@@ -206,11 +206,11 @@ def saves_result_twice(library):
     y.backward()
 
 
-def special(operation):
-    values = [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 2.0, -3.0, 0.5, 1e30, 1e-30, -1e30]
+def special(operation, values=None):
+    values = values or [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 2.0, -3.0, 0.5, 1e30, 1e-30, -1e30]
 
     def run(library):
-        x = make(library, values, (11,))
+        x = make(library, values, (len(values),))
         operation(x).sum().backward()
         return x.grad
     return run
@@ -306,6 +306,7 @@ def run_twice(function):
 
 
 BEHAVIOR = {
+    "prod_twice!": run_twice(lambda lib, x: x.prod()), "amax_twice!": run_twice(lambda lib, x: x.amax()),
     "maximum_twice!": run_twice(lambda lib, x: x.maximum(x.detach())), "clamp_twice!": run_twice(lambda lib, x: x.clamp(min=0)),
     "where_twice!": run_twice(lambda lib, x: lib.where(x > 0, x, 0.0)), "cat_twice": run_twice(lambda lib, x: lib.cat([x, x])),
     "view_twice": view_twice, "list_index_twice!": list_index_twice, "list_index_retained": list_index_retained,
@@ -316,6 +317,7 @@ BEHAVIOR = {
     "special_exp": special(lambda x: x.exp()), "special_log": special(lambda x: x.log()),
     "special_sqrt": special(lambda x: x.sqrt()), "special_div": special(lambda x: x / x.detach()),
     "special_divisor": special(lambda x: x.detach() / x), "special_reciprocal": special(lambda x: 3 / x),
+    "prod_large": special(lambda x: x.prod(), [1e30, 1e20, 0.0, 2.0]), "prod_small": special(lambda x: x.prod(0), [1e-20, 1e-30, 1e30, 0.0]),
     "frozen": frozen, "frozen_after_use": frozen_after_use, "train": train, "no_grad": no_grad,
     "update_leaf!": update_leaf, "write_detached": write_detached,
     "not_tracked!": lambda lib: make(lib, [1.0], (1,), requires_grad=False).backward(),
@@ -368,8 +370,25 @@ SELECTIONS = {
     "cat_skips_empty": lambda lib, a, b, c: lib.cat([a, b[0, :0], c]),
 }
 
+# Reductions of a (2, 3, 4) tensor, whose values are listed in REDUCED_VALUES.
+REDUCTIONS = {
+    "prod": lambda x: x.prod(), "prod_dim": lambda x: x.prod(1), "prod_first": lambda x: x.prod(0, keepdim=True), "prod_last": lambda x: x.prod(-1),
+    "prod_view": lambda x: x.transpose(0, 2).prod(1), "prod_one": lambda x: x[:, :1].prod(1), "prod_zero_dim": lambda x: x[0, 0, 1].prod(),
+    "prod_empty": lambda x: x[:, :0].prod(1), "prod_all_empty": lambda x: x[:, :0].prod(),
+    "amax": lambda x: x.amax(), "amax_dim": lambda x: x.amax(1), "amax_dims": lambda x: x.amax((0, 2)), "amax_keepdim": lambda x: x.amax(-1, keepdim=True),
+    "amax_view": lambda x: x.permute(2, 0, 1).amax(0), "amax_zero_dim": lambda x: x[0, 0, 1].amax(),
+    "amin": lambda x: x.amin(), "amin_dim": lambda x: x.amin(0), "amin_dims": lambda x: x.amin((1, 2)), "amin_keepdim": lambda x: x.amin((0, 1), keepdim=True),
+}
+REDUCED_VALUES = {
+    "distinct": [((i * 7) % 5 - 1.5) / 2 for i in range(24)],
+    "ties": [1.5 if i % 5 in (0, 1, 3) else -0.5 for i in range(24)],
+    "one_zero": [0.0 if i == 6 else ((i * 7) % 5 - 1.5) / 2 for i in range(24)],
+    "zeros": [(i % 7 - 3) / 2 if i % 5 in (0, 2) else 0.0 for i in range(24)],
+    "nan": [float("nan") if i == 9 else (i % 6 - 2.5) / 2 for i in range(24)],
+    "infinity": [float("inf") if i in (3, 9) else ((i * 7) % 5 - 1.5) / 2 for i in range(24)],
+}
+
 UNSUPPORTED = {
-    "prod": lambda x: x.prod(), "amax": lambda x: x.amax(), "amin": lambda x: x.amin(0),
     "assign_value": lambda x: rustorch.Tensor.zeros([3, 2]).__setitem__(slice(None), x),
     "in_place_value": lambda x: rustorch.Tensor.zeros([3, 2]).__iadd__(x), "in_place_result": lambda x: (x * 1).__iadd__(1),
     "in_place_row": lambda x: x[0].__iadd__(1), "assign_result": lambda x: (x * 1).__setitem__(0, 1.0),
@@ -498,6 +517,21 @@ def test_neural_network_training(request, index):
         return parameters[index].detach()
 
     compare(request, "autograd.network", {"parameter": index}, lambda: run(torch), lambda: run(rustorch), atol=1e-9, rtol=1e-9)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("values", REDUCED_VALUES)
+@pytest.mark.parametrize("name", REDUCTIONS)
+def test_reduction_gradients(request, name, values, dtype):
+    def run(library):
+        x = make(library, REDUCED_VALUES[values], (2, 3, 4), dtype)
+        out = REDUCTIONS[name](x)
+        out.backward(make(library, [weight + 0.1 for weight in numbers(out.shape, 5)], out.shape, dtype, False))
+        return x.grad
+
+    # Products round differently in a different order.
+    limit = (1e-14 if dtype == "float64" else 1e-6) if name.startswith("prod") else 0.0
+    compare(request, f"backward.{name}", {"values": values}, lambda: run(torch), lambda: run(rustorch), atol=limit, rtol=limit)
 
 
 @pytest.mark.parametrize("name", VIEWS)

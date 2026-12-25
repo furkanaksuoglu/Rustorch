@@ -1047,9 +1047,6 @@ impl Tensor {
     ) -> Result<Self, TensorError> {
         self.validate()?;
         let reduced = self.reduction_dims(dims)?;
-        if !matches!(operation, ReduceOp::Sum | ReduceOp::Mean) {
-            autograd::reject(&format!("{operation:?}").to_lowercase(), &[self])?;
-        }
         if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty()) {
             if let Some(dim) = reduced.iter().find(|&&dim| self.shape[dim] == 0) {
                 let name = if matches!(operation, ReduceOp::Amax) {
@@ -1108,12 +1105,19 @@ impl Tensor {
             shape,
             strides,
         }
-        .recorded(&[self], |_| {
+        .recorded(&[self], |result| {
             let mut kept = self.shape.clone();
             reduced.iter().for_each(|&dim| kept[dim] = 1);
             Ok(match operation {
+                ReduceOp::Sum => Rule::Sum(kept),
                 ReduceOp::Mean => Rule::Mean(kept),
-                _ => Rule::Sum(kept),
+                ReduceOp::Prod => {
+                    let dim = reduced.first().copied().filter(|_| !dims.is_empty());
+                    Rule::Product(kept, dim, autograd::save_with_result(self, result)?)
+                }
+                ReduceOp::Amax | ReduceOp::Amin => {
+                    Rule::Extremum(kept, autograd::save_with_result(self, result)?)
+                }
             })
         })
     }

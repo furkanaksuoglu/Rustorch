@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — SGD optimizer
+
+- Add `rustorch.optim.SGD` with `lr`, `momentum`, `dampening`, `weight_decay`, `nesterov` and `maximize`, `step()` and `zero_grad()`. In Rust, `Sgd::step` takes the parameters. A test trains a classifier from the same seed in both libraries and compares every weight.
+- Known differences: passing the same parameter twice is an error, where PyTorch 2.9.1 warns. Parameter groups, closures, `state_dict`, subclassing, a tensor as `lr`, and the arguments `foreach`, `fused`, `differentiable` and `set_to_none` are not supported; `zero_grad()` always sets the gradients to None. Change the learning rate with `optimizer.lr`, not `optimizer.param_groups`.
+
 ## Unreleased — Random numbers
 
 - Add `manual_seed`, `rand` and `randn` for float32 and float64. The same seed gives the same numbers as PyTorch on the CPU: exactly for `rand`, and within rounding for `randn`. Without a seed, the numbers differ on every run.

@@ -19,12 +19,14 @@ use std::sync::Arc;
 mod autograd;
 mod backend;
 mod losses;
+mod optim;
 mod random;
 pub use autograd::no_grad;
 use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
 pub use losses::Reduction;
+pub use optim::{Sgd, SgdOptions};
 pub use random::manual_seed;
 
 #[cfg(feature = "python")]

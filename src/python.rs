@@ -3,7 +3,9 @@
 // PyResult, which current clippy flags; PyO3 0.23 removed the conversion.
 #![allow(clippy::useless_conversion)]
 
-use crate::{Comparison, DType, Reduction, Scalar, Tensor, TensorError, TensorIndex};
+use crate::{
+    Comparison, DType, Reduction, Scalar, Sgd, SgdOptions, Tensor, TensorError, TensorIndex,
+};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyUserWarning, PyValueError};
 use pyo3::prelude::*;
@@ -1247,8 +1249,99 @@ fn py_randn(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
     Ok(Tensor::randn(new_size(size)?, dtype.parse()?)?)
 }
 
-/// Add `rustorch.nn.functional`, importable by that name.
-fn add_functional(module: &Bound<'_, PyModule>) -> PyResult<()> {
+/// `rustorch.optim.SGD`. It keeps the Python tensors, so it sees later `requires_grad_` calls.
+#[pyclass(name = "SGD", module = "rustorch.optim")]
+struct PySgd {
+    parameters: Vec<Py<Tensor>>,
+    optimizer: Sgd,
+}
+
+#[pymethods]
+impl PySgd {
+    #[new]
+    #[pyo3(signature = (params, lr = 1e-3, momentum = 0.0, dampening = 0.0, weight_decay = 0.0, nesterov = false, *, maximize = false))]
+    #[allow(clippy::too_many_arguments)] // PyTorch's arguments.
+    fn new(
+        params: &Bound<'_, PyAny>,
+        lr: f64,
+        momentum: f64,
+        dampening: f64,
+        weight_decay: f64,
+        nesterov: bool,
+        maximize: bool,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            parameters: parameters(params)?,
+            optimizer: Sgd::new(SgdOptions {
+                lr,
+                momentum,
+                dampening,
+                weight_decay,
+                nesterov,
+                maximize,
+            })?,
+        })
+    }
+
+    #[getter]
+    fn lr(&self) -> f64 {
+        self.optimizer.lr()
+    }
+
+    #[setter]
+    fn set_lr(&mut self, lr: f64) {
+        self.optimizer.set_lr(lr);
+    }
+
+    fn step(&mut self, py: Python<'_>) -> PyResult<()> {
+        let parameters: Vec<_> = self.parameters.iter().map(|p| p.borrow(py)).collect();
+        let parameters: Vec<&Tensor> = parameters.iter().map(|p| &**p).collect();
+        Ok(self.optimizer.step(&parameters)?)
+    }
+
+    fn zero_grad(&self, py: Python<'_>) {
+        for parameter in &self.parameters {
+            parameter.borrow(py).clear_grad();
+        }
+    }
+}
+
+/// The tensors that an optimizer updates, from any iterable.
+fn parameters(params: &Bound<'_, PyAny>) -> PyResult<Vec<Py<Tensor>>> {
+    if params.is_instance_of::<Tensor>() {
+        return Err(PyTypeError::new_err(
+            "params argument given to the optimizer should be an iterable of Tensors",
+        ));
+    }
+    let mut parameters: Vec<Py<Tensor>> = Vec::new();
+    for item in params.iter()? {
+        let item = item?;
+        let parameter = item.downcast::<Tensor>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "optimizer can only optimize Tensors, but one of the params is {}",
+                type_name(&item)
+            ))
+        })?;
+        if !parameter.borrow().is_leaf() {
+            return Err(PyValueError::new_err("can't optimize a non-leaf Tensor"));
+        }
+        if parameters.iter().any(|other| other.is(parameter)) {
+            return Err(PyValueError::new_err(
+                "optimizer got the same parameter twice",
+            ));
+        }
+        parameters.push(parameter.clone().unbind());
+    }
+    if parameters.is_empty() {
+        return Err(PyValueError::new_err(
+            "optimizer got an empty parameter list",
+        ));
+    }
+    Ok(parameters)
+}
+
+/// Add `rustorch.nn.functional` and `rustorch.optim`, importable by those names.
+fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     let functional = PyModule::new_bound(py, "rustorch.nn.functional")?;
     functional.add_function(wrap_pyfunction!(py_mse_loss, &functional)?)?;
@@ -1256,10 +1349,14 @@ fn add_functional(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let nn = PyModule::new_bound(py, "rustorch.nn")?;
     nn.add("functional", &functional)?;
     module.add("nn", &nn)?;
-    // `import rustorch.nn.functional` looks here before it searches for files.
+    let optim = PyModule::new_bound(py, "rustorch.optim")?;
+    optim.add_class::<PySgd>()?;
+    module.add("optim", &optim)?;
+    // `import rustorch.optim` looks here before it searches for files.
     let modules = py.import_bound("sys")?.getattr("modules")?;
     modules.set_item("rustorch.nn", nn)?;
-    modules.set_item("rustorch.nn.functional", functional)
+    modules.set_item("rustorch.nn.functional", functional)?;
+    modules.set_item("rustorch.optim", optim)
 }
 
 thread_local! {
@@ -1301,5 +1398,5 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_manual_seed, module)?)?;
     module.add_function(wrap_pyfunction!(py_rand, module)?)?;
     module.add_function(wrap_pyfunction!(py_randn, module)?)?;
-    add_functional(module)
+    add_submodules(module)
 }

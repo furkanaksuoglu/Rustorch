@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Random numbers
+
+- Add `manual_seed`, `rand` and `randn` for float32 and float64. The same seed gives the same numbers as PyTorch on the CPU: exactly for `rand`, and within rounding for `randn`. Without a seed, the numbers differ on every run.
+- Not supported yet: separate `Generator` objects (so `manual_seed` returns None), `randint`, `randperm`, passing the size by name, and the arguments `requires_grad` (use `requires_grad_()`), `device` and `generator`. The seed must be an int; PyTorch also converts floats and strings.
+
 ## Unreleased — Loss functions
 
 - Add `cross_entropy` and `mse_loss` in `rustorch.nn.functional`, with gradients and the `none`, `mean` and `sum` reductions. In Rust they are `Tensor` methods that take a `Reduction`.

@@ -10,7 +10,7 @@
 - `rustorch.save` and `rustorch.load` use PyTorch's file format. Loading never runs code from the file.
 - Models can be copied with `copy.deepcopy`, and layers can be subclassed with other arguments.
 - Changed: `x.data` is a tensor, as in PyTorch, and no longer a list; use `x.flatten().tolist()`. `x.ndim` is a number and no longer a method.
-- In Rust: `Tensor::gradients`, `with_index`, `pow`, `expand`, `repeat`, `gather`, `sort`, `max_dim`, `var_dims`, `floor_divide`, `remainder`, `fmod`, `floor`, `sin`, `log1p` and others, and `conv2d_with` with `ConvOptions`.
+- In Rust: `Tensor::gradients`, `pow`, `expand`, `repeat`, `gather`, `sort`, `max_dim`, `var_dims`, `floor_divide`, `remainder`, `fmod`, `floor`, `sin`, `log1p` and others, and `conv2d_with` with `ConvOptions`.
 - Random numbers that differ from PyTorch's: `bernoulli`, `nn.init.trunc_normal_` and `WeightedRandomSampler`.
 
 ## Unreleased — BatchNorm and average pooling

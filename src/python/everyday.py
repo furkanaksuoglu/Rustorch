@@ -40,7 +40,7 @@ def tensor_type(name, dtype):
                 return rt.zeros(*data or (0,), dtype=dtype)
             return rt.tensor(*data, dtype=dtype)
 
-    return Kind(name, (), {"__module__": "rustorch"})
+    return Kind(name, (), {"__module__": "rustorch", "dtype": dtype})
 
 
 def only_float32(dtype):
@@ -112,11 +112,11 @@ def install():
     for name in ("zeros", "ones", "rand", "randn", "arange", "randint"):
         setattr(rt, name, _tensors.creator(getattr(rt, name)))
     _tensors.install()
-    names = """Size dtype device tensor as_tensor from_numpy full randint_like eye linspace randperm equal isclose allclose
+    names = """Size dtype device tensor as_tensor from_numpy full randint_like eye linspace randperm inference_mode equal isclose allclose
     set_grad_enabled enable_grad no_grad is_grad_enabled"""
     add(rt, names, vars(_tensors))
     add(rt, "save load", {"save": save, "load": load})
-    rt.empty, rt.inference_mode, rt.concat = rt.zeros, no_grad, rt.cat
+    rt.empty, rt.concat = rt.zeros, rt.cat
     for name in ("zeros", "ones", "rand", "randn", "full", "empty"):
         setattr(rt, f"{name}_like", _tensors.like(getattr(rt, name)))
     for name in _tensors.FUNCTIONS:

@@ -87,6 +87,9 @@ pub(crate) enum Rule {
     Windows(Windows),
     /// Average pooling.
     Averages(Regions),
+    /// `input[index] = value`: the elements that come from the value.
+    #[cfg(feature = "python")]
+    Assign(Region),
     /// Index tensors: the position of each result element in a contiguous input.
     Elements(Mutex<Option<Arc<Vec<usize>>>>),
     /// `where`, `clamp`, `maximum` and `minimum`: each result element comes from one input.
@@ -95,6 +98,20 @@ pub(crate) enum Rule {
     Join {
         dim: usize,
         new_dim: bool,
+    },
+}
+
+/// Elements of a contiguous tensor that an index selects.
+#[cfg(feature = "python")]
+pub(crate) enum Region {
+    View {
+        offset: usize,
+        shape: Vec<usize>,
+        strides: Vec<usize>,
+    },
+    Elements {
+        offsets: Vec<usize>,
+        shape: Vec<usize>,
     },
 }
 
@@ -187,19 +204,27 @@ pub(crate) fn reject(name: &str, inputs: &[&Tensor]) -> Result<(), TensorError> 
     Ok(())
 }
 
-/// Fails unless a recorded in-place operation may put its result in the place of `target`.
-/// Views of the old values would not see the change.
 #[cfg(feature = "python")]
-pub(crate) fn check_replaceable(target: &Tensor) -> Result<(), TensorError> {
+pub(crate) const SHARED: &str = "an in-place operation on a tensor that shares its memory does \
+    not support gradients yet. Write `x = x + y` instead of `x += y`, and `x[0] = x[0] + y` \
+    instead of `x[0] += y`";
+
+/// Fails unless a recorded in-place operation may put its result in the place of `target`.
+/// Views of the old values would not see the change. `source` may be such a view, if the
+/// caller checks that its values stay.
+#[cfg(feature = "python")]
+pub(crate) fn check_replaceable(
+    target: &Tensor,
+    source: Option<&Tensor>,
+) -> Result<(), TensorError> {
     if target.requires_grad() && target.is_leaf() {
         return reject_write(target, target);
     }
-    if target.storage.has_views() {
-        return Err(TensorError(
-            "an in-place operation on a tensor that shares its memory does not support gradients \
-             yet. Write `x = x + y` instead of `x += y`, and `x[0] = x[0] + y` instead of `x[0] += y`"
-                .into(),
-        ));
+    let known = source.is_some_and(|source| {
+        source.storage.is_same(&target.storage) && !std::ptr::eq(source, target)
+    });
+    if target.storage.tensors() > 1 + usize::from(known) {
+        return Err(TensorError(SHARED.into()));
     }
     Ok(())
 }
@@ -537,7 +562,7 @@ impl Node {
                     Tensor::where_cond(&constant, &zero, &gradient.mul(&slope)?)
                 };
                 let for_right = || {
-                    let slope = left.pow(&right)?.mul(&left.log()?)?;
+                    let slope = left.pow(&right)?.mul(&left.to(gradient.dtype())?.log()?)?;
                     let constant = left
                         .compare_scalar(0i64, Comparison::Eq)?
                         .bitwise_and(&right.compare_scalar(0i64, Comparison::Ge)?)?;
@@ -599,6 +624,48 @@ impl Node {
                     result.storage = gradient.average_regions_gradient(regions)?.into();
                 }
                 vec![Some(result)]
+            }
+            #[cfg(feature = "python")]
+            Rule::Assign(region) => {
+                let size = &self.inputs[1].shape;
+                let base = gradient.snapshot()?;
+                drop(gradient);
+                let (part, target) = match region {
+                    Region::View {
+                        offset,
+                        shape,
+                        strides,
+                    } => {
+                        let view = base.view_of(*offset, shape.clone(), strides.clone());
+                        view.validate()?;
+                        (view.snapshot()?, IndexTarget::View(view))
+                    }
+                    Region::Elements { offsets, shape } => {
+                        let part = Tensor {
+                            storage: base.storage.read().gather(offsets)?.into(),
+                            offset: 0,
+                            node: None,
+                            strides: layout(shape)?.1,
+                            shape: shape.clone(),
+                        };
+                        let target = IndexTarget::Elements {
+                            offsets: offsets.clone(),
+                            shape: shape.clone(),
+                            rule: crate::ValueRule::Convert,
+                        };
+                        (part, target)
+                    }
+                };
+                let for_value = self.inputs[1].node.is_some().then(|| {
+                    // Assigning ignores the leading size-1 dimensions of the value.
+                    let extra = size.len().saturating_sub(part.ndim());
+                    with_shape(&sum_to(part, &size[extra..])?, size)
+                });
+                let for_value = for_value.transpose()?;
+                if self.inputs[0].node.is_some() {
+                    base.assign(&target, &Tensor::zeros_dtype(Vec::new(), base.dtype())?)?;
+                }
+                vec![self.inputs[0].node.is_some().then_some(base), for_value]
             }
             Rule::Elements(offsets) => {
                 let offsets = take_saved(offsets, retain_graph, Arc::clone)?;

@@ -276,10 +276,10 @@ impl SharedStorage {
         Arc::strong_count(&self.data.read().unwrap_or_else(PoisonError::into_inner)) == 1
     }
 
-    /// Whether another tensor sees writes to this one: a view, or the same tensor detached.
+    /// How many tensors see writes to this memory: views, and detached tensors.
     #[cfg(feature = "python")]
-    pub fn has_views(&self) -> bool {
-        Arc::strong_count(&self.data) > 1
+    pub fn tensors(&self) -> usize {
+        Arc::strong_count(&self.data)
     }
 
     /// Whether writes to one are visible through the other.

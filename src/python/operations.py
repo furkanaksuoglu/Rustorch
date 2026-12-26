@@ -7,7 +7,7 @@ import os
 from collections import namedtuple
 
 import rustorch._native as rt
-from rustorch._tensors import Tensor, full, is_grad_enabled, tensor
+from rustorch._tensors import Tensor, full, is_grad_enabled, set_grad_enabled, tensor
 
 METHODS = {}
 FUNCTIONS = {}
@@ -43,6 +43,9 @@ def along(dim, ndim, index):
 
 
 # Division and rounding
+
+
+native_round = Tensor.round
 
 
 def tracked(*values):
@@ -81,6 +84,40 @@ def fmod(input, other):
 @both
 def true_divide(input, other):
     return input / other
+
+
+@both
+def add(input, other, *, alpha=1):
+    return input + (other if alpha == 1 else other * alpha)
+
+
+@both
+def sub(input, other, *, alpha=1):
+    return input - (other if alpha == 1 else other * alpha)
+
+
+@both
+def div(input, other, *, rounding_mode=None):
+    if rounding_mode not in (None, "floor", "trunc"):
+        raise RuntimeError(f"div expected rounding_mode to be one of None, 'trunc', or 'floor' but found '{rounding_mode}'")
+    if rounding_mode is None:
+        return input / other
+    if rounding_mode == "floor":
+        return floor_divide(input, other)
+    whole = divide("fmod", input, other)
+    return divide("floor_divide", plain(input) - whole, other)
+
+
+@both
+def pow(input, exponent):
+    return input**exponent
+
+
+@only_method
+def round(self, *, decimals=0):
+    if decimals == 0:
+        return native_round(self)
+    return native_round(self * 10**decimals) / 10**decimals if decimals > 0 else native_round(self / 10**-decimals) * 10**-decimals
 
 
 @both
@@ -261,7 +298,7 @@ def contract(left, a, right, b, needed):
         raise RuntimeError(f"einsum(): the operands do not broadcast: {tuple(a.shape)} and {tuple(b.shape)}")
     inner = math.prod(a.shape[before:])
     product = a.reshape(*a.shape[:count], math.prod(row_sizes), inner) @ b.reshape(*b.shape[:count], inner, math.prod(column_sizes))
-    return batch + rows + columns, product.reshape(*product.shape[:count], *row_sizes, *column_sizes)
+    return batch + rows + columns, product.reshape((*product.shape[:count], *row_sizes, *column_sizes))
 
 
 # Shapes
@@ -776,7 +813,11 @@ def cdist(x1, x2, p=2.0):
 
 
 @both
-def cross(input, other, dim=-1):
+def cross(input, other, dim=None):
+    if dim is None:
+        dim = next((place for place, size in enumerate(input.shape) if size == 3), None)
+        if dim is None:
+            raise RuntimeError("no dimension of size 3 in input")
     a, b = (movedim(part, dim, 0) for part in (input, other))
     if a.shape[0] != 3 or b.shape[0] != 3:
         raise RuntimeError("linalg.cross: inputs dimension must have length 3")
@@ -863,7 +904,10 @@ def written(name):
 
 def reshaped(name):
     def run(self, *args):
-        self._replace(getattr(self, name)(*args), False)
+        # The graph of a result must know its new shape, also under `no_grad`.
+        with set_grad_enabled(is_grad_enabled() or not self.is_leaf):
+            result = getattr(self, name)(*args)
+        self._replace(result, False)
         return self
 
     return run
@@ -876,6 +920,14 @@ atan erf sign clamp clip clamp_min clamp_max pow remainder fmod floor_divide ler
 @only_method
 def bernoulli_(self, p=0.5, *, generator=None):
     return self.copy_(bernoulli(self, p, generator=generator))
+
+
+@only_method
+def __copy__(self):
+    """`copy.copy`: another tensor with the same memory."""
+    if isinstance(self, rt.nn.Parameter):
+        return self.__class__(self, self.requires_grad)
+    return self.detach().requires_grad_(self.requires_grad)
 
 
 @only_method
@@ -927,7 +979,7 @@ def type(self, dtype=None, non_blocking=False):
     if dtype is None:
         return f"torch.{TYPES[self.dtype]}"
     names = {f"torch.{name}": key for key, name in TYPES.items()}
-    return self.to(names.get(dtype, dtype))
+    return self.to(names.get(getattr(dtype, "dtype", dtype), getattr(dtype, "dtype", dtype)))
 
 
 def no_support(name):

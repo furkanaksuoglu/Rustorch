@@ -101,6 +101,14 @@ class device(str):
 CPU = device("cpu")
 
 
+PYTHON_DTYPES = {float: "float64", int: "int64", bool: "bool"}
+
+
+def as_dtype(value):
+    """The name of a dtype. As in PyTorch, `float` means float64."""
+    return PYTHON_DTYPES.get(value, value) if isinstance(value, type) else value
+
+
 def is_device(value):
     return isinstance(value, device) or isinstance(value, str) and value.split(":")[0] in DEVICES
 
@@ -115,13 +123,13 @@ def target(args, dtype=None, device=None, **ignored):
             dtype = value.dtype
         elif is_device(value):
             device = value
-        elif isinstance(value, str):
+        elif isinstance(value, str) or value in PYTHON_DTYPES:
             dtype = value
         elif value is not None and not isinstance(value, bool):
             raise TypeError(f"to() expects a dtype, a device or a tensor, not {type(value).__name__}")
     if device is not None:
         rt.device(device)
-    return dtype
+    return as_dtype(dtype)
 
 
 # New tensors
@@ -133,20 +141,33 @@ def finish(tensor, device=None, requires_grad=False):
     return tensor.requires_grad_() if requires_grad else tensor
 
 
+def drawn(generator, create, *args, **options):
+    """The result of `create`, with random numbers from `generator`."""
+    if generator is None:
+        return create(*args, **options)
+    generator._swap()
+    try:
+        return create(*args, **options)
+    finally:
+        generator._swap()
+
+
 def creator(native):
     @functools.wraps(native)
-    def create(*args, dtype=None, device=None, requires_grad=False, **options):
+    def create(*args, dtype=None, device=None, requires_grad=False, generator=None, **options):
         for ignored in ("pin_memory", "layout"):
             options.pop(ignored, None)
         if dtype is not None:
-            options["dtype"] = dtype
-        return finish(native(*args, **options), device, requires_grad)
+            options["dtype"] = as_dtype(dtype)
+        return finish(drawn(generator, native, *args, **options), device, requires_grad)
 
     return create
 
 
-def leaves(data, shape, depth, found):
-    """Adds the numbers in nested sequences to `found`, and their sizes to `shape`."""
+def leaves(data, shape, depth, found, dtypes):
+    """Adds the numbers in nested sequences to `found`, their sizes to `shape`, and the dtypes of NumPy to `dtypes`."""
+    if hasattr(data, "dtype"):
+        dtypes.add(str(data.dtype))
     if isinstance(data, Tensor) or hasattr(data, "tolist") and not isinstance(data, numbers.Number):
         data = data.tolist()
     if isinstance(data, (str, bytes, dict, set)) or not (hasattr(data, "__len__") and hasattr(data, "__getitem__")):
@@ -161,7 +182,7 @@ def leaves(data, shape, depth, found):
     elif depth >= len(shape) or shape[depth] != len(data):
         raise ValueError(f"expected sequence of length {shape[depth] if depth < len(shape) else 0} at dim {depth} (got {len(data)})")
     for item in data:
-        leaves(item, shape, depth + 1, found)
+        leaves(item, shape, depth + 1, found, dtypes)
 
 
 def from_array(array, dtype=None):
@@ -179,19 +200,22 @@ def from_array(array, dtype=None):
 
 def tensor(data, *, dtype=None, device=None, requires_grad=False, pin_memory=False):
     """A new tensor with a copy of `data`: a number, nested sequences or a NumPy array."""
+    dtype = as_dtype(dtype)
     if isinstance(data, Tensor):
         result = data.detach().clone()
         result = result if dtype is None else result.to(dtype)
     elif hasattr(data, "__array_interface__") and hasattr(data, "astype"):
         result = from_array(data, dtype)
     else:
-        shape, found = [], []
-        leaves(data, shape, 0, found)
+        shape, found, dtypes = [], [], set()
+        leaves(data, shape, 0, found, dtypes)
         for value in found:
             if not isinstance(value, (numbers.Real, bool)) and not hasattr(value, "__float__"):
                 raise TypeError(f"new(): invalid data type '{type(value).__name__}'")
         if dtype is None:
-            if any(not isinstance(value, numbers.Integral) and not is_flag(value) for value in found) or not found:
+            if "float64" in dtypes:
+                dtype = "float64"
+            elif any(not isinstance(value, numbers.Integral) and not is_flag(value) for value in found) or not found:
                 dtype = "float32"
             else:
                 dtype = "bool" if all(map(is_flag, found)) else "int64"
@@ -220,7 +244,7 @@ def from_numpy(array):
 def full(size, fill_value, *, dtype=None, device=None, requires_grad=False):
     if dtype is None:
         dtype = tensor(fill_value).dtype
-    result = rt.zeros(size, dtype=dtype)
+    result = rt.zeros(size, dtype=as_dtype(dtype))
     result[...] = fill_value
     return finish(result, device, requires_grad)
 
@@ -232,9 +256,9 @@ def like(create):
     return create_like
 
 
-def randint_like(input, low, high=None, **options):
+def randint_like(input, low, high=None, *, dtype=None, device=None, requires_grad=False, memory_format=None):
     low, high = (0, low) if high is None else (low, high)
-    return rt.randint(low, high, tuple(input.shape), **options)
+    return finish(rt.randint(low, high, tuple(input.shape)).to(dtype or input.dtype), device, requires_grad)
 
 
 def eye(n, m=None, *, dtype="float32", device=None, requires_grad=False):
@@ -339,7 +363,13 @@ def norm(self, p=2, dim=None, keepdim=False):
         raise NotImplementedError(f"norm with p={p} is not supported, only 1, 2 and inf")
     if p == float("inf"):
         return self.abs().amax(dim, keepdim)
-    return self.abs().sum(dim, keepdim) if p == 1 else self.square().sum(dim, keepdim).sqrt()
+    if p == 1:
+        return self.abs().sum(dim, keepdim)
+    squares = self.square().sum(dim, keepdim)
+    zero = squares == 0
+    if not (squares.requires_grad and zero.any()):
+        return squares.sqrt()
+    return squares.masked_fill(zero, 1).sqrt().masked_fill(zero, 0)  # The root has no derivative at 0.
 
 
 def add_(self, other, *, alpha=1):
@@ -380,9 +410,7 @@ def random_fill(create):
     """Fills a tensor with new random numbers."""
 
     def fill(self, first=0.0, second=1.0, generator=None):
-        if generator is not None:
-            raise NotImplementedError("a generator is not supported here")
-        numbers = create(tuple(self.shape), dtype=self.dtype)
+        numbers = create(tuple(self.shape), dtype=self.dtype, generator=generator)
         return copy_(self, numbers * second + first if create is rt.randn else numbers * (second - first) + first)
 
     return fill
@@ -539,6 +567,16 @@ class no_grad(GradMode):
 
     def __init__(self, function=None):
         super().__init__()
+
+
+class inference_mode(GradMode):
+    """Here the same as `no_grad`."""
+
+    def __new__(cls, mode=True):
+        return super().__new__(cls) if isinstance(mode, bool) else cls()(mode)
+
+    def __init__(self, mode=True):
+        super().__init__(not mode)
 
 
 def is_grad_enabled():

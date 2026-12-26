@@ -850,16 +850,16 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=Fals
     if error_if_nonfinite and not bool(total.isfinite()):
         raise RuntimeError(f"The total norm of order {norm_type} for gradients from `parameters` is non-finite, so it cannot be clipped")
     factor = (max_norm / (total + 1e-6)).clamp(max=1.0)
-    for parameter in parameters:
-        if parameter.grad is not None:
-            parameter.grad = parameter.grad * factor.to(parameter.dtype)
+    with no_grad():
+        for gradient in gradients:
+            gradient.mul_(factor.to(gradient.dtype))
     return total
 
 
 def clip_grad_value_(parameters, clip_value, foreach=None):
     for parameter in [parameters] if isinstance(parameters, Tensor) else parameters:
         if parameter.grad is not None:
-            parameter.grad = parameter.grad.clamp(-clip_value, clip_value)
+            parameter.grad.clamp_(-clip_value, clip_value)
 
 
 def parameters_to_vector(parameters):

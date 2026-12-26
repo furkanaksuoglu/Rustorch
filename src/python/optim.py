@@ -3,7 +3,7 @@
 import bisect
 import itertools
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import rustorch._native as rt
 from rustorch._tensors import Tensor, enable_grad, no_grad
@@ -19,7 +19,7 @@ class Optimizer:
             raise TypeError("params argument given to the optimizer should be an iterable of Tensors")
         self.defaults = dict(defaults)
         self.param_groups, self.natives, self.used = [], [], []
-        self.state = defaultdict(dict)
+        self.shown = None if self.native else defaultdict(dict)
         groups = list(params)
         if not groups:
             raise ValueError("optimizer got an empty parameter list")
@@ -31,6 +31,8 @@ class Optimizer:
         params = [params] if isinstance(params, Tensor) else list(params)
         params = [param[1] if isinstance(param, tuple) else param for param in params]
         group = {**group, **{key: group.get(key, value) for key, value in self.defaults.items()}, "params": params}
+        if not self.native:
+            check_options(group)
         known = {id(param) for other in self.param_groups for param in other["params"]}
         if any(id(param) in known for param in params):
             raise ValueError("some parameters appear in more than one parameter group")
@@ -38,6 +40,29 @@ class Optimizer:
             self.natives.append(self.build(group))
             self.used.append(self.options(group))
         self.param_groups.append(group)
+
+    @property
+    def state(self):
+        """What the optimizer remembers about each parameter, such as its momentum. Changes count."""
+        if self.shown is None:
+            self.shown = defaultdict(dict)
+            self.show_state()
+        return self.shown
+
+    @state.setter
+    def state(self, value):
+        self.shown = value
+
+    def show_state(self):
+        self.shown.clear()
+        for group, native in zip(self.param_groups, self.natives):
+            self.shown.update({param: state for param, state in zip(group["params"], native._state()) if state})
+
+    def take_state(self):
+        """Passes on changes to `state`, if anybody has looked at it."""
+        if self.native and self.shown is not None:
+            for group, native in zip(self.param_groups, self.natives):
+                native._set_state([{key: value for key, value in self.shown.get(param, {}).items() if value is not None} for param in group["params"]])
 
     def options(self, group):
         return {key: group[key] for key in self.defaults}
@@ -73,9 +98,12 @@ class Optimizer:
         if closure is not None:
             with enable_grad():
                 loss = closure()
+        self.take_state()
         self.refresh()
         for native in self.natives:
             native.step()
+        if self.native and self.shown is not None:
+            self.show_state()
         if not self.native:
             with no_grad():
                 for group in self.param_groups:
@@ -93,6 +121,7 @@ class Optimizer:
                 param.grad = None if set_to_none or param.grad is None else rt.zeros_like(param.grad)
 
     def state_dict(self):
+        self.take_state()
         index = itertools.count()
         groups = [{**group, "params": [next(index) for _ in group["params"]]} for group in self.param_groups]
         params = [param for group in self.param_groups for param in group["params"]]
@@ -124,6 +153,8 @@ class Optimizer:
         for old, group in zip(self.param_groups, merged):
             old.update(group)
         self.used = [self.options(group) for group in self.param_groups] if self.native else []
+        if self.native and self.shown is not None:
+            self.show_state()
 
     def __repr__(self):
         lines = [f"{type(self).__name__} ("]
@@ -131,6 +162,19 @@ class Optimizer:
             lines.append(f"Parameter Group {index}")
             lines += [f"    {key}: {group[key]}" for key in sorted(group) if key != "params"]
         return "\n".join(lines + [")"])
+
+
+def check_options(group):
+    """The errors of PyTorch for options that make no sense. Rust checks those of SGD and Adam."""
+    names = {"lr": "learning rate", "eps": "epsilon value", "rho": "rho value", "lr_decay": "lr_decay value"}
+    for key in ("lr", "eps", "weight_decay", "alpha", "rho", "momentum", "momentum_decay", "lr_decay", "initial_accumulator_value"):
+        if isinstance(group.get(key), Tensor):
+            raise TypeError(f"{key} must be real number, not Tensor")
+        if key in group and not (0.0 <= group[key] and (key != "rho" or group[key] <= 1.0)):
+            raise ValueError(f"Invalid {names.get(key, key + ' value')}: {group[key]}")
+    for index, beta in enumerate(group.get("betas", ())):
+        if not 0.0 <= beta < 1.0:
+            raise ValueError(f"Invalid beta parameter at index {index}: {beta}")
 
 
 def ignore_speed(foreach=None, capturable=False, differentiable=False, fused=None):
@@ -293,7 +337,8 @@ class RAdam(Optimizer):
 
 
 class LRScheduler:
-    """Changes the learning rates. Subclasses define `rates`, from the number of steps."""
+    """Changes the learning rates in each step. As in PyTorch, `get_lr` starts from the rates that the
+    groups have now, so that schedules can be combined and rates can be changed by hand."""
 
     def __init__(self, optimizer, last_epoch=-1):
         if not isinstance(optimizer, Optimizer):
@@ -306,37 +351,50 @@ class LRScheduler:
                 raise KeyError("param 'initial_lr' is not specified in param_groups when resuming an optimizer")
         self.base_lrs = [group["initial_lr"] for group in optimizer.param_groups]
         self.last_epoch = last_epoch
+        self._initial_step()
+
+    def _initial_step(self):
+        self._step_count, self._is_initial = 0, True
         self.step()
+        self._is_initial = False
 
     def step(self, epoch=None):
+        self._step_count += 1
+        self.set_rates(epoch)
+
+    def set_rates(self, epoch):
         self.last_epoch = self.last_epoch + 1 if epoch is None else epoch
-        for group, rate in zip(self.optimizer.param_groups, self.get_lr()):
+        direct = epoch is not None and hasattr(self, "_get_closed_form_lr")
+        for group, rate in zip(self.optimizer.param_groups, self._get_closed_form_lr() if direct else self.get_lr()):
             group["lr"] = rate
         self._last_lr = [group["lr"] for group in self.optimizer.param_groups]
 
     def get_lr(self):
-        return [base * self.factor(self.last_epoch) for base in self.base_lrs]
+        raise NotImplementedError("a subclass of LRScheduler needs its own get_lr()")
+
+    def scaled(self, factor):
+        return [group["lr"] * factor for group in self.optimizer.param_groups]
 
     def get_last_lr(self):
         return self._last_lr
 
     def state_dict(self):
-        return {key: value for key, value in self.__dict__.items() if key not in ("optimizer", "lambdas")}
+        return {key: value for key, value in self.__dict__.items() if key not in ("optimizer", "lr_lambdas")}
 
     def load_state_dict(self, state_dict):
-        self.__dict__.update(state_dict)
+        self.__dict__.update({key: value for key, value in state_dict.items() if key != "lr_lambdas"})
 
 
 class LambdaLR(LRScheduler):
     def __init__(self, optimizer, lr_lambda, last_epoch=-1):
         many = isinstance(lr_lambda, (list, tuple))
-        self.lambdas = list(lr_lambda) if many else [lr_lambda] * len(optimizer.param_groups)
-        if len(self.lambdas) != len(optimizer.param_groups):
-            raise ValueError(f"Expected {len(optimizer.param_groups)} lr_lambdas, but got {len(self.lambdas)}")
+        self.lr_lambdas = list(lr_lambda) if many else [lr_lambda] * len(optimizer.param_groups)
+        if len(self.lr_lambdas) != len(optimizer.param_groups):
+            raise ValueError(f"Expected {len(optimizer.param_groups)} lr_lambdas, but got {len(self.lr_lambdas)}")
         super().__init__(optimizer, last_epoch)
 
     def get_lr(self):
-        return [base * factor(self.last_epoch) for base, factor in zip(self.base_lrs, self.lambdas)]
+        return [base * factor(self.last_epoch) for base, factor in zip(self.base_lrs, self.lr_lambdas)]
 
 
 class StepLR(LRScheduler):
@@ -344,17 +402,24 @@ class StepLR(LRScheduler):
         self.step_size, self.gamma = step_size, gamma
         super().__init__(optimizer, last_epoch)
 
-    def factor(self, epoch):
-        return self.gamma ** (epoch // self.step_size)
+    def get_lr(self):
+        return self.scaled(self.gamma if self.last_epoch and self.last_epoch % self.step_size == 0 else 1)
+
+    def _get_closed_form_lr(self):
+        return [base * self.gamma ** (self.last_epoch // self.step_size) for base in self.base_lrs]
 
 
 class MultiStepLR(LRScheduler):
     def __init__(self, optimizer, milestones, gamma=0.1, last_epoch=-1):
-        self.milestones, self.gamma = sorted(milestones), gamma
+        self.milestones, self.gamma = Counter(milestones), gamma
         super().__init__(optimizer, last_epoch)
 
-    def factor(self, epoch):
-        return self.gamma ** bisect.bisect_right(self.milestones, epoch)
+    def get_lr(self):
+        return self.scaled(self.gamma ** self.milestones[self.last_epoch])
+
+    def _get_closed_form_lr(self):
+        passed = bisect.bisect_right(sorted(self.milestones.elements()), self.last_epoch)
+        return [base * self.gamma**passed for base in self.base_lrs]
 
 
 class ExponentialLR(LRScheduler):
@@ -362,17 +427,33 @@ class ExponentialLR(LRScheduler):
         self.gamma = gamma
         super().__init__(optimizer, last_epoch)
 
-    def factor(self, epoch):
-        return self.gamma**epoch
+    def get_lr(self):
+        return self.scaled(1 if self._is_initial else self.gamma)
+
+    def _get_closed_form_lr(self):
+        return [base * self.gamma**self.last_epoch for base in self.base_lrs]
 
 
 class LinearLR(LRScheduler):
     def __init__(self, optimizer, start_factor=1.0 / 3, end_factor=1.0, total_iters=5, last_epoch=-1):
+        if not 0 < start_factor <= 1:
+            raise ValueError("Starting multiplicative factor expected to be greater than 0 and less or equal to 1.")
+        if not 0 <= end_factor <= 1:
+            raise ValueError("Ending multiplicative factor expected to be between 0 and 1.")
         self.start_factor, self.end_factor, self.total_iters = start_factor, end_factor, total_iters
         super().__init__(optimizer, last_epoch)
 
-    def factor(self, epoch):
-        return self.start_factor + (self.end_factor - self.start_factor) * min(self.total_iters, epoch) / self.total_iters
+    def get_lr(self):
+        if self.last_epoch == 0:
+            return self.scaled(self.start_factor)
+        if self._is_initial or self.last_epoch > self.total_iters:
+            return self.scaled(1)
+        rise = self.end_factor - self.start_factor
+        return self.scaled(1.0 + rise / (self.total_iters * self.start_factor + (self.last_epoch - 1) * rise))
+
+    def _get_closed_form_lr(self):
+        share = min(self.total_iters, self.last_epoch) / self.total_iters
+        return [base * (self.start_factor + (self.end_factor - self.start_factor) * share) for base in self.base_lrs]
 
 
 class CosineAnnealingLR(LRScheduler):
@@ -381,6 +462,16 @@ class CosineAnnealingLR(LRScheduler):
         super().__init__(optimizer, last_epoch)
 
     def get_lr(self):
+        if self._is_initial:
+            return self.scaled(1)
+        rates = self.scaled(1)
+        if (self.last_epoch - 1 - self.T_max) % (2 * self.T_max) == 0:
+            rise = (1 - math.cos(math.pi / self.T_max)) / 2
+            return [rate + (base - self.eta_min) * rise for base, rate in zip(self.base_lrs, rates)]
+        now, before = (1 + math.cos(math.pi * epoch / self.T_max) for epoch in (self.last_epoch, self.last_epoch - 1))
+        return [now / before * (rate - self.eta_min) + self.eta_min for rate in rates]
+
+    def _get_closed_form_lr(self):
         share = (1 + math.cos(math.pi * self.last_epoch / self.T_max)) / 2
         return [self.eta_min + (base - self.eta_min) * share for base in self.base_lrs]
 
@@ -439,8 +530,11 @@ class ReduceLROnPlateau(LRScheduler):
             raise ValueError("Factor should be < 1.0.")
         if mode not in ("min", "max") or threshold_mode not in ("rel", "abs"):
             raise ValueError("mode must be 'min' or 'max', and threshold_mode 'rel' or 'abs'")
-        self.optimizer, self.mode, self.reduce_factor, self.patience, self.threshold = optimizer, mode, factor, patience, threshold
-        self.threshold_mode, self.cooldown, self.min_lr, self.eps = threshold_mode, cooldown, min_lr, eps
+        self.optimizer, self.mode, self.factor, self.patience, self.threshold = optimizer, mode, factor, patience, threshold
+        self.threshold_mode, self.cooldown, self.eps = threshold_mode, cooldown, eps
+        self.min_lrs = list(min_lr) if isinstance(min_lr, (list, tuple)) else [min_lr] * len(optimizer.param_groups)
+        if len(self.min_lrs) != len(optimizer.param_groups):
+            raise ValueError(f"expected {len(optimizer.param_groups)} min_lrs, got {len(self.min_lrs)}")
         self.best, self.num_bad_epochs, self.cooldown_counter, self.last_epoch = math.inf if mode == "min" else -math.inf, 0, 0, 0
         self._last_lr = [group["lr"] for group in optimizer.param_groups]
 
@@ -459,8 +553,8 @@ class ReduceLROnPlateau(LRScheduler):
         if self.cooldown_counter > 0:
             self.cooldown_counter, self.num_bad_epochs = self.cooldown_counter - 1, 0
         if self.num_bad_epochs > self.patience:
-            for group in self.optimizer.param_groups:
-                rate = max(group["lr"] * self.reduce_factor, self.min_lr)
+            for group, least in zip(self.optimizer.param_groups, self.min_lrs):
+                rate = max(group["lr"] * self.factor, least)
                 if group["lr"] - rate > self.eps:
                     group["lr"] = rate
             self.cooldown_counter, self.num_bad_epochs = self.cooldown, 0
@@ -469,11 +563,18 @@ class ReduceLROnPlateau(LRScheduler):
 
 class ConstantLR(LRScheduler):
     def __init__(self, optimizer, factor=1.0 / 3, total_iters=5, last_epoch=-1):
-        self.first, self.total_iters = factor, total_iters
+        if not 0 <= factor <= 1:
+            raise ValueError("Constant multiplicative factor expected to be between 0 and 1.")
+        self.factor, self.total_iters = factor, total_iters
         super().__init__(optimizer, last_epoch)
 
-    def factor(self, epoch):
-        return self.first if epoch < self.total_iters else 1.0
+    def get_lr(self):
+        if self.last_epoch == 0:
+            return self.scaled(self.factor)
+        return self.scaled(1.0 / self.factor if self.last_epoch == self.total_iters else 1)
+
+    def _get_closed_form_lr(self):
+        return [base * (self.factor if self.last_epoch < self.total_iters else 1) for base in self.base_lrs]
 
 
 class PolynomialLR(LRScheduler):
@@ -481,17 +582,24 @@ class PolynomialLR(LRScheduler):
         self.total_iters, self.power = total_iters, power
         super().__init__(optimizer, last_epoch)
 
-    def factor(self, epoch):
-        return (1 - min(epoch, self.total_iters) / self.total_iters) ** self.power
+    def get_lr(self):
+        if self._is_initial or self.last_epoch > self.total_iters:
+            return self.scaled(1)
+        now, before = (1.0 - epoch / self.total_iters for epoch in (self.last_epoch, self.last_epoch - 1))
+        return self.scaled((now / before) ** self.power)
+
+    def _get_closed_form_lr(self):
+        share = 1.0 - min(self.total_iters, self.last_epoch) / self.total_iters
+        return [base * share**self.power for base in self.base_lrs]
 
 
 class MultiplicativeLR(LambdaLR):
     """Multiplies the rate by another factor in each step."""
 
     def get_lr(self):
-        if self.last_epoch <= 0:
-            return [group["lr"] for group in self.optimizer.param_groups]
-        return [group["lr"] * factor(self.last_epoch) for group, factor in zip(self.optimizer.param_groups, self.lambdas)]
+        if self._is_initial:
+            return self.scaled(1)
+        return [group["lr"] * factor(self.last_epoch) for group, factor in zip(self.optimizer.param_groups, self.lr_lambdas)]
 
 
 class CosineAnnealingWarmRestarts(LRScheduler):
@@ -524,29 +632,39 @@ class SequentialLR(LRScheduler):
     def __init__(self, optimizer, schedulers, milestones, last_epoch=-1):
         if len(milestones) != len(schedulers) - 1:
             raise ValueError("Sequential Schedulers expects number of schedulers provided to be one more than the number of milestone points")
-        self.optimizer, self.schedulers, self.milestones, self.last_epoch = optimizer, list(schedulers), list(milestones), last_epoch + 1
+        if any(isinstance(scheduler, ReduceLROnPlateau) for scheduler in schedulers):
+            raise ValueError("SequentialLR does not support `ReduceLROnPlateau`")
+        if any(scheduler.optimizer is not optimizer for scheduler in schedulers):
+            raise ValueError("SequentialLR expects all schedulers to belong to the same optimizer")
+        self.optimizer, self._schedulers, self._milestones, self.last_epoch = optimizer, list(schedulers), list(milestones), last_epoch + 1
         for group in optimizer.param_groups:
             group["lr"] = group["initial_lr"]
-        for scheduler in self.schedulers:
-            scheduler.last_epoch -= 1
-        self.schedulers[0].step()
-        self._last_lr = self.schedulers[0].get_last_lr()
+        self.undo()
+        self._schedulers[0]._initial_step()
+        self._last_lr = self._schedulers[0].get_last_lr()
+
+    def undo(self):
+        """Takes back the first step that each schedule did when it was made."""
+        for scheduler in self._schedulers:
+            if isinstance(scheduler, SequentialLR):
+                scheduler.undo()
+            else:
+                scheduler.last_epoch -= 1
 
     def step(self):
         self.last_epoch += 1
-        index = bisect.bisect_right(self.milestones, self.last_epoch)
-        if index and self.milestones[index - 1] == self.last_epoch:
-            self.schedulers[index].step(0)
+        index = bisect.bisect_right(self._milestones, self.last_epoch)
+        if index and self._milestones[index - 1] == self.last_epoch:
+            self._schedulers[index].set_rates(0)
         else:
-            self.schedulers[index].step()
-        self._last_lr = self.schedulers[index].get_last_lr()
+            self._schedulers[index].step()
+        self._last_lr = self._schedulers[index].get_last_lr()
 
     def state_dict(self):
-        state = {key: value for key, value in self.__dict__.items() if key not in ("optimizer", "schedulers")}
-        return {**state, "_schedulers": [scheduler.state_dict() for scheduler in self.schedulers]}
+        state = {key: value for key, value in self.__dict__.items() if key not in ("optimizer", "_schedulers")}
+        return {**state, "_schedulers": [scheduler.state_dict() for scheduler in self._schedulers]}
 
     def load_state_dict(self, state_dict):
-        parts = state_dict["_schedulers"]
         self.__dict__.update({key: value for key, value in state_dict.items() if key != "_schedulers"})
-        for scheduler, state in zip(self.schedulers, parts):
+        for scheduler, state in zip(self._schedulers, state_dict["_schedulers"]):
             scheduler.load_state_dict(state)

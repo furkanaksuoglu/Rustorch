@@ -172,7 +172,7 @@ fn lock() -> MutexGuard<'static, Option<Generator>> {
 }
 
 /// Run `body` with the generator that all threads share, seeding it randomly on first use.
-fn with_generator<R>(body: impl FnOnce(&mut Generator) -> R) -> R {
+pub(crate) fn with_generator<R>(body: impl FnOnce(&mut Generator) -> R) -> R {
     body(lock().get_or_insert_with(|| Generator::new(RandomState::new().build_hasher().finish())))
 }
 

@@ -101,6 +101,7 @@ Something that is missing raises an error; it is not left out silently. These th
 - While gradients are recorded, `x += y` works, but changing a part of a tensor through a view, as in `x[0] += y`,
   is an error. `x[0] = x[0] + y` works.
 - `print` shows tensors in another form.
+- Among equal values, `topk` and `argsort` can choose other positions.
 
 The [changelog](CHANGELOG.md) lists smaller differences.
 

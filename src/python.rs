@@ -525,7 +525,7 @@ fn in_place(
         )));
     };
     if recorded {
-        crate::autograd::check_replaceable(&this)?;
+        crate::autograd::check_replaceable(&this, None)?;
     }
     if crate::category(result.dtype()) > crate::category(this.dtype()) {
         return Err(PyValueError::new_err(format!(
@@ -572,8 +572,46 @@ impl Tensor {
 impl Tensor {
     /// Values must already match `dtype`; element conversion raises TypeError.
     #[new]
-    #[pyo3(signature = (data, shape = None, dtype = "float32"))]
-    fn py_new(data: &Bound<'_, PyAny>, shape: Option<Vec<usize>>, dtype: &str) -> PyResult<Self> {
+    #[pyo3(signature = (*args, shape = None, dtype = None))]
+    fn py_new(
+        args: &Bound<'_, PyTuple>,
+        shape: Option<Vec<usize>>,
+        dtype: Option<&str>,
+    ) -> PyResult<Self> {
+        // `Tensor(2, 3)` is a tensor of this shape, which PyTorch leaves unfilled.
+        let sizes = match args.iter().next() {
+            Some(first) if args.len() == 1 && type_name(&first) == "Size" => {
+                Some(first.extract::<Vec<usize>>()?)
+            }
+            Some(first) if !first.is_exact_instance_of::<PyInt>() => None,
+            _ => Some(args.extract::<Vec<usize>>()?),
+        };
+        if let Some(mut sizes) = sizes
+            && shape.is_none()
+        {
+            if args.is_empty() {
+                sizes.push(0);
+            }
+            return Ok(Self::zeros_dtype(
+                sizes,
+                dtype.unwrap_or("float32").parse()?,
+            )?);
+        }
+        if args.is_empty() || args.len() > 3 {
+            return Err(PyTypeError::new_err(
+                "Tensor() takes a shape, or data and optionally its shape and dtype",
+            ));
+        }
+        let (data, given) = (args.get_item(0)?, args.get_item(1).ok());
+        let shape = match given {
+            Some(shape) => shape.extract()?,
+            None => shape,
+        };
+        let given = args.get_item(2).ok();
+        let dtype = match &given {
+            Some(dtype) => dtype.extract()?,
+            None => dtype.unwrap_or("float32"),
+        };
         let Some(shape) = shape else {
             // `Tensor([[1.0], [2.0]])` finds the shape itself.
             let tensor = data.py().import("rustorch._tensors")?.getattr("tensor")?;
@@ -861,15 +899,24 @@ impl Tensor {
         }
     }
 
+    /// The elements from `offset` on, `strides` apart, in the same memory.
+    fn _part(&self, offset: usize, shape: Vec<usize>, strides: Vec<usize>) -> PyResult<Self> {
+        let part = self.view_of(offset, shape, strides);
+        part.validate()?;
+        Ok(part)
+    }
+
     /// The reverse of `_bytes`, for a part of the values that starts at `offset`. `strides` is
     /// None for values next to each other.
     #[staticmethod]
+    #[pyo3(signature = (bytes, dtype, offset, shape, strides, requires_grad = false))]
     fn _from_bytes(
         bytes: &[u8],
         dtype: &str,
         offset: usize,
         shape: Vec<usize>,
         strides: Option<Vec<usize>>,
+        requires_grad: bool,
     ) -> PyResult<Self> {
         fn values<T, const N: usize>(
             bytes: &[u8],
@@ -899,11 +946,13 @@ impl Tensor {
         all = all.view_of(offset, shape, strides);
         all.validate()?;
         // Not a view, which would keep all the bytes in memory.
-        Ok(if all.is_contiguous() && all.numel() == count {
-            all
-        } else {
-            all.snapshot()?
-        })
+        if !all.is_contiguous() || all.numel() != count {
+            all = all.snapshot()?;
+        }
+        if requires_grad {
+            all.set_requires_grad(true)?;
+        }
+        Ok(all)
     }
 
     /// Takes over the values, shape and dtype of `other`. Everything that refers to this tensor,
@@ -931,10 +980,15 @@ impl Tensor {
     /// Takes over `other` with its graph. With `write`, this is an in-place operation with new
     /// values; otherwise `other` is only another view of the same ones.
     fn _replace(slf: &Bound<'_, Self>, other: &Bound<'_, Self>, write: bool) -> PyResult<()> {
-        let result = other.borrow().alias();
+        let mut result = other.borrow().alias();
         let this = slf.borrow();
-        if write || this.requires_grad() && this.is_leaf() {
-            crate::autograd::check_replaceable(&this)?;
+        let leaf = this.requires_grad() && this.is_leaf();
+        if write || leaf {
+            crate::autograd::check_replaceable(&this, None)?;
+        }
+        if leaf {
+            // Only without recording: it stays the same leaf, with its gradient.
+            result.node = this.node.clone();
         }
         drop(this);
         *slf.try_borrow_mut()? = result;
@@ -1034,7 +1088,8 @@ impl Tensor {
         let (py, tensor) = (slf.py(), slf.borrow());
         let create = py.get_type::<Self>().getattr("_from_bytes")?;
         let (dtype, shape) = (tensor.dtype().name(), tensor.shape.clone());
-        let arguments = (tensor._bytes(py)?, dtype, 0, shape, py.None());
+        let grad = tensor.requires_grad();
+        let arguments = (tensor._bytes(py)?, dtype, 0, shape, py.None(), grad);
         (create, arguments).into_bound_py_any(py)
     }
 
@@ -1482,9 +1537,12 @@ impl Tensor {
         let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
         let this = slf.borrow();
         if crate::autograd::tracks(&[&this, &source]) {
-            crate::autograd::check_replaceable(&this)?;
-            let result = this.with_index(&indices, &source)?;
-            drop((this, source));
+            crate::autograd::check_replaceable(&this, Some(&source))?;
+            let target = this
+                .resolve_index(&indices)
+                .map_err(|error| PyIndexError::new_err(error.to_string()))?;
+            let result = this.recorded_index(&indices, &target, &source)?;
+            drop((this, source, target));
             *slf.try_borrow_mut()? = result;
             return Ok(());
         }
@@ -1904,6 +1962,11 @@ impl PyGenerator {
 
     fn initial_seed(&self) -> u64 {
         self.seed
+    }
+
+    /// Changes places with the generator of `manual_seed`.
+    fn _swap(&mut self) {
+        crate::random::with_generator(|shared| std::mem::swap(shared, &mut self.generator));
     }
 }
 

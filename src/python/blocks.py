@@ -552,15 +552,28 @@ def margin_ranking_loss(input1, input2, target, margin=0, size_average=None, red
 
 def cosine_embedding_loss(input1, input2, target, margin=0, size_average=None, reduce=None, reduction="mean"):
     likeness = cosine_similarity(input1, input2, -1, 1e-6)
-    return reduced(rt.where(target == 1, 1 - likeness, (likeness - margin).clamp(min=0)), reduction)
+    return reduced(rt.where(target == 1, 1 - likeness, (likeness - margin).clamp(min=0)).masked_fill((target != 1) & (target != -1), 0), reduction)
 
 
 def hinge_embedding_loss(input, target, margin=1.0, size_average=None, reduce=None, reduction="mean"):
-    return reduced(rt.where(target == 1, input, (margin - input).clamp(min=0)), reduction)
+    # PyTorch adds both parts where the target is neither 1 nor -1.
+    far, near = (margin - input).clamp(min=0).masked_fill(target == 1, 0), input.masked_fill(target == -1, 0)
+    return reduced(far + near, reduction)
 
 
 def soft_margin_loss(input, target, size_average=None, reduce=None, reduction="mean"):
     return reduced((1 + (-target * input).exp()).log(), reduction)
+
+
+def drop_channels(unbatched):
+    """`forward` of a dropout for whole channels, also of one sample with `unbatched` dimensions."""
+
+    def forward(self, input):
+        if input.ndim != unbatched:
+            return F.dropout2d(input, self.p, self.training)
+        return F.dropout2d(input.unsqueeze(0), self.p, self.training).squeeze(0)
+
+    return forward
 
 
 def binary_losses(name, function, *settings, **defaults):
@@ -714,7 +727,7 @@ def install():
         padding_layer("ReflectionPad1d", 1, "reflect"), padding_layer("ReflectionPad2d", 2, "reflect"), padding_layer("ReplicationPad1d", 1, "replicate"),
         padding_layer("ReplicationPad2d", 2, "replicate"), padding_layer("CircularPad2d", 2, "circular"), padding_layer("ZeroPad1d", 1, "constant"),
         padding_layer("ConstantPad1d", 1, "constant"), padding_layer("ConstantPad2d", 2, "constant"),
-        type("Dropout1d", (nn.Dropout2d,), {}), type("Dropout3d", (nn.Dropout2d,), {}),
+        type("Dropout1d", (nn.Dropout2d,), {"forward": drop_channels(2)}), type("Dropout3d", (nn.Dropout2d,), {"forward": drop_channels(4)}),
         binary_losses("TripletMarginLoss", triplet_margin_loss, margin=1.0, p=2.0, eps=1e-6, swap=False),
         binary_losses("MarginRankingLoss", margin_ranking_loss, margin=0.0), binary_losses("CosineEmbeddingLoss", cosine_embedding_loss, margin=0.0),
         binary_losses("HingeEmbeddingLoss", hinge_embedding_loss, margin=1.0), binary_losses("SoftMarginLoss", soft_margin_loss),

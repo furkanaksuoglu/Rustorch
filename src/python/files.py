@@ -1,14 +1,16 @@
 """`rustorch.save` and `rustorch.load`, in the file format of PyTorch."""
 
+import codecs
 import io
 import math
 import pickle
 import sys
+import types
 import zipfile
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 import rustorch._native as rt
-from rustorch._tensors import Size, Tensor, device, dtype, finish
+from rustorch._tensors import DTYPES, Size, Tensor, device, dtype
 
 nn = rt.nn
 
@@ -60,8 +62,16 @@ class Writer(pickle._Pickler):
     def save_parameter(self, value):
         self.save_reduce(REBUILD_PARAMETER, (value.detach(), value.requires_grad, OrderedDict()), obj=value)
 
-    def save_string(self, value):
-        pickle._Pickler.save_str(self, str(value))
+    def save_dtype(self, value):
+        self.save_name(Global("torch", str(value)))
+
+    def save_device(self, value):
+        self.save_reduce(Global("torch", "device"), (str(value),), obj=value)
+
+    def save_global(self, value, name=None):
+        if not any(value is known for known in (Counter, OrderedDict, bytearray, codecs.encode, complex, set)):
+            raise TypeError(f"cannot save {value!r}: only tensors, numbers, strings, lists, dicts and other plain values can be loaded again")
+        super().save_global(value, name)
 
     def save_size(self, value):
         self.save_tuple(tuple(value))
@@ -69,7 +79,9 @@ class Writer(pickle._Pickler):
     dispatch[Global] = save_name
     dispatch[Tensor] = save_tensor
     dispatch[nn.Parameter] = save_parameter
-    dispatch[dtype] = dispatch[device] = save_string
+    dispatch[dtype], dispatch[device] = save_dtype, save_device
+    for kind in (types.FunctionType, type):
+        dispatch[kind] = save_global
     dispatch[Size] = save_size
 
 
@@ -93,25 +105,62 @@ def save(obj, f, pickle_module=None, pickle_protocol=2, _use_new_zipfile_seriali
         archive.writestr("archive/version", "3\n")
 
 
-class Reader(pickle.Unpickler):
+PLAIN = """PROTO STOP FRAME MARK POP POP_MARK DUP NONE NEWTRUE NEWFALSE INT BININT BININT1 BININT2 LONG LONG1 LONG4 FLOAT BINFLOAT
+STRING BINSTRING SHORT_BINSTRING BINBYTES SHORT_BINBYTES UNICODE BINUNICODE SHORT_BINUNICODE EMPTY_TUPLE TUPLE TUPLE1 TUPLE2 TUPLE3
+EMPTY_LIST LIST APPEND APPENDS EMPTY_DICT DICT SETITEM SETITEMS EMPTY_SET ADDITEMS GET BINGET LONG_BINGET PUT BINPUT LONG_BINPUT MEMOIZE
+GLOBAL BINPERSID REDUCE BUILD""".split()
+MOST_COPIED = 2**24
+
+
+def plain_bytes(text, encoding):
+    """How pickle writes `bytes`."""
+    if encoding != "latin1":
+        raise pickle.UnpicklingError(f"unexpected encoding {encoding}")
+    return text.encode("latin1")
+
+
+def plain_bytearray(*data):
+    if data and not isinstance(data[0], (bytes, str)):  # A number would ask for that much memory.
+        raise pickle.UnpicklingError("unexpected bytearray")
+    return bytearray(plain_bytes(*data) if len(data) == 2 else b"".join(data))
+
+
+# The Python version of the unpickler: the numbers in a file cannot make it reserve much memory, and it can
+# leave out instructions.
+class Reader(pickle._Unpickler):
     """Reads tensors and plain values, and refuses everything else, since a pickle can run any code."""
+
+    dispatch = {getattr(pickle, name)[0]: pickle._Unpickler.dispatch[getattr(pickle, name)[0]] for name in PLAIN}
 
     def __init__(self, file, read):
         super().__init__(file)
-        self.read_storage, self.storages = read, {}
+        self.read_storage, self.storages, self.copied = read, {}, 0
+
+    def load_build(self):
+        """Only the attributes of an OrderedDict, where `state_dict` keeps its version numbers."""
+        state = self.stack.pop()
+        if type(self.stack[-1]) is not OrderedDict or type(state) is not dict:
+            raise pickle.UnpicklingError(f"attributes of {type(self.stack[-1]).__name__} are not allowed in a file")
+        vars(self.stack[-1]).update(state)
+
+    dispatch[pickle.BUILD[0]] = load_build
 
     def persistent_load(self, saved):
         _, kind, key, _, count = saved
         if key not in self.storages:
-            self.storages[key] = (self.read_storage(key), kind)
+            self.storages[key] = Tensor._from_bytes(self.read_storage(key), kind, 0, [count], None)
         return self.storages[key]
 
     def find_class(self, module, name):
         allowed = {
-            ("collections", "OrderedDict"): OrderedDict, ("torch._utils", "_rebuild_tensor_v2"): self.rebuild,
+            ("collections", "OrderedDict"): OrderedDict, ("collections", "Counter"): Counter, ("torch._utils", "_rebuild_tensor_v2"): self.rebuild,
             ("torch._utils", "_rebuild_parameter"): lambda data, requires_grad, hooks: nn.Parameter(data, requires_grad),
-            ("torch", "Size"): Size, ("torch", "device"): device,
+            ("torch", "Size"): Size, ("torch", "device"): device, ("_codecs", "encode"): plain_bytes,
         }
+        if module in ("builtins", "__builtin__"):
+            allowed = {(module, "set"): set, (module, "complex"): complex, (module, "bytearray"): plain_bytearray}
+        if module == "torch" and name in DTYPES:
+            return DTYPES[name]
         if module == "torch" and name.endswith("Storage"):
             if name not in STORAGES:
                 raise TypeError(f"the file has a tensor of a dtype that Rustorch does not have: torch.{name}")
@@ -122,10 +171,17 @@ class Reader(pickle.Unpickler):
             )
         return allowed[module, name]
 
-    @staticmethod
-    def rebuild(storage, offset, shape, strides, requires_grad, hooks, metadata=None):
-        data, name = storage
-        return finish(Tensor._from_bytes(data, name, offset, list(shape), list(strides)), None, requires_grad)
+    def rebuild(self, storage, offset, shape, strides, requires_grad, hooks, metadata=None):
+        """A part of a storage. As in PyTorch, tensors that were saved with one storage share it again."""
+        shape, strides = list(shape), list(strides)
+        repeated = [size > 1 and stride == 0 for size, stride in zip(shape, strides)]
+        result = storage._part(offset, [1 if repeat else size for size, repeat in zip(shape, repeated)], [stride or 1 for stride in strides])
+        if any(repeated):
+            self.copied += math.prod(shape)
+            if self.copied > MOST_COPIED:
+                raise RuntimeError("the file has tensors made with expand() that would need too much memory. Save x.clone() instead")
+            result = result.expand(*shape)
+        return result.requires_grad_() if requires_grad else result
 
 
 def load(f, map_location=None, pickle_module=None, *, weights_only=True, mmap=None):
@@ -143,4 +199,6 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=True, mmap=No
         folder = names[0].split("/")[0]
         if f"{folder}/byteorder" in archive.namelist() and archive.read(f"{folder}/byteorder").decode() != sys.byteorder:
             raise RuntimeError("the file was saved on a computer with another byte order")
+        if any(entry.compress_type != zipfile.ZIP_STORED for entry in archive.infolist()):
+            raise RuntimeError("the file is compressed, which rustorch.save and torch.save never do")
         return Reader(io.BytesIO(archive.read(names[0])), lambda key: archive.read(f"{folder}/data/{key}")).load()

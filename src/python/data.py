@@ -188,6 +188,9 @@ class DataLoader:
         self.batch_sampler, self.generator = batch_sampler, generator
         self.collate_fn = collate_fn or (default_collate if batch_size is not None else lambda sample: sample)
         self.iterable = isinstance(dataset, IterableDataset)
+        if self.iterable and (shuffle or sampler is not None or batch_sampler is not None):
+            option = f"shuffle option, but got shuffle={shuffle}" if shuffle else "sampler and batch_sampler options"
+            raise ValueError(f"DataLoader with IterableDataset: expected unspecified {option}")
         if sampler is None and not self.iterable:
             sampler = RandomSampler(dataset, generator) if shuffle else SequentialSampler(dataset)
         self.sampler = sampler

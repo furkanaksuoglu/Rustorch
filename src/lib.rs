@@ -304,6 +304,34 @@ enum IndexTarget {
     },
 }
 
+#[cfg(feature = "python")]
+impl IndexTarget {
+    /// Whether these are elements of `other` too, a tensor with the same storage.
+    fn touches(&self, other: &Tensor) -> Result<bool, TensorError> {
+        let positions = |view: &Tensor| -> Result<Vec<usize>, TensorError> {
+            let axes: Vec<_> = view
+                .shape
+                .iter()
+                .copied()
+                .zip(view.strides.iter().copied())
+                .collect();
+            let offsets = axis_offsets(&axes)?;
+            Ok(offsets
+                .into_iter()
+                .map(|offset| offset + view.offset)
+                .collect())
+        };
+        let mut written = match self {
+            Self::View(view) => positions(view)?,
+            Self::Elements { offsets, .. } => offsets.clone(),
+        };
+        written.sort_unstable();
+        Ok(positions(other)?
+            .iter()
+            .any(|offset| written.binary_search(offset).is_ok()))
+    }
+}
+
 /// One index tensor while an index is resolved: positions along the view dimension `dim`.
 struct IndexPositions {
     dim: usize,
@@ -1835,51 +1863,36 @@ impl Tensor {
         self.set_index(indices, &value)
     }
 
-    /// A new tensor with the values of this one, except for `value` at `indices`. Unlike
-    /// `set_index`, this can be recorded for `backward`.
-    pub fn with_index(
+    /// Indexed assignment that `backward` can follow: the returned tensor has the changed
+    /// memory of this one, and must take its place.
+    #[cfg(feature = "python")]
+    fn recorded_index(
         &self,
         indices: &[TensorIndex<'_>],
+        target: &IndexTarget,
         value: &Self,
     ) -> Result<Self, TensorError> {
-        let numbers = |len: usize| {
-            Tensor::arange(
-                Scalar::Int(0),
-                Scalar::Int(len as i64),
-                Scalar::Int(1),
-                None,
-            )
-        };
-        let sizes = |shape: &[usize]| shape.iter().map(|&size| size as isize).collect::<Vec<_>>();
-        let chosen = no_grad(|| {
-            numbers(self.numel())?
-                .reshape(&sizes(&self.shape))?
-                .index(indices)
-        })?;
-        let extra = value.ndim().saturating_sub(chosen.ndim());
-        let extra = value.shape[..extra]
-            .iter()
-            .take_while(|&&size| size == 1)
-            .count();
-        let value = value
-            .reshape(&sizes(&value.shape[extra..]))?
-            .expand(&sizes(&chosen.shape))?
-            .to(self.dtype())?;
-        if chosen.numel() == 0 {
-            return self.reshape(&sizes(&self.shape));
+        let shared = value.storage.is_same(&self.storage) && !std::ptr::eq(self, value);
+        if shared && target.touches(value)? {
+            return Err(TensorError(autograd::SHARED.into()));
         }
-        // Which element of `value` each element comes from. For a repeated index, one of them.
-        let mut source = Self::zeros_dtype(self.shape.clone(), DType::Int64)?;
-        source.set_index(
-            indices,
-            &numbers(chosen.numel())?.reshape(&sizes(&chosen.shape))?,
-        )?;
-        let mut mask = Self::zeros_dtype(self.shape.clone(), DType::Bool)?;
-        mask.set_index_scalar(indices, true)?;
-        let value = value
-            .reshape(&[-1])?
-            .index(&[TensorIndex::Tensor(&source)])?;
-        Self::where_cond(&mask, &value, self)
+        // The gradient is contiguous, so find the same elements in a contiguous tensor.
+        let region = match self.snapshot()?.resolve_index(indices)? {
+            IndexTarget::View(view) => autograd::Region::View {
+                offset: view.offset,
+                shape: view.shape,
+                strides: view.strides,
+            },
+            IndexTarget::Elements { offsets, shape, .. } => {
+                autograd::Region::Elements { offsets, shape }
+            }
+        };
+        no_grad(|| self.assign(target, value))?;
+        let result = Self {
+            node: None,
+            ..self.alias()
+        };
+        result.recorded(&[self, value], |_| Ok(Rule::Assign(region)))
     }
 
     /// Write `value` to the elements of `target`; nothing is written if this fails.

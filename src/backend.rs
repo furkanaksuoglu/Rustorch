@@ -784,6 +784,135 @@ fn matmul_values<T: Arith>(
     Ok(output)
 }
 
+/// Matrix products with Accelerate, the math library that is part of macOS. PyTorch uses it too.
+/// It reaches the matrix hardware of Apple's chips, which Rust code cannot use directly.
+#[cfg(target_os = "macos")]
+mod accelerate {
+    use super::{reserve_zeroed, CpuData, Element, Storage, TensorError};
+    use std::ffi::c_int;
+
+    /// `cblas_sgemm` or `cblas_dgemm`: output = alpha * left @ right + beta * output.
+    type Gemm<T> = unsafe extern "C" fn(
+        order: c_int,
+        transpose_left: c_int,
+        transpose_right: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        alpha: T,
+        left: *const T,
+        left_row: c_int,
+        right: *const T,
+        right_row: c_int,
+        beta: T,
+        output: *mut T,
+        output_row: c_int,
+    );
+    const ROW_MAJOR: c_int = 101;
+    const NOT_TRANSPOSED: c_int = 111;
+
+    #[link(name = "Accelerate", kind = "framework")]
+    extern "C" {
+        #[rustfmt::skip]
+        fn cblas_sgemm(
+            order: c_int,
+            transpose_left: c_int,
+            transpose_right: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            alpha: f32,
+            left: *const f32,
+            left_row: c_int,
+            right: *const f32,
+            right_row: c_int,
+            beta: f32,
+            output: *mut f32,
+            output_row: c_int,
+        );
+        #[rustfmt::skip]
+        fn cblas_dgemm(
+            order: c_int,
+            transpose_left: c_int,
+            transpose_right: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            alpha: f64,
+            left: *const f64,
+            left_row: c_int,
+            right: *const f64,
+            right_row: c_int,
+            beta: f64,
+            output: *mut f64,
+            output_row: c_int,
+        );
+    }
+
+    /// `Storage::matmul` for floats; None for other dtypes and for sizes above Accelerate's limit.
+    pub fn matmul(
+        left: &Storage,
+        right: &Storage,
+        (m, k, n): (usize, usize, usize),
+        starts: &[(usize, usize)],
+    ) -> Result<Option<Storage>, TensorError> {
+        let (Ok(rows), Ok(inner), Ok(columns)) = (m.try_into(), k.try_into(), n.try_into()) else {
+            return Ok(None);
+        };
+        let sizes = (rows, inner, columns);
+        let data = match (left, right) {
+            (Storage::Cpu(CpuData::Float32(left)), Storage::Cpu(CpuData::Float32(right))) => {
+                CpuData::Float32(products(cblas_sgemm, 1.0, left, right, sizes, starts)?)
+            }
+            (Storage::Cpu(CpuData::Float64(left)), Storage::Cpu(CpuData::Float64(right))) => {
+                CpuData::Float64(products(cblas_dgemm, 1.0, left, right, sizes, starts)?)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Storage::Cpu(data)))
+    }
+
+    fn products<T: Element>(
+        gemm: Gemm<T>,
+        one: T,
+        left: &[T],
+        right: &[T],
+        (m, k, n): (c_int, c_int, c_int),
+        starts: &[(usize, usize)],
+    ) -> Result<Vec<T>, TensorError> {
+        let [left_len, right_len, len] =
+            [(m, k), (k, n), (m, n)].map(|(a, b)| a as usize * b as usize);
+        let mut output = reserve_zeroed::<T>(starts.len() * len)?;
+        for (matrix, &(left_start, right_start)) in output.chunks_exact_mut(len).zip(starts) {
+            let left = &left[left_start..left_start + left_len];
+            let right = &right[right_start..right_start + right_len];
+            // Adding to the +0.0 of the output (beta = 1) keeps a sum from becoming -0.0.
+            // SAFETY: `gemm` has the C signature of CBLAS. The slices hold exactly the m x k,
+            // k x n and m x n row-major elements that it reads or writes, and the output is
+            // borrowed mutably, so it does not overlap the inputs. No size is 0.
+            unsafe {
+                gemm(
+                    ROW_MAJOR,
+                    NOT_TRANSPOSED,
+                    NOT_TRANSPOSED,
+                    m,
+                    n,
+                    k,
+                    one,
+                    left.as_ptr(),
+                    k,
+                    right.as_ptr(),
+                    n,
+                    one,
+                    matrix.as_mut_ptr(),
+                    n,
+                );
+            }
+        }
+        Ok(output)
+    }
+}
+
 /// The positions of a filter that slides over images of the shape (channels, height, width).
 /// The other pairs are for the height and the width.
 pub(crate) struct Windows {
@@ -1452,6 +1581,10 @@ impl Storage {
         sizes: (usize, usize, usize),
         starts: &[(usize, usize)],
     ) -> Result<Self, TensorError> {
+        #[cfg(target_os = "macos")]
+        if let Some(result) = accelerate::matmul(self, other, sizes, starts)? {
+            return Ok(result);
+        }
         same_dtype!(self, other, (left, right) => matmul_values(left, right, sizes, starts)?)
     }
 

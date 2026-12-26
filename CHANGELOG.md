@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Accelerate on macOS
+
+- On a Mac, `matmul`, `@`, `nn.Linear` and `nn.Conv2d` use Accelerate, the math library that is part of macOS and that PyTorch uses too. A product of two 512×512 float32 matrices is about 27 times faster. The last digits of float results can change. Other systems and int64 products are not affected.
+
 ## Unreleased — Convolution
 
 - Add `rustorch.nn.Conv2d(in_channels, out_channels, kernel_size, stride=1, padding=0)` and `rustorch.nn.functional.conv2d`, with gradients. `kernel_size`, `stride` and `padding` are an int or a pair for the height and the width. The starting weights are PyTorch's for the same `manual_seed`. In Rust, use `conv2d` and `Conv2d`.

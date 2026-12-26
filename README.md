@@ -49,7 +49,7 @@ missing and what differs from PyTorch.
 ### Train a small GPT
 
 [examples/gpt.py](examples/gpt.py) trains a GPT with 161,537 weights on Shakespeare, letter by letter,
-and lets it write. This takes about 2 minutes on a recent Mac:
+and lets it write. This takes less than a minute on a recent Mac:
 
 ```sh
 python examples/gpt.py

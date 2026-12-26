@@ -417,6 +417,10 @@ pub(super) trait Arith: Element + PartialOrd {
     fn vector_extremum(_: &[Self], _largest: bool) -> Option<Self> {
         None
     }
+    /// The same for each column, joined with `best`. Returns how many columns it has done.
+    fn vector_extremes(_best: &mut [Self], _rows: [&[Self]; 4], _largest: bool) -> usize {
+        0
+    }
 }
 
 /// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
@@ -546,7 +550,7 @@ unsafe extern "C" {
 }
 
 macro_rules! float_arith {
-    ($($type:ty, $math:ident, $ln:expr, $erf:expr, $extremum:expr);*) => {$(
+    ($($type:ty, $math:ident, $ln:expr, $erf:expr, $extremum:expr, $extremes:expr);*) => {$(
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -617,14 +621,17 @@ macro_rules! float_arith {
             fn vector_extremum(values: &[Self], largest: bool) -> Option<Self> {
                 $extremum(values, largest)
             }
+            fn vector_extremes(best: &mut [Self], rows: [&[Self]; 4], largest: bool) -> usize {
+                $extremes(best, rows, largest)
+            }
         }
     )*};
 }
 
 // SAFETY: this C function takes and returns plain numbers.
 float_arith!(
-    f32, single, vecmath::ln, vecmath::erf, vecmath::extremum;
-    f64, double, f64::ln, |x| unsafe { erf(x) }, |_, _| None
+    f32, single, vecmath::ln, vecmath::erf, vecmath::extremum, vecmath::extremes;
+    f64, double, f64::ln, |x| unsafe { erf(x) }, |_, _| None, |_, _, _| 0
 );
 
 /// What an optimizer does to each element `x`, given an element of two other storages.
@@ -817,7 +824,8 @@ fn shared_sum<T: Arith>(values: &[T]) -> T {
             sums[index] = sums[2 * index].add(sums[2 * index + 1]);
         }
     }
-    sums[0]
+    // One form of NaN, see `one_nan`.
+    sums[0].maximum(sums[0])
 }
 
 /// The sum of `term(left[i], right[i])` for two slices of one length.
@@ -955,6 +963,7 @@ fn gather_reduce<T: Arith>(
     if (width >= 8 || width > 1 && sums || matches!(operation, ReduceOp::Prod)) && !dense {
         if width == bases.len() {
             reduce_block(input, operation, offsets, &mut output)?;
+            one_nan(&mut output);
             return Ok(output);
         }
         let row = width;
@@ -987,6 +996,7 @@ fn gather_reduce<T: Arith>(
             }
         });
     }
+    one_nan(&mut output);
     match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
         Some(error) => Err(error),
         None => Ok(output),
@@ -1023,6 +1033,12 @@ fn reduce_short<T: Arith>(
     }
 }
 
+/// Give every NaN the same form. The sign of the sum of two NaNs depends on their order in the
+/// compiled code, and so on the number of threads.
+fn one_nan<T: Arith>(values: &mut [T]) {
+    values.iter_mut().for_each(|x| *x = x.maximum(*x));
+}
+
 /// `reduce_rows` by several threads, with the same result.
 fn reduce_block<T: Arith>(
     input: &[T],
@@ -1037,18 +1053,17 @@ fn reduce_block<T: Arith>(
             *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
         }
     };
-    // Many rows: each thread reduces some of them. The order matters for a product.
-    let levels = match operation {
-        ReduceOp::Prod => 0,
-        _ => levels_of(
-            width.saturating_mul(offsets.len()),
-            offsets.len(),
-            MOST_NARROW_ROWS,
-        ),
+    let product = matches!(operation, ReduceOp::Prod);
+    let (elements, rows) = (width.saturating_mul(offsets.len()), offsets.len());
+    // The threads share groups of columns, or the rows if that makes use of more threads. The
+    // rows of a product must stay in order.
+    let by_columns = parts_of(elements, REDUCED).min(width.div_ceil(16));
+    let levels = match levels_of(elements, rows, MOST_NARROW_ROWS) {
+        levels if product || 1 << levels < by_columns => 0,
+        levels => levels,
     };
     if levels == 0 {
-        // The threads share groups of columns.
-        let grain = (REDUCED / offsets.len()).max(1);
+        let grain = (REDUCED / rows).max(1);
         for_rows((output, 16), no_output(), grain, |first, output, _| {
             keep(reduce_rows(
                 &input[first * 16..],
@@ -1118,6 +1133,7 @@ fn reduce_rows<T: Arith>(
         input: &[T],
         offsets: &[usize],
         output: &mut [T],
+        vector: impl Fn(&mut [T], [&[T]; 4]) -> usize,
         join: impl Fn(T, T) -> T,
     ) -> Result<(), TensorError> {
         let len = output.len();
@@ -1125,15 +1141,20 @@ fn reduce_rows<T: Arith>(
         // Four rows at once, which reads and writes `output` less often.
         let (fours, rest) = offsets[1..].as_chunks::<4>();
         for offsets in fours {
-            let [a, b, c, d] = offsets.map(|offset| &input[offset..offset + len]);
+            let rows = offsets.map(|offset| &input[offset..offset + len]);
+            let done = vector(output, rows);
+            let [a, b, c, d] = rows.map(|row| &row[done..]);
             let rows = a.iter().zip(b).zip(c.iter().zip(d));
-            for (best, ((&a, &b), (&c, &d))) in output.iter_mut().zip(rows) {
+            for (best, ((&a, &b), (&c, &d))) in output[done..].iter_mut().zip(rows) {
                 *best = join(join(join(join(*best, a), b), c), d);
             }
         }
         for &offset in rest {
-            let row = output.iter_mut().zip(&input[offset..offset + len]);
-            row.for_each(|(best, &x)| *best = join(*best, x));
+            let row = &input[offset..offset + len];
+            // The same row four times has the same extremes.
+            let done = vector(output, [row; 4]);
+            let pairs = output[done..].iter_mut().zip(&row[done..]);
+            pairs.for_each(|(best, &x)| *best = join(*best, x));
         }
         Ok(())
     }
@@ -1145,9 +1166,15 @@ fn reduce_rows<T: Arith>(
             output.iter_mut().for_each(|sum| *sum = sum.div_len(count));
             Ok(())
         }
-        ReduceOp::Prod => fold(input, offsets, output, T::mul),
-        ReduceOp::Amax => fold(input, offsets, output, T::maximum),
-        ReduceOp::Amin => fold(input, offsets, output, T::minimum),
+        ReduceOp::Prod => fold(input, offsets, output, |_, _| 0, T::mul),
+        ReduceOp::Amax => {
+            let vector = |best: &mut [T], rows: [&[T]; 4]| T::vector_extremes(best, rows, true);
+            fold(input, offsets, output, vector, T::maximum)
+        }
+        ReduceOp::Amin => {
+            let vector = |best: &mut [T], rows: [&[T]; 4]| T::vector_extremes(best, rows, false);
+            fold(input, offsets, output, vector, T::minimum)
+        }
     }
 }
 
@@ -2366,7 +2393,7 @@ impl Storage {
             if input.is_empty() {
                 return Ok(Vec::new());
             }
-            if inner > 1 && len * inner < 64 {
+            if inner > 1 && len < 16 && len * inner < 64 {
                 return in_small_blocks(input, len, inner, log);
             }
             if inner > 1 {
@@ -2396,34 +2423,63 @@ impl Storage {
             );
             Ok(output)
         }
-        /// The same for groups whose elements are `inner` apart, one group after the other.
+        /// The same for small blocks of groups whose elements are `inner` apart. It takes many
+        /// blocks at once, so that `exp` can use vector instructions.
         fn in_small_blocks<T: Arith>(
             input: &[T],
             len: usize,
             inner: usize,
             log: bool,
         ) -> Result<Vec<T>, TensorError> {
+            const MOST: usize = 1024;
             let block = len * inner;
+            let batch = MOST / block * block;
             let mut output = reserve_zeroed(input.len())?;
             let size = (&mut output[..], block);
             for_rows(size, no_output(), COSTLY, |first, output, _| {
-                let blocks = input[first * block..].chunks_exact(block);
-                for (output, input) in output.chunks_exact_mut(block).zip(blocks) {
-                    for start in 0..inner {
-                        let group = || input[start..].iter().step_by(inner);
-                        let max = group().fold(input[start], |max, &x| max.maximum(x));
-                        let mut sum = T::ZERO;
-                        for (y, &x) in output[start..].iter_mut().step_by(inner).zip(group()) {
-                            *y = x.sub(max).exp();
-                            sum = sum.add(*y);
+                let input = &input[first * block..];
+                let mut all_max = [T::ZERO; MOST];
+                for (output, input) in output.chunks_mut(batch).zip(input.chunks(batch)) {
+                    let blocks = output.chunks_exact_mut(block);
+                    let blocks = blocks.zip(input.chunks_exact(block));
+                    for ((output, input), max) in blocks.zip(all_max.chunks_exact_mut(inner)) {
+                        max.copy_from_slice(&input[..inner]);
+                        for row in input[inner..].chunks_exact(inner) {
+                            let pairs = max.iter_mut().zip(row);
+                            pairs.for_each(|(max, &x)| *max = max.maximum(x));
                         }
-                        let log_sum = if log { sum.ln() } else { sum };
-                        for (y, &x) in output[start..].iter_mut().step_by(inner).zip(group()) {
-                            *y = if log {
-                                x.sub(max).sub(log_sum)
+                        let rows = output.chunks_exact_mut(inner);
+                        for (output, row) in rows.zip(input.chunks_exact(inner)) {
+                            let others = row.iter().zip(&*max);
+                            let output = output.iter_mut().zip(others);
+                            output.for_each(|(y, (&x, &max))| *y = x.sub(max));
+                        }
+                    }
+                    output.iter_mut().for_each(|y| *y = y.exp());
+                    let blocks = output.chunks_exact_mut(block);
+                    let blocks = blocks.zip(input.chunks_exact(block));
+                    for ((output, input), max) in blocks.zip(all_max.chunks_exact(inner)) {
+                        let mut sums = [T::ZERO; 64];
+                        let sums = &mut sums[..inner];
+                        for row in output.chunks_exact(inner) {
+                            let pairs = sums.iter_mut().zip(row);
+                            pairs.for_each(|(sum, &y)| *sum = sum.add(y));
+                        }
+                        if log {
+                            sums.iter_mut().for_each(|sum| *sum = sum.ln());
+                        }
+                        let rows = output.chunks_exact_mut(inner);
+                        for (output, row) in rows.zip(input.chunks_exact(inner)) {
+                            if log {
+                                let others = row.iter().zip(max).zip(&*sums);
+                                let output = output.iter_mut().zip(others);
+                                output.for_each(|(y, ((&x, &max), &sum))| {
+                                    *y = x.sub(max).sub(sum);
+                                });
                             } else {
-                                y.div(sum)
-                            };
+                                let output = output.iter_mut().zip(&*sums);
+                                output.for_each(|(y, &sum)| *y = y.div(sum));
+                            }
                         }
                     }
                 }

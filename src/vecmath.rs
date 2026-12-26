@@ -187,9 +187,80 @@ pub fn extremum(_: &[f32], _largest: bool) -> Option<f32> {
     None
 }
 
+/// Replace each number in `best` by the largest or smallest of it and the ones below it in
+/// `rows`; NaN if there is one, and -0.0 is smaller than +0.0. Returns how many numbers it has
+/// done from the start: only whole groups of 4, and none on CPUs without one instruction for this.
+#[cfg(target_arch = "aarch64")]
+pub fn extremes(best: &mut [f32], rows: [&[f32]; 4], largest: bool) -> usize {
+    use std::arch::aarch64::{float32x4_t, vld1q_f32, vmaxq_f32, vminq_f32, vst1q_f32};
+    #[inline(always)]
+    fn join(
+        best: &mut [[f32; 4]],
+        rows: [&[[f32; 4]]; 4],
+        better: impl Fn(float32x4_t, float32x4_t) -> float32x4_t,
+    ) {
+        // SAFETY: the reference is valid for reading these 4 numbers.
+        let load = |four: &[f32; 4]| unsafe { vld1q_f32(four.as_ptr()) };
+        let [a, b, c, d] = rows;
+        let rows = a.iter().zip(b).zip(c.iter().zip(d));
+        for (best, ((a, b), (c, d))) in best.iter_mut().zip(rows) {
+            let pairs = (better(load(a), load(b)), better(load(c), load(d)));
+            let result = better(load(best), better(pairs.0, pairs.1));
+            // SAFETY: the reference is valid for writing these 4 numbers.
+            unsafe { vst1q_f32(best.as_mut_ptr(), result) };
+        }
+    }
+    let (best, rows) = (best.as_chunks_mut().0, rows.map(|row| row.as_chunks().0));
+    // SAFETY: the standard library for aarch64 needs a CPU with these instructions (NEON) anyway.
+    unsafe {
+        if largest {
+            join(best, rows, |a, b| vmaxq_f32(a, b));
+        } else {
+            join(best, rows, |a, b| vminq_f32(a, b));
+        }
+    }
+    rows.iter().fold(best.len(), |len, row| len.min(row.len())) * 4
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn extremes(_: &mut [f32], _: [&[f32]; 4], _largest: bool) -> usize {
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extremes_of_columns() {
+        let special = [
+            0.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.5,
+            -2.5,
+        ];
+        let number = |index: usize| special[index * index % 11 % 7];
+        for (len, largest) in (0..23).flat_map(|len| [(len, true), (len, false)]) {
+            let column = |index: usize| [0, 1, 2, 3, 4].map(|row| number(index * 5 + row));
+            let rows = [1, 2, 3, 4].map(|row| (0..len).map(|i| column(i)[row]).collect::<Vec<_>>());
+            let mut best: Vec<_> = (0..len).map(|index| column(index)[0]).collect();
+            let done = extremes(&mut best, rows.each_ref().map(|row| &row[..]), largest);
+            assert!(done == len / 4 * 4 || done == 0);
+            for (index, result) in best[..done].iter().enumerate() {
+                let mut sorted = column(index);
+                sorted.sort_by(f32::total_cmp);
+                let expected = match sorted.iter().any(|x| x.is_nan()) {
+                    true => f32::NAN,
+                    false => sorted[if largest { 4 } else { 0 }],
+                };
+                assert_eq!(result.is_nan(), expected.is_nan());
+                assert!(result.is_nan() || result.to_bits() == expected.to_bits());
+            }
+        }
+    }
 
     /// Numbers of both signs, from tiny ones up to `limit`.
     fn inputs(limit: f64) -> impl Iterator<Item = f64> {

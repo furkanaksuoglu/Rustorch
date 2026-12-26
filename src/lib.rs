@@ -40,6 +40,7 @@ pub use nn::{Embedding, LayerNorm, Linear, embedding, layer_norm, linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
+use threads::{collect_rows, no_output};
 pub use threads::{get_num_threads, set_num_threads};
 
 #[cfg(feature = "python")]
@@ -1033,7 +1034,7 @@ impl Tensor {
     fn triangle(
         &self,
         name: &str,
-        keep: impl Fn(isize, isize) -> Range<isize> + Copy + Sync,
+        keep: impl Fn(isize, isize) -> Range<isize> + Sync,
     ) -> Result<Self, TensorError> {
         self.validate()?;
         let [.., rows, columns] = self.shape[..] else {
@@ -1050,6 +1051,20 @@ impl Tensor {
             let Range { start, end } = keep((row % rows) as isize, columns as isize);
             start as usize..end as usize
         };
+        let mask = || {
+            let size = (rows * columns, columns);
+            let kept = collect_rows(size, no_output(), 32_768, |first, kept, _| {
+                for row in first..first + kept.len() / columns {
+                    let range = range(row);
+                    kept.extend((0..columns).map(|column| range.contains(&column)));
+                }
+            })?;
+            Self::from_vec(kept, vec![rows, columns])
+        };
+        // Copying such short rows one by one takes longer than selecting every element.
+        if columns < 64 {
+            return Self::where_cond(&mask()?, self, &Self::zeros_dtype(vec![], self.dtype())?);
+        }
         Self {
             storage: self.dense()?.keep_columns(columns, range)?.into(),
             offset: 0,
@@ -1057,11 +1072,7 @@ impl Tensor {
             shape: self.shape.clone(),
             strides: layout(&self.shape)?.1,
         }
-        .recorded(&[self], |_| {
-            let ones = Self::from_vec(vec![true; rows * columns], vec![rows, columns])?;
-            let mask = ones.triangle(name, keep)?;
-            Ok(Rule::select(vec![Some(mask)], None))
-        })
+        .recorded(&[self], |_| Ok(Rule::select(vec![Some(mask()?)], None)))
     }
 
     /// Join tensors along the existing dimension `dim`, promoting them to one dtype.

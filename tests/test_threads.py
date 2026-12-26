@@ -1,5 +1,6 @@
 """The number of threads may change the speed, but never a result."""
 
+import math
 import os
 import subprocess
 import sys
@@ -123,3 +124,17 @@ for _ in range(30):
         raise SystemExit(1)
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_nan_has_one_sign_for_any_number_of_threads():
+    signs = set()
+    for first, second in [(math.nan, -math.nan), (-math.nan, math.nan)]:
+        data = [1.0] * 300_000
+        data[0], data[210_000] = first, second  # Both are in the first column.
+        x = rustorch.Tensor(data, [300_000])
+        for threads in [1, 2, 3, 4, 7]:
+            rustorch.set_num_threads(threads)
+            for table in [x.reshape(300, 1000), x.reshape(100_000, 3)]:
+                signs |= {math.copysign(1.0, y[0].item()) for y in [table.sum(0), table.mean(0)]}
+            signs.add(math.copysign(1.0, x.sum().item()))
+    assert len(signs) == 1

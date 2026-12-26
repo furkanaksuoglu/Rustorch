@@ -6,7 +6,7 @@ import math
 import rustorch._native as rt
 from rustorch._layers import REQUIRED, BatchNorm, Conv2d, Linear, Loss, Module, layer, loss, not_supported, on_cpu, reduced, set_optional
 from rustorch._layers import pad as constant_pad
-from rustorch._operations import along, flip, update
+from rustorch._operations import along, update
 from rustorch._tensors import Tensor, full, tensor
 
 nn = rt.nn
@@ -161,34 +161,8 @@ class Conv1d(Conv2d):
 
 
 def conv_transpose2d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
-    """The filters turned around slide over an image with zeros between the pixels."""
-    names = {"stride": stride, "padding": padding, "output_padding": output_padding, "dilation": dilation}
-    stride, padding, extra, dilation = (rt._size_pair(name, value) for name, value in names.items())
-    if input.ndim == 3:
-        return conv_transpose2d(input.unsqueeze(0), weight, bias, stride, padding, extra, groups, dilation).squeeze(0)
-    if input.ndim != 4:
-        raise RuntimeError(f"Expected 3D (unbatched) or 4D (batched) input to conv_transpose2d, but got input of size: {list(input.shape)}")
-    if input.shape[1] != weight.shape[0]:
-        raise RuntimeError(
-            f"Given transposed=1, weight of size {list(weight.shape)}, expected input{list(input.shape)} to have {weight.shape[0]} channels, "
-            f"but got {input.shape[1]} channels instead"
-        )
-    if any(more >= max(step, apart) for more, step, apart in zip(extra, stride, dilation)):
-        raise RuntimeError("output padding must be smaller than either stride or dilation")
-    batch, channels, height, width = input.shape
-    if stride != (1, 1):
-        spread = constant_pad(input.reshape(batch, channels, height, 1, width, 1), (0, stride[1] - 1, 0, 0, 0, stride[0] - 1))
-        input = spread.reshape(batch, channels, height * stride[0], width * stride[1])
-        input = input[:, :, : (height - 1) * stride[0] + 1, : (width - 1) * stride[1] + 1]
-    around = []
-    for axis in (1, 0):
-        border = dilation[axis] * (weight.shape[2 + axis] - 1) - padding[axis]
-        around += [border, border + extra[axis]]
-    if any(around):
-        input = constant_pad(input, around)
-    kernel = flip(weight, 2, 3).reshape(groups, channels // groups, *weight.shape[1:]).transpose(1, 2)
-    kernel = kernel.reshape(-1, channels // groups, *weight.shape[2:])
-    return F.conv2d(input, kernel, bias, 1, 0, dilation, groups)
+    """Every pixel adds a copy of the filters to the result."""
+    return rt._conv_transpose2d(input, weight, bias, stride, padding, output_padding, groups, dilation)
 
 
 def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
@@ -367,6 +341,8 @@ def pool_layer(name, function, text, **defaults):
 
 def interpolate(input, size=None, scale_factor=None, mode="nearest", align_corners=None, recompute_scale_factor=None, antialias=False):
     dims = input.ndim - 2
+    if not 1 <= dims <= 3:
+        raise NotImplementedError(f"Input Error: Only 3D, 4D and 5D input Tensors supported (got {input.ndim}D)")
     if mode not in ("nearest", "nearest-exact", "linear", "bilinear", "trilinear", "area") or antialias:
         raise NotImplementedError(f"interpolate with mode='{mode}' or antialias=True is not supported")
     if (size is None) == (scale_factor is None):
@@ -380,27 +356,24 @@ def interpolate(input, size=None, scale_factor=None, mode="nearest", align_corne
         sizes = [math.floor(old * factor) for old, factor in zip(input.shape[2:], factors)]
     else:
         sizes, factors = list(size) if isinstance(size, (tuple, list)) else [size] * dims, [None] * dims
-    if len(sizes) != dims or min(sizes, default=1) <= 0:
-        raise ValueError(f"Input and output must have the same number of spatial dimensions, and sizes above 0, but got {sizes}")
+    if len(sizes) != dims:
+        raise ValueError(f"Input and output must have the same number of spatial dimensions, but got {dims} and {len(sizes)}")
+    if min(sizes, default=1) <= 0:
+        raise RuntimeError(f"Input and output sizes should be greater than 0, but got input {list(input.shape[2:])} output {sizes}")
     if mode == "area":
         return F.adaptive_avg_pool2d(input, tuple(sizes)) if dims == 2 else adaptive_avg_pool1d(input, sizes)
-    for dim, (new, factor) in enumerate(zip(sizes, factors), 2):
-        old = input.shape[dim]
-        step = 1 / factor if factor and not recompute_scale_factor else old / new
-        if "linear" not in mode:
-            shift = 0.5 if mode == "nearest-exact" else 0.0
-            places = [min(math.floor((index + shift) * step), old - 1) for index in range(new)]
-            input = input[along(dim, input.ndim, tensor(places, dtype="int64"))]
-            continue
-        if align_corners:
-            exact = [index * (old - 1) / (new - 1) if new > 1 else 0.0 for index in range(new)]
-        else:
-            exact = [max((index + 0.5) * step - 0.5, 0.0) for index in range(new)]
-        low = [min(math.floor(place), old - 1) for place in exact]
-        share = tensor([place - start for place, start in zip(exact, low)], dtype=input.dtype).reshape(-1, *(1,) * (input.ndim - 1 - dim))
-        first, second = (input[along(dim, input.ndim, tensor(places, dtype="int64"))] for places in (low, [min(place + 1, old - 1) for place in low]))
-        input = first * (1 - share) + second * share
-    return input
+    scales = [None if recompute_scale_factor else factor for factor in factors]
+    kind = "linear" if "linear" in mode else mode
+    if dims == 1:
+        # One image for each batch, with the channels as its rows.
+        sizes, scales = [input.shape[1], *sizes], [None, *scales]
+    result = rt._interpolate2d(input, sizes[-2:], scales[-2:], kind, bool(align_corners))
+    if dims == 3:
+        # The depth is resized as the height of images whose rows are whole layers.
+        layers = result.flatten(0, 1).flatten(-2)
+        result = rt._interpolate2d(layers, [sizes[0], layers.shape[-1]], [scales[0], None], kind, bool(align_corners))
+        result = result.reshape(*input.shape[:2], *sizes)
+    return result
 
 
 class Upsample(Module):

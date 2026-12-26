@@ -1,7 +1,7 @@
 //! Two-dimensional convolution and pooling.
 
 use crate::autograd::Rule;
-use crate::backend::{Region, Regions, Windows, reserve};
+use crate::backend::{Mix, Region, Regions, Resizing, Windows, reserve};
 use crate::nn::random_parameters;
 use crate::{DType, Tensor, TensorError, layout};
 
@@ -193,6 +193,287 @@ pub fn conv2d_with(
     let mut shape = vec![filters as isize, output[0] as isize, output[1] as isize];
     shape.splice(0..0, batch.map(|batch| batch as isize));
     result.reshape(&shape)
+}
+
+/// How the filters of `conv_transpose2d` move. The pairs are for the height and the width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvTransposeOptions {
+    pub stride: [usize; 2],
+    /// How many rows and columns are cut off on each side of the result.
+    pub padding: [usize; 2],
+    /// More rows at the bottom and columns on the right of the result.
+    pub output_padding: [usize; 2],
+    pub dilation: [usize; 2],
+    pub groups: usize,
+}
+
+impl Default for ConvTransposeOptions {
+    fn default() -> Self {
+        Self {
+            stride: [1; 2],
+            padding: [0; 2],
+            output_padding: [0; 2],
+            dilation: [1; 2],
+            groups: 1,
+        }
+    }
+}
+
+/// The reverse direction of `conv2d`: every pixel adds a copy of the filters to the result, which
+/// is usually larger than the image. The filters `weight` have the shape (in channels, out
+/// channels of a group, height, width).
+pub fn conv_transpose2d(
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    options: ConvTransposeOptions,
+) -> Result<Tensor, TensorError> {
+    let ConvTransposeOptions {
+        stride,
+        padding,
+        output_padding,
+        dilation,
+        groups,
+    } = options;
+    let error = |message: String| Err(TensorError(message));
+    let &[filters, channels, kernel_height, kernel_width] = &weight.shape[..] else {
+        return error(format!(
+            "conv_transpose2d needs a 4-D weight, but got weight of size {:?}",
+            weight.shape
+        ));
+    };
+    let (batch, image) = match input.shape[..] {
+        [batch, channels, height, width] => (Some(batch), [channels, height, width]),
+        [channels, height, width] => (None, [channels, height, width]),
+        _ => {
+            return error(format!(
+                "Expected 3D (unbatched) or 4D (batched) input to conv_transpose2d, but got input \
+                 of size: {:?}",
+                input.shape
+            ));
+        }
+    };
+    if stride.contains(&0) {
+        return error("non-positive stride is not supported".into());
+    }
+    if dilation.contains(&0) {
+        return error("dilation should be greater than zero".into());
+    }
+    if groups == 0 {
+        return error("non-positive groups is not supported".into());
+    }
+    if filters == 0 || filters % groups != 0 {
+        return error(format!(
+            "Given groups={groups}, expected weight to be divisible by {groups} at dimension 0, \
+             but got weight of size {:?} instead",
+            weight.shape
+        ));
+    }
+    if channels == 0 || kernel_height == 0 || kernel_width == 0 {
+        return error(format!(
+            "conv_transpose2d needs filters with elements, but got weight of size {:?}",
+            weight.shape
+        ));
+    }
+    if image[0] != filters {
+        return error(format!(
+            "Given transposed=1, weight of size {:?}, expected input{:?} to have {filters} \
+             channels, but got {} channels instead",
+            weight.shape, input.shape, image[0]
+        ));
+    }
+    if image[1..].contains(&0) {
+        return error(format!(
+            "Only zero batch inputs are supported, but got input shape: {:?}",
+            input.shape
+        ));
+    }
+    if (0..2).any(|axis| output_padding[axis] >= stride[axis].max(dilation[axis])) {
+        return error("output padding must be smaller than either stride or dilation".into());
+    }
+    let too_large = || TensorError("the result of conv_transpose2d is too large".into());
+    let outputs = channels.checked_mul(groups).ok_or_else(too_large)?;
+    if let Some(bias) = bias.filter(|bias| bias.shape != [outputs]) {
+        return error(format!(
+            "Given transposed=1, weight of size {:?}, expected bias to be 1-dimensional with \
+             {outputs} elements, but got bias of size {:?} instead",
+            weight.shape, bias.shape
+        ));
+    }
+    for (name, tensor) in [("weight", Some(weight)), ("bias", bias)] {
+        if let Some(tensor) = tensor.filter(|tensor| tensor.dtype() != input.dtype()) {
+            return error(format!(
+                "conv_transpose2d: the {name} is {}, but the input is {}",
+                tensor.dtype(),
+                input.dtype()
+            ));
+        }
+    }
+    let kernel = [kernel_height, kernel_width];
+    let mut size = [0; 2];
+    for axis in 0..2 {
+        let full = (image[axis + 1] - 1)
+            .checked_mul(stride[axis])
+            .zip((kernel[axis] - 1).checked_mul(dilation[axis]))
+            .and_then(|(moves, span)| moves.checked_add(span))
+            .and_then(|size| size.checked_add(output_padding[axis] + 1))
+            .ok_or_else(too_large)?;
+        size[axis] = padding[axis]
+            .checked_mul(2)
+            .and_then(|cut| full.checked_sub(cut))
+            .filter(|&size| size > 0)
+            .ok_or_else(|| {
+                TensorError(format!(
+                    "Given input size per channel: {:?}, the output size of conv_transpose2d is \
+                     too small",
+                    &image[1..]
+                ))
+            })?;
+    }
+    let (images, positions) = (batch.unwrap_or(1), image[1] * image[2]);
+    // Checks that none of the products below overflows, even if there are no elements.
+    layout(&[images, outputs, kernel_height, kernel_width, positions])?;
+    layout(&[images, outputs, size[0], size[1]])?;
+    let patch = channels * kernel_height * kernel_width;
+    let reshape = |tensor: &Tensor, sizes: &[usize]| {
+        tensor.reshape(&sizes.iter().map(|&size| size as isize).collect::<Vec<_>>())
+    };
+    let patches = if groups == 1 {
+        let weight = reshape(weight, &[filters, patch])?.transpose(0, 1)?;
+        weight.matmul(&reshape(input, &[images, filters, positions])?)?
+    } else {
+        let part = filters / groups;
+        let weight = reshape(weight, &[groups, part, patch])?.transpose(1, 2)?;
+        let result = weight.matmul(&reshape(input, &[images, groups, part, positions])?)?;
+        reshape(&result, &[images, groups * patch, positions])?
+    };
+    let windows = Windows {
+        batch: images,
+        image: [outputs, size[0], size[1]],
+        kernel,
+        stride,
+        dilation,
+        padding,
+        output: [image[1], image[2]],
+    };
+    let mut shape = vec![outputs, size[0], size[1]];
+    shape.splice(0..0, batch);
+    let result = Tensor {
+        storage: patches.dense()?.add_windows(&windows)?.into(),
+        offset: 0,
+        node: None,
+        strides: layout(&shape)?.1,
+        shape,
+    }
+    .recorded(&[&patches], |_| Ok(Rule::Patches(windows)))?;
+    match bias {
+        Some(bias) => result.plus(&reshape(bias, &[outputs, 1, 1])?),
+        None => Ok(result),
+    }
+}
+
+/// How `interpolate2d` finds the value of a pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interpolation {
+    /// One pixel of the image, chosen like in PyTorch's `nearest`.
+    Nearest,
+    /// The pixel of the image whose middle is the closest.
+    NearestExact,
+    /// A mix of up to four pixels.
+    Linear {
+        /// Whether the middles of the corner pixels stay in the corners.
+        align_corners: bool,
+    },
+}
+
+/// Images of another size. `scale` is how many times as large they are; None finds this from the
+/// sizes. The input has the shape (..., height, width).
+pub fn interpolate2d(
+    input: &Tensor,
+    output: [usize; 2],
+    scale: [Option<f64>; 2],
+    mode: Interpolation,
+) -> Result<Tensor, TensorError> {
+    input.require_float("interpolate2d")?;
+    let [ref outer @ .., height, width] = input.shape[..] else {
+        return Err(TensorError("interpolate2d needs images".into()));
+    };
+    let image = [height, width];
+    if image.contains(&0) || output.contains(&0) {
+        return Err(TensorError(format!(
+            "Input and output sizes should be greater than 0, but got input {image:?} and output \
+             {output:?}"
+        )));
+    }
+    let shape = [outer, &output].concat();
+    let (len, strides) = layout(&shape)?;
+    // Fails for sizes that no memory can hold, before anything is written.
+    reserve::<f64>(len.max(output[0]).max(output[1]))?;
+    // PyTorch computes small images of the shape (batch, channels, height, width) in another way.
+    let small = input.ndim() == 4 && output[0].saturating_add(output[1]) <= 128;
+    let mixes = |axis: usize| -> Result<Vec<Mix>, TensorError> {
+        let (old, new) = (image[axis], output[axis]);
+        let linear = matches!(mode, Interpolation::Linear { .. });
+        // Like PyTorch, these ignore the scale of an axis that keeps its size, or doubles it.
+        let ignored = match mode {
+            Interpolation::Linear { .. } => old == new,
+            Interpolation::Nearest => small && (new == old || Some(new) == old.checked_mul(2)),
+            Interpolation::NearestExact => false,
+        };
+        let scale = scale[axis].filter(|_| !ignored);
+        let step = scale.map_or(old as f64 / new as f64, |scale| 1.0 / scale);
+        // PyTorch rounds the places for `Nearest` to float32, and mostly the step as well.
+        let nearest = |index: f64| {
+            let step = if small || input.dtype() == DType::Float32 {
+                f64::from(step as f32)
+            } else {
+                step
+            };
+            f64::from((index * step) as f32)
+        };
+        let last = old - 1;
+        let mix = |index: usize| {
+            let index = index as f64;
+            let place = match mode {
+                Interpolation::Nearest => nearest(index),
+                Interpolation::NearestExact => nearest(index + 0.5),
+                Interpolation::Linear {
+                    align_corners: true,
+                } if new > 1 => index * last as f64 / (new - 1) as f64,
+                Interpolation::Linear {
+                    align_corners: true,
+                } => 0.0,
+                Interpolation::Linear {
+                    align_corners: false,
+                } => ((index + 0.5) * step - 0.5).max(0.0),
+            };
+            let low = (place.floor() as usize).min(last);
+            Mix {
+                low,
+                high: (low + 1).min(last),
+                share: if linear { place - low as f64 } else { 0.0 },
+            }
+        };
+        let mut mixes = reserve(new)?;
+        mixes.extend((0..new).map(mix));
+        Ok(mixes)
+    };
+    let (rows, columns) = (mixes(0)?, mixes(1)?);
+    let mixed = [&rows, &columns].map(|mixes: &Vec<Mix>| mixes.iter().any(|mix| mix.share != 0.0));
+    let resizing = Resizing {
+        image,
+        rows,
+        columns,
+        mixed,
+    };
+    Tensor {
+        storage: input.dense()?.resize(&resizing)?.into(),
+        offset: 0,
+        node: None,
+        shape,
+        strides,
+    }
+    .recorded(&[input], |_| Ok(Rule::Resize(resizing)))
 }
 
 /// How many positions a window of the size `kernel` has on an image of the given size.

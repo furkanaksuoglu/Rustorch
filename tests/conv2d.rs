@@ -119,3 +119,40 @@ fn pooling_with_wrong_or_extreme_sizes() {
         [1, 4, 4]
     );
 }
+
+#[test]
+fn conv_transpose2d_adds_a_copy_of_the_filter_for_every_pixel() {
+    let image = Tensor::from_vec(vec![1.0_f32, 2.0], vec![1, 1, 2]).unwrap();
+    let filter = Tensor::from_vec(vec![1.0_f32, 10.0], vec![1, 1, 1, 2]).unwrap();
+    let options = rustorch::ConvTransposeOptions::default();
+    let result = rustorch::conv_transpose2d(&image, &filter, None, options).unwrap();
+    assert_eq!(result.shape, [1, 1, 3]);
+    assert_eq!(result.cpu_values::<f32>().unwrap(), [1.0, 12.0, 20.0]);
+    // Sizes that overflow are errors.
+    for (stride, dilation) in [(usize::MAX, 1), (1, usize::MAX), (usize::MAX / 2, 1)] {
+        let options = rustorch::ConvTransposeOptions {
+            stride: [1, stride],
+            dilation: [1, dilation],
+            ..options
+        };
+        assert!(rustorch::conv_transpose2d(&image, &filter, None, options).is_err());
+    }
+}
+
+#[test]
+fn interpolate2d_mixes_neighbours() {
+    let image = Tensor::from_vec(vec![0.0_f32, 4.0], vec![1, 2]).unwrap();
+    let resized = |mode| {
+        let result = rustorch::interpolate2d(&image, [1, 4], [None; 2], mode).unwrap();
+        result.cpu_values::<f32>().unwrap().to_vec()
+    };
+    let linear = |align_corners| rustorch::Interpolation::Linear { align_corners };
+    assert_eq!(resized(linear(false)), [0.0, 1.0, 3.0, 4.0]);
+    assert_eq!(
+        resized(rustorch::Interpolation::Nearest),
+        [0.0, 0.0, 4.0, 4.0]
+    );
+    for size in [[0, 4], [usize::MAX, 4], [1, usize::MAX]] {
+        assert!(rustorch::interpolate2d(&image, size, [None; 2], linear(true)).is_err());
+    }
+}

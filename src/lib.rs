@@ -35,7 +35,8 @@ use backend::{
 };
 pub use backend::{Comparison, DType, Device, Element};
 pub use conv::{
-    Conv2d, ConvOptions, Padding, adaptive_avg_pool2d, avg_pool2d, conv2d, conv2d_with, max_pool2d,
+    Conv2d, ConvOptions, ConvTransposeOptions, Interpolation, Padding, adaptive_avg_pool2d,
+    avg_pool2d, conv_transpose2d, conv2d, conv2d_with, interpolate2d, max_pool2d,
 };
 pub use losses::Reduction;
 pub use nn::{

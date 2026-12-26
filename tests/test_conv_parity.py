@@ -70,9 +70,10 @@ def test_layer(dtype):
         lib.manual_seed(5)
         layer = nn.Conv2d(2, 3, (3, 2), padding=1, dtype=dtype_of(lib, dtype))
         assert list(layer.state_dict()) == ["weight", "bias"] and tuple(layer.weight.shape) == (3, 2, 3, 2)
-        layers.append((layer.weight.tolist(), layer.bias.tolist()))
+        layers.append(flat(lib, layer).tolist())
         assert tuple(layer(lib.ones(2, 4, 4, dtype=dtype_of(lib, dtype))).shape) == (3, 4, 5)
-    assert layers[0] == layers[1]
+    # PyTorch rounds the last digit differently on x86.
+    assert layers[1] == pytest.approx(layers[0], rel=0, abs=1e-7 if dtype == "float32" else 1e-15)
 
 
 def test_errors():

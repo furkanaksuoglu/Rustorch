@@ -74,8 +74,8 @@ def test_binary(compare, name, op, syntax, shape_a, shape_b):
             "candidate": [snapshot(ra), snapshot(rb)],
         }
         # Both public entry points must leave the operands unchanged.
-        assert ra.data == torch.tensor(a, dtype=torch.float32).tolist() == ta.flatten().tolist()
-        assert rb.data == torch.tensor(b, dtype=torch.float32).tolist() == tb.flatten().tolist()
+        assert ra._values == torch.tensor(a, dtype=torch.float32).tolist() == ta.flatten().tolist()
+        assert rb._values == torch.tensor(b, dtype=torch.float32).tolist() == tb.flatten().tolist()
 
     compare(f"{name}.{syntax}", {"a": a, "b": b, "shape_a": shape_a, "shape_b": shape_b},
             reference, candidate, postcheck=unchanged)
@@ -146,9 +146,9 @@ def test_repr_and_read_only_metadata(compare):
         record["representation"] = {"reference": repr(reference), "candidate": repr(candidate)}
         assert "rustorch.Tensor(" in repr(candidate)
         assert "shape=[3, 4]" in repr(candidate)
-        copy = candidate.data
+        copy = candidate._values
         copy[0] = 99
-        assert candidate.data[0] == reference.flatten()[0].item()
+        assert candidate._values[0] == reference.flatten()[0].item()
         with pytest.raises(AttributeError):
             candidate.shape = [12]
         assert candidate.shape == list(reference.shape)

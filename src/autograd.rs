@@ -4,7 +4,7 @@
 //! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
-use crate::backend::{Storage, UnaryOp, Windows};
+use crate::backend::{Regions, Storage, UnaryOp, Windows};
 use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -52,6 +52,8 @@ pub(crate) enum Rule {
     Sub,
     Mul(Saved),
     Div(Saved),
+    /// `left ** right`, saving both.
+    Pow(Saved),
     Matmul(Saved),
     Neg,
     /// Saves the input for `abs`, `square` and `log`, otherwise the result.
@@ -83,6 +85,11 @@ pub(crate) enum Rule {
     Slice(usize, Vec<usize>),
     /// Cutting images into patches for `conv2d`.
     Windows(Windows),
+    /// Average pooling.
+    Averages(Regions),
+    /// `input[index] = value`: the elements that come from the value.
+    #[cfg(feature = "python")]
+    Assign(Region),
     /// Index tensors: the position of each result element in a contiguous input.
     Elements(Mutex<Option<Arc<Vec<usize>>>>),
     /// `where`, `clamp`, `maximum` and `minimum`: each result element comes from one input.
@@ -91,6 +98,20 @@ pub(crate) enum Rule {
     Join {
         dim: usize,
         new_dim: bool,
+    },
+}
+
+/// Elements of a contiguous tensor that an index selects.
+#[cfg(feature = "python")]
+pub(crate) enum Region {
+    View {
+        offset: usize,
+        shape: Vec<usize>,
+        strides: Vec<usize>,
+    },
+    Elements {
+        offsets: Vec<usize>,
+        shape: Vec<usize>,
     },
 }
 
@@ -179,6 +200,31 @@ pub(crate) fn reject(name: &str, inputs: &[&Tensor]) -> Result<(), TensorError> 
         return Err(TensorError(format!(
             "{name} does not support gradients yet. Use detach() or no_grad if you do not need them."
         )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "python")]
+pub(crate) const SHARED: &str = "an in-place operation on a tensor that shares its memory does \
+    not support gradients yet. Write `x = x + y` instead of `x += y`, and `x[0] = x[0] + y` \
+    instead of `x[0] += y`";
+
+/// Fails unless a recorded in-place operation may put its result in the place of `target`.
+/// Views of the old values would not see the change. `source` may be such a view, if the
+/// caller checks that its values stay.
+#[cfg(feature = "python")]
+pub(crate) fn check_replaceable(
+    target: &Tensor,
+    source: Option<&Tensor>,
+) -> Result<(), TensorError> {
+    if target.requires_grad() && target.is_leaf() {
+        return reject_write(target, target);
+    }
+    let known = source.is_some_and(|source| {
+        source.storage.is_same(&target.storage) && !std::ptr::eq(source, target)
+    });
+    if target.storage.tensors() > 1 + usize::from(known) {
+        return Err(TensorError(SHARED.into()));
     }
     Ok(())
 }
@@ -505,6 +551,29 @@ impl Node {
                     left.map(|left| gradient.neg()?.mul(&left.div(&right)?.div(&right)?));
                 vec![for_left.transpose()?, for_right.transpose()?]
             }
+            Rule::Pow(saved) => {
+                let [left, right] = take(saved)?;
+                let (left, right) = (one(left)?, one(right)?);
+                let zero = Tensor::zeros_dtype(Vec::new(), gradient.dtype())?;
+                let for_left = || {
+                    let slope = right.mul(&left.pow(&right.sub_scalar(1i64)?)?)?;
+                    // Also where the power is infinite.
+                    let constant = right.compare_scalar(0i64, Comparison::Eq)?;
+                    Tensor::where_cond(&constant, &zero, &gradient.mul(&slope)?)
+                };
+                let for_right = || {
+                    let slope = left.pow(&right)?.mul(&left.to(gradient.dtype())?.log()?)?;
+                    let constant = left
+                        .compare_scalar(0i64, Comparison::Eq)?
+                        .bitwise_and(&right.compare_scalar(0i64, Comparison::Ge)?)?;
+                    Tensor::where_cond(&constant, &zero, &gradient.mul(&slope)?)
+                };
+                let needed = |index: usize| self.inputs[index].node.is_some();
+                vec![
+                    needed(0).then(for_left).transpose()?,
+                    needed(1).then(for_right).transpose()?,
+                ]
+            }
             Rule::Reshape => vec![Some(with_shape(&gradient, &self.inputs[0].shape)?)],
             Rule::Permute(order) => {
                 let mut inverse = vec![0; order.len()];
@@ -546,6 +615,57 @@ impl Node {
                 let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
                 result.storage = gradient.dense()?.add_windows(windows)?.into();
                 vec![Some(result)]
+            }
+            Rule::Averages(regions) => {
+                let input = &self.inputs[0];
+                let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                if gradient.numel() > 0 {
+                    let gradient = gradient.dense()?;
+                    result.storage = gradient.average_regions_gradient(regions)?.into();
+                }
+                vec![Some(result)]
+            }
+            #[cfg(feature = "python")]
+            Rule::Assign(region) => {
+                let size = &self.inputs[1].shape;
+                let base = gradient.snapshot()?;
+                drop(gradient);
+                let (part, target) = match region {
+                    Region::View {
+                        offset,
+                        shape,
+                        strides,
+                    } => {
+                        let view = base.view_of(*offset, shape.clone(), strides.clone());
+                        view.validate()?;
+                        (view.snapshot()?, IndexTarget::View(view))
+                    }
+                    Region::Elements { offsets, shape } => {
+                        let part = Tensor {
+                            storage: base.storage.read().gather(offsets)?.into(),
+                            offset: 0,
+                            node: None,
+                            strides: layout(shape)?.1,
+                            shape: shape.clone(),
+                        };
+                        let target = IndexTarget::Elements {
+                            offsets: offsets.clone(),
+                            shape: shape.clone(),
+                            rule: crate::ValueRule::Convert,
+                        };
+                        (part, target)
+                    }
+                };
+                let for_value = self.inputs[1].node.is_some().then(|| {
+                    // Assigning ignores the leading size-1 dimensions of the value.
+                    let extra = size.len().saturating_sub(part.ndim());
+                    with_shape(&sum_to(part, &size[extra..])?, size)
+                });
+                let for_value = for_value.transpose()?;
+                if self.inputs[0].node.is_some() {
+                    base.assign(&target, &Tensor::zeros_dtype(Vec::new(), base.dtype())?)?;
+                }
+                vec![self.inputs[0].node.is_some().then_some(base), for_value]
             }
             Rule::Elements(offsets) => {
                 let offsets = take_saved(offsets, retain_graph, Arc::clone)?;
@@ -727,6 +847,26 @@ impl Tensor {
         }
     }
 
+    /// Replace the collected gradient of a leaf that requires gradients.
+    pub fn keep_grad(&self, gradient: Self) -> Result<(), TensorError> {
+        let Some(Rule::Leaf(kept)) = self.node.as_ref().map(|node| &node.rule) else {
+            return Err(TensorError(
+                "only a leaf that requires gradients can keep one".into(),
+            ));
+        };
+        if gradient.shape != self.shape || gradient.dtype() != self.dtype() {
+            return Err(TensorError(format!(
+                "assigned grad has shape {:?} and dtype {}, but the tensor has {:?} and {}",
+                gradient.shape,
+                gradient.dtype(),
+                self.shape,
+                self.dtype()
+            )));
+        }
+        *lock(kept) = Some(gradient.detach());
+        Ok(())
+    }
+
     /// The same data without gradient recording; writes are visible in both tensors.
     pub fn detach(&self) -> Self {
         self.view_of(self.offset, self.shape.clone(), self.strides.clone())
@@ -752,19 +892,51 @@ impl Tensor {
         Ok(self)
     }
 
-    /// Add the gradient of this one-element tensor to every leaf it was computed from.
-    pub fn backward(&self) -> Result<(), TensorError> {
-        self.backward_with(None, false)
+    /// The gradients of this tensor for `inputs`, which may also be results of operations. None
+    /// for an input that it was not computed from. The gradients of the leaves do not change.
+    pub fn gradients(
+        &self,
+        inputs: &[&Self],
+        gradient: Option<&Self>,
+        retain_graph: bool,
+    ) -> Result<Vec<Option<Self>>, TensorError> {
+        let mut orders = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            match input.node.as_ref().filter(|_| input.requires_grad()) {
+                Some(node) => orders.push(node.order),
+                None => {
+                    return Err(TensorError(
+                        "One of the differentiated Tensors does not require grad".into(),
+                    ));
+                }
+            }
+        }
+        let oldest = orders.iter().copied().min().unwrap_or(0);
+        let mut found = BTreeMap::new();
+        no_grad(|| {
+            self.pass_back(gradient, retain_graph, oldest, |node, gradient| {
+                if orders.contains(&node.order) {
+                    // A copy, because the memory of `gradient` may be used for the next one.
+                    let copy = Self::zeros_dtype(gradient.shape.clone(), gradient.dtype())?;
+                    found.insert(node.order, copy.add(gradient)?);
+                }
+                Ok(())
+            })
+        })?;
+        Ok(orders
+            .iter()
+            .map(|order| found.get(order).map(Self::alias))
+            .collect())
     }
 
-    /// `backward` from a tensor of any shape, weighted by `gradient`. `retain_graph` keeps
-    /// the saved values, so that `backward` can run through the same graph again.
-    ///
-    /// If this fails, no leaf gradient has changed.
-    pub fn backward_with(
+    /// Runs through the graph from the result to the inputs, and calls `visit` for each node with
+    /// its whole gradient. Nodes older than `oldest` are left out.
+    fn pass_back(
         &self,
         gradient: Option<&Self>,
         retain_graph: bool,
+        oldest: u64,
+        mut visit: impl FnMut(&Arc<Node>, &Self) -> Result<(), TensorError>,
     ) -> Result<(), TensorError> {
         let Some(root) = self.node.clone().filter(|_| self.requires_grad()) else {
             return Err(TensorError(
@@ -787,27 +959,53 @@ impl Tensor {
                 ));
             }
         };
+        let mut pending = BTreeMap::from([(root.order, (root, gradient.to(self.dtype())?))]);
+        while let Some((order, (node, gradient))) = pending.pop_last() {
+            if order < oldest {
+                break;
+            }
+            visit(&node, &gradient)?;
+            if matches!(node.rule, Rule::Leaf(_)) || order == oldest {
+                continue;
+            }
+            let gradients = node.input_gradients(gradient, retain_graph)?;
+            for (edge, gradient) in node.inputs.iter().zip(gradients) {
+                let (Some(input), Some(gradient)) = (&edge.node, gradient) else {
+                    continue;
+                };
+                let gradient = sum_to(gradient, &edge.shape)?.to(edge.dtype)?;
+                let total = match pending.remove(&input.order) {
+                    Some((_, earlier)) => add_up(earlier, &gradient)?,
+                    None => gradient,
+                };
+                pending.insert(input.order, (Arc::clone(input), total));
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the gradient of this one-element tensor to every leaf it was computed from.
+    pub fn backward(&self) -> Result<(), TensorError> {
+        self.backward_with(None, false)
+    }
+
+    /// `backward` from a tensor of any shape, weighted by `gradient`. `retain_graph` keeps
+    /// the saved values, so that `backward` can run through the same graph again.
+    ///
+    /// If this fails, no leaf gradient has changed.
+    pub fn backward_with(
+        &self,
+        gradient: Option<&Self>,
+        retain_graph: bool,
+    ) -> Result<(), TensorError> {
         no_grad(|| {
             let mut leaves = Vec::new();
-            let mut pending = BTreeMap::from([(root.order, (root, gradient.to(self.dtype())?))]);
-            while let Some((_, (node, gradient))) = pending.pop_last() {
+            self.pass_back(gradient, retain_graph, 0, |node, gradient| {
                 if matches!(node.rule, Rule::Leaf(_)) {
-                    leaves.push((node, gradient));
-                    continue;
+                    leaves.push((Arc::clone(node), gradient.alias()));
                 }
-                let gradients = node.input_gradients(gradient, retain_graph)?;
-                for (edge, gradient) in node.inputs.iter().zip(gradients) {
-                    let (Some(input), Some(gradient)) = (&edge.node, gradient) else {
-                        continue;
-                    };
-                    let gradient = sum_to(gradient, &edge.shape)?.to(edge.dtype)?;
-                    let total = match pending.remove(&input.order) {
-                        Some((_, earlier)) => add_up(earlier, &gradient)?,
-                        None => gradient,
-                    };
-                    pending.insert(input.order, (Arc::clone(input), total));
-                }
-            }
+                Ok(())
+            })?;
             // Prepare every update before the first write, so that an error changes nothing.
             // The leaves are in creation order, so two threads cannot deadlock here.
             let mut updates = Vec::new();

@@ -395,9 +395,7 @@ REDUCED_VALUES = {
 }
 
 UNSUPPORTED = {
-    "assign_value": lambda x: rustorch.Tensor.zeros([3, 2]).__setitem__(slice(None), x),
-    "in_place_value": lambda x: rustorch.Tensor.zeros([3, 2]).__iadd__(x), "in_place_result": lambda x: (x * 1).__iadd__(1),
-    "in_place_row": lambda x: x[0].__iadd__(1), "assign_result": lambda x: (x * 1).__setitem__(0, 1.0),
+    "in_place_row": lambda x: x[0].__iadd__(1), "in_place_view": lambda x: x.view(-1).__iadd__(1), "assign_view": lambda x: x.view(-1).__setitem__(0, 1.0),
 }
 
 
@@ -418,7 +416,7 @@ def test_results_without_gradients_are_allowed():
     assert x.to("float32").requires_grad and x.contiguous().requires_grad
     double = x.to("float64")
     (double * double).sum().backward()
-    assert (x.grad.dtype, x.grad.data) == ("float32", [2.0, -2.0])
+    assert (x.grad.dtype, x.grad._values) == ("float32", [2.0, -2.0])
     with pytest.raises(TypeError):
         x.grad = x
 
@@ -428,7 +426,7 @@ def test_backward_uses_the_values_of_the_forward_pass():
     total = (x * y).sum()
     y *= 100
     total.backward()
-    assert x.grad.data == [3.0, 4.0]  # PyTorch raises: y was modified by an in-place operation.
+    assert x.grad._values == [3.0, 4.0]  # PyTorch raises: y was modified by an in-place operation.
 
 
 def test_backward_uses_saved_results_after_in_place_changes():
@@ -439,7 +437,7 @@ def test_backward_uses_saved_results_after_in_place_changes():
         y *= 100
         x *= 100
     total.backward()
-    assert x.grad.data == [0.25, make(rustorch, [1 / 6], (1,)).data[0]]
+    assert x.grad._values == [0.25, make(rustorch, [1 / 6], (1,))._values[0]]
 
 
 def test_failed_backward_changes_no_gradient():
@@ -448,7 +446,7 @@ def test_failed_backward_changes_no_gradient():
     product.backward()
     with pytest.raises(ValueError, match="second time"):
         (product + y.sum()).backward()
-    assert y.grad is None and x.grad.data == [2.0, -4.0, 1.0]
+    assert y.grad is None and x.grad._values == [2.0, -4.0, 1.0]
 
 
 def test_clamp_with_bounds_of_different_shapes():
@@ -456,9 +454,9 @@ def test_clamp_with_bounds_of_different_shapes():
     x, low = make(rustorch, [-1.0], ()), make(rustorch, [0.0], ())
     high = make(rustorch, [2.0, 0.5, -2.0], (3,))
     out = x.clamp(low, high)
-    assert out.data == [0.0, 0.0, -2.0]
+    assert out._values == [0.0, 0.0, -2.0]
     out.sum().backward()
-    assert (x.grad.data, low.grad.data, high.grad.data) == ([0.0], [2.0], [0.0, 0.0, 1.0])
+    assert (x.grad._values, low.grad._values, high.grad._values) == ([0.0], [2.0], [0.0, 0.0, 1.0])
 
 
 def test_no_grad_object_shared_by_threads():
@@ -570,7 +568,7 @@ def test_iterating_a_tracked_tensor():
     rows = list(x)
     assert len(rows) == 2 and all(row.requires_grad for row in rows)
     (rows[1] * rows[1]).sum().backward()
-    assert x.grad.data == [0.0, 0.0, 6.0, 8.0]
+    assert x.grad._values == [0.0, 0.0, 6.0, 8.0]
     with pytest.raises(TypeError, match="iteration over a 0-d tensor"):
         list(x.sum())
 
@@ -581,5 +579,5 @@ def test_long_graphs_do_not_overflow_the_stack():
     for _ in range(100_000):
         total = total + x
     total.backward()
-    assert x.grad.data == [100_001.0]
+    assert x.grad._values == [100_001.0]
     del total

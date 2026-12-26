@@ -276,6 +276,12 @@ impl SharedStorage {
         Arc::strong_count(&self.data.read().unwrap_or_else(PoisonError::into_inner)) == 1
     }
 
+    /// How many tensors see writes to this memory: views, and detached tensors.
+    #[cfg(feature = "python")]
+    pub fn tensors(&self) -> usize {
+        Arc::strong_count(&self.data)
+    }
+
     /// Whether writes to one are visible through the other.
     pub fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.data, &other.data)
@@ -327,6 +333,13 @@ pub(super) enum BinaryOp {
     BitAnd,
     BitOr,
     BitXor,
+    Pow,
+    /// Rounded down, like Python's `//`.
+    FloorDivide,
+    /// With the sign of the divisor, like Python's `%`.
+    Remainder,
+    /// With the sign of the dividend, like C's `fmod`.
+    Fmod,
     /// `clamp` lower bound from a tensor: a NaN bound propagates.
     ClampMin,
     /// `clamp` upper bound from a tensor: a NaN bound propagates.
@@ -384,6 +397,18 @@ pub(super) enum UnaryOp {
     Sigmoid,
     Tanh,
     Erf,
+    Floor,
+    Ceil,
+    /// To the nearest integer, and halves to the even one.
+    Round,
+    Sin,
+    Cos,
+    Tan,
+    Atan,
+    Log1p,
+    Expm1,
+    Log2,
+    Log10,
 }
 
 /// Elementwise arithmetic with PyTorch CPU semantics for one element type.
@@ -408,11 +433,23 @@ pub(super) trait Arith: Element + PartialOrd {
     fn bitor(self, other: Self) -> Self;
     fn bitxor(self, other: Self) -> Self;
     fn bitnot(self) -> Self;
+    fn pow(self, exponent: Self) -> Self;
+    /// An integer divisor is never 0 in these three.
+    fn floor_divide(self, other: Self) -> Self;
+    fn remainder(self, other: Self) -> Self;
+    fn fmod(self, other: Self) -> Self;
+    /// A function that is computed in float64 and then rounded.
+    fn precisely(self, function: impl Fn(f64) -> f64) -> Self;
     fn exp(self) -> Self;
     fn ln(self) -> Self;
     fn sqrt(self) -> Self;
     fn tanh(self) -> Self;
     fn erf(self) -> Self;
+    fn floor(self) -> Self;
+    fn ceil(self) -> Self;
+    fn round(self) -> Self;
+    fn sin(self) -> Self;
+    fn cos(self) -> Self;
     /// The largest or smallest number, with a faster method that only some types and CPUs have.
     fn vector_extremum(_: &[Self], _largest: bool) -> Option<Self> {
         None
@@ -466,6 +503,21 @@ impl Arith for bool {
     fn bitnot(self) -> Self {
         !self
     }
+    fn pow(self, exponent: Self) -> Self {
+        self | !exponent
+    }
+    fn floor_divide(self, _: Self) -> Self {
+        unreachable!("bool input is divided in int64")
+    }
+    fn remainder(self, _: Self) -> Self {
+        unreachable!("bool input is divided in int64")
+    }
+    fn fmod(self, _: Self) -> Self {
+        unreachable!("bool input is divided in int64")
+    }
+    fn precisely(self, _: impl Fn(f64) -> f64) -> Self {
+        unreachable!("integer and bool input is converted to float32")
+    }
     fn exp(self) -> Self {
         unreachable!("exp converts integer and bool input to float32")
     }
@@ -480,6 +532,21 @@ impl Arith for bool {
     }
     fn erf(self) -> Self {
         unreachable!("erf converts integer and bool input to float32")
+    }
+    fn floor(self) -> Self {
+        self
+    }
+    fn ceil(self) -> Self {
+        self
+    }
+    fn round(self) -> Self {
+        self
+    }
+    fn sin(self) -> Self {
+        unreachable!("sin converts integer and bool input to float32")
+    }
+    fn cos(self) -> Self {
+        unreachable!("cos converts integer and bool input to float32")
     }
 }
 
@@ -526,6 +593,43 @@ impl Arith for i64 {
     fn bitnot(self) -> Self {
         !self
     }
+    fn pow(self, exponent: Self) -> Self {
+        match u32::try_from(exponent) {
+            Ok(exponent) => self.wrapping_pow(exponent),
+            // Only 1 and -1 have a power that is not rounded to 0 or that repeats.
+            Err(_) if self == 1 || (self == -1 && exponent % 2 == 0) => 1,
+            Err(_) if self == -1 => -1,
+            Err(_) if exponent < 0 || self % 2 == 0 => 0,
+            // An odd base repeats after 2^62 steps, a multiple of which can be left out.
+            Err(_) => (0..63).rev().fold(1i64, |power, bit| {
+                let square = power.wrapping_mul(power);
+                if exponent >> bit & 1 == 1 {
+                    square.wrapping_mul(self)
+                } else {
+                    square
+                }
+            }),
+        }
+    }
+    fn floor_divide(self, other: Self) -> Self {
+        let quotient = self.wrapping_div(other);
+        let rest = self.wrapping_rem(other);
+        quotient - i64::from(rest != 0 && (rest < 0) != (other < 0))
+    }
+    fn remainder(self, other: Self) -> Self {
+        let rest = self.wrapping_rem(other);
+        if rest != 0 && (rest < 0) != (other < 0) {
+            rest + other
+        } else {
+            rest
+        }
+    }
+    fn fmod(self, other: Self) -> Self {
+        self.wrapping_rem(other)
+    }
+    fn precisely(self, _: impl Fn(f64) -> f64) -> Self {
+        unreachable!("integer and bool input is converted to float32")
+    }
     fn exp(self) -> Self {
         unreachable!("exp converts integer and bool input to float32")
     }
@@ -540,6 +644,21 @@ impl Arith for i64 {
     }
     fn erf(self) -> Self {
         unreachable!("erf converts integer and bool input to float32")
+    }
+    fn floor(self) -> Self {
+        self
+    }
+    fn ceil(self) -> Self {
+        self
+    }
+    fn round(self) -> Self {
+        self
+    }
+    fn sin(self) -> Self {
+        unreachable!("sin converts integer and bool input to float32")
+    }
+    fn cos(self) -> Self {
+        unreachable!("cos converts integer and bool input to float32")
     }
 }
 
@@ -602,6 +721,54 @@ macro_rules! float_arith {
             }
             fn bitnot(self) -> Self {
                 unreachable!("bitwise operations on floats are rejected by Tensor")
+            }
+            fn floor(self) -> Self {
+                self.floor()
+            }
+            fn ceil(self) -> Self {
+                self.ceil()
+            }
+            fn round(self) -> Self {
+                self.round_ties_even()
+            }
+            fn sin(self) -> Self {
+                self.sin()
+            }
+            fn cos(self) -> Self {
+                self.cos()
+            }
+            fn pow(self, exponent: Self) -> Self {
+                self.powf(exponent)
+            }
+            fn floor_divide(self, other: Self) -> Self {
+                if other == 0.0 {
+                    return self / other;
+                }
+                // As PyTorch and Python do it: exact where `(self / other).floor()` is not.
+                let rest = self % other;
+                let mut quotient = (self - rest) / other;
+                if rest != 0.0 && (rest < 0.0) != (other < 0.0) {
+                    quotient -= 1.0;
+                }
+                if quotient == 0.0 {
+                    return (0.0 as $type).copysign(self / other);
+                }
+                let whole = quotient.floor();
+                if quotient - whole > 0.5 { whole + 1.0 } else { whole }
+            }
+            fn remainder(self, other: Self) -> Self {
+                let rest = self % other;
+                if rest != 0.0 && (rest < 0.0) != (other < 0.0) {
+                    rest + other
+                } else {
+                    rest
+                }
+            }
+            fn fmod(self, other: Self) -> Self {
+                self % other
+            }
+            fn precisely(self, function: impl Fn(f64) -> f64) -> Self {
+                function(self.into()) as $type
             }
             fn exp(self) -> Self {
                 vecmath::$math::exp(self)
@@ -1459,10 +1626,27 @@ pub(crate) struct Windows {
     pub image: [usize; 3],
     pub kernel: [usize; 2],
     pub stride: [usize; 2],
-    /// Zeros on each side of the image.
+    /// How far apart the elements of the filter are.
+    pub dilation: [usize; 2],
+    /// Zeros above and to the left of the image. `output` says how many are on the other sides.
     pub padding: [usize; 2],
     /// The number of positions.
     pub output: [usize; 2],
+}
+
+/// One row or column of the result of an average pooling: it averages the rows or columns
+/// `from..to` of the image and divides by `size`.
+pub(crate) struct Region {
+    pub from: usize,
+    pub to: usize,
+    pub size: usize,
+}
+
+/// The regions of an average pooling of images of the size `image`.
+pub(crate) struct Regions {
+    pub image: [usize; 2],
+    pub rows: Vec<Region>,
+    pub columns: Vec<Region>,
 }
 
 impl Windows {
@@ -1480,8 +1664,9 @@ impl Windows {
         // The elements of the filter that lie on the image at any position, for each direction.
         let on_image = |axis: usize, size: usize| {
             let farthest = (self.output[axis] - 1) * self.stride[axis];
-            let end = (self.padding[axis] + size).min(self.kernel[axis]);
-            self.padding[axis].saturating_sub(farthest)..end
+            let (padding, dilation) = (self.padding[axis], self.dilation[axis]);
+            let end = (padding + size).div_ceil(dilation).min(self.kernel[axis]);
+            padding.saturating_sub(farthest).div_ceil(dilation)..end
         };
         if self.output.contains(&0) {
             return;
@@ -1496,6 +1681,8 @@ impl Windows {
                 for kernel_column in kernel_columns.clone() {
                     let element = first_element + kernel_row * self.kernel[1] + kernel_column;
                     let mut patch = element * self.output[0] * self.output[1];
+                    let kernel_row = kernel_row * self.dilation[0];
+                    let kernel_column = kernel_column * self.dilation[1];
                     // The positions at which this element is right of the left padding, and left
                     // of the right padding.
                     let first = self.padding[1].saturating_sub(kernel_column).div_ceil(step);
@@ -1595,6 +1782,17 @@ fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, Ten
         UnaryOp::Sigmoid => convert(input, COSTLY, |x| T::ONE.div(T::ONE.add(x.neg().exp()))),
         UnaryOp::Tanh => convert(input, COSTLY, T::tanh),
         UnaryOp::Erf => convert(input, COSTLY, T::erf),
+        UnaryOp::Floor => convert(input, CHEAP, T::floor),
+        UnaryOp::Ceil => convert(input, CHEAP, T::ceil),
+        UnaryOp::Round => convert(input, CHEAP, T::round),
+        UnaryOp::Sin => convert(input, COSTLY, T::sin),
+        UnaryOp::Cos => convert(input, COSTLY, T::cos),
+        UnaryOp::Tan => convert(input, COSTLY, |x| x.precisely(f64::tan)),
+        UnaryOp::Atan => convert(input, COSTLY, |x| x.precisely(f64::atan)),
+        UnaryOp::Log1p => convert(input, COSTLY, |x| x.precisely(f64::ln_1p)),
+        UnaryOp::Expm1 => convert(input, COSTLY, |x| x.precisely(f64::exp_m1)),
+        UnaryOp::Log2 => convert(input, COSTLY, |x| x.precisely(f64::log2)),
+        UnaryOp::Log10 => convert(input, COSTLY, |x| x.precisely(f64::log10)),
     }
 }
 
@@ -1614,6 +1812,10 @@ fn contiguous_values<T: Arith>(
         BinaryOp::BitAnd => zip_map(left, right, CHEAP, T::bitand),
         BinaryOp::BitOr => zip_map(left, right, CHEAP, T::bitor),
         BinaryOp::BitXor => zip_map(left, right, CHEAP, T::bitxor),
+        BinaryOp::Pow => zip_map(left, right, COSTLY, T::pow),
+        BinaryOp::FloorDivide => zip_map(left, right, COSTLY, T::floor_divide),
+        BinaryOp::Remainder => zip_map(left, right, COSTLY, T::remainder),
+        BinaryOp::Fmod => zip_map(left, right, COSTLY, T::fmod),
         BinaryOp::ClampMin => zip_map(left, right, CHEAP, at_least_or_nan),
         BinaryOp::ClampMax => zip_map(left, right, CHEAP, at_most_or_nan),
         BinaryOp::ClampMinScalar => zip_map(left, right, CHEAP, at_least),
@@ -1638,6 +1840,10 @@ fn broadcast_values<T: Arith>(
         BinaryOp::BitAnd => broadcast_map(left, right, layout, T::bitand),
         BinaryOp::BitOr => broadcast_map(left, right, layout, T::bitor),
         BinaryOp::BitXor => broadcast_map(left, right, layout, T::bitxor),
+        BinaryOp::Pow => broadcast_map(left, right, layout, T::pow),
+        BinaryOp::FloorDivide => broadcast_map(left, right, layout, T::floor_divide),
+        BinaryOp::Remainder => broadcast_map(left, right, layout, T::remainder),
+        BinaryOp::Fmod => broadcast_map(left, right, layout, T::fmod),
         BinaryOp::ClampMin => broadcast_map(left, right, layout, at_least_or_nan),
         BinaryOp::ClampMax => broadcast_map(left, right, layout, at_most_or_nan),
         BinaryOp::ClampMinScalar => broadcast_map(left, right, layout, at_least),
@@ -2583,6 +2789,22 @@ impl Storage {
                 UnaryOp::Erf => zip_map(g, s, COSTLY, move |g, s| {
                     s.mul(s).neg().exp().mul(two_over_sqrt_pi).mul(g)
                 }),
+                UnaryOp::Sin => zip_map(g, s, COSTLY, move |g, s| g.mul(s.cos())),
+                UnaryOp::Cos => zip_map(g, s, COSTLY, move |g, s| g.mul(s.sin().neg())),
+                UnaryOp::Tan => zip_map(g, s, COSTLY, move |g, s| {
+                    let tan = s.precisely(f64::tan);
+                    g.mul(one.add(tan.mul(tan)))
+                }),
+                UnaryOp::Atan => each(g, s, move |g, s| g.div(one.add(s.mul(s)))),
+                UnaryOp::Log1p => each(g, s, move |g, s| g.div(one.add(s))),
+                UnaryOp::Expm1 => zip_map(g, s, COSTLY, move |g, s| g.mul(s.exp())),
+                UnaryOp::Log2 => each(g, s, move |g, s| {
+                    g.div(s.precisely(|x| x * std::f64::consts::LN_2))
+                }),
+                UnaryOp::Log10 => each(g, s, move |g, s| {
+                    g.div(s.precisely(|x| x * std::f64::consts::LN_10))
+                }),
+                UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round => each(g, s, move |_, _| zero),
                 UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
                     "internal error: this operation saves no value".into(),
                 )),
@@ -2708,45 +2930,124 @@ impl Storage {
         same_dtype!(self, result, (gradient, result) => compute(gradient, result, len, log)?)
     }
 
+    /// The average of each region of each image.
+    pub fn average_regions(&self, regions: &Regions) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(input: &[T], regions: &Regions) -> Result<Vec<T>, TensorError> {
+            let Regions { rows, columns, .. } = regions;
+            let (image, width) = (regions.image[0] * regions.image[1], regions.image[1]);
+            let size = rows.len() * columns.len();
+            let mut output = reserve_zeroed(input.len() / image * size)?;
+            let grain = (CHEAP * size / image).max(1);
+            for_rows(
+                (&mut output, size),
+                no_output(),
+                grain,
+                |first, output, _| {
+                    let images = input[first * image..].chunks_exact(image);
+                    for (output, image) in output.chunks_exact_mut(size).zip(images) {
+                        for (output, row) in output.chunks_exact_mut(columns.len()).zip(rows) {
+                            // Adding whole rows reads the memory in order.
+                            for line in image.chunks_exact(width).take(row.to).skip(row.from) {
+                                for (sum, column) in output.iter_mut().zip(columns) {
+                                    *sum = Arith::add(*sum, sum_of(&line[column.from..column.to]));
+                                }
+                            }
+                            for (sum, column) in output.iter_mut().zip(columns) {
+                                *sum = sum.div_len(row.size * column.size);
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        /// `pairwise_sum`, which is slower for the few numbers of the usual windows.
+        fn sum_of<T: Arith>(values: &[T]) -> T {
+            match values {
+                [a, b] => a.add(*b),
+                [a, b, c] => a.add(*b).add(*c),
+                _ => pairwise_sum(values),
+            }
+        }
+        Ok(keep_dtype!(self, input => compute(input, regions)?))
+    }
+
+    /// The gradient of the input of `average_regions` from the gradient of its result, `self`.
+    pub fn average_regions_gradient(&self, regions: &Regions) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(gradient: &[T], regions: &Regions) -> Result<Vec<T>, TensorError> {
+            let Regions { rows, columns, .. } = regions;
+            let (image, width) = (regions.image[0] * regions.image[1], regions.image[1]);
+            let size = rows.len() * columns.len();
+            let mut output = reserve_zeroed(gradient.len() / size * image)?;
+            for_rows(
+                (&mut output, image),
+                no_output(),
+                CHEAP,
+                |first, output, _| {
+                    let gradients = gradient[first * size..].chunks_exact(size);
+                    for (image, gradient) in output.chunks_exact_mut(image).zip(gradients) {
+                        for (gradient, row) in gradient.chunks_exact(columns.len()).zip(rows) {
+                            let lines = image.chunks_exact_mut(width).take(row.to).skip(row.from);
+                            for line in lines {
+                                for (gradient, column) in gradient.iter().zip(columns) {
+                                    let share = gradient.div_len(row.size * column.size);
+                                    let line = line[column.from..column.to].iter_mut();
+                                    line.for_each(|sum| *sum = Arith::add(*sum, share));
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        Ok(keep_dtype!(self, gradient => compute(gradient, regions)?))
+    }
+
     /// Scale each row of `len` elements to mean 0 and variance 1, adding `eps` to the variance.
-    /// Also returns what each row was multiplied by.
-    pub fn normalize_rows(&self, len: usize, eps: f64) -> Result<(Self, Self), TensorError> {
+    /// Also returns what each row was multiplied by, its mean and its variance.
+    pub fn normalize_rows(&self, len: usize, eps: f64) -> Result<(Self, [Self; 3]), TensorError> {
         fn compute<T: Arith>(
             input: &[T],
             len: usize,
             eps: T,
-        ) -> Result<(Vec<T>, Vec<T>), TensorError> {
-            let mut scales = reserve_zeroed(input.len() / len)?;
-            let (size, second) = ((input.len(), len), (&mut scales[..], 1));
-            let output = collect_rows(size, second, COSTLY, |first, output, scales| {
-                for (row, to) in input[first * len..].chunks_exact(len).zip(scales) {
+        ) -> Result<(Vec<T>, [Vec<T>; 3]), TensorError> {
+            // The three numbers of each row.
+            let mut all = reserve_zeroed(input.len() / len * 3)?;
+            let (size, second) = ((input.len(), len), (&mut all[..], 3));
+            let output = collect_rows(size, second, COSTLY, |first, output, all| {
+                let rows = input[first * len..].chunks_exact(len);
+                for (row, to) in rows.zip(all.as_chunks_mut::<3>().0) {
                     let mean = pairwise_sum(row).div_len(len);
                     let output = output.extend(row.iter().map(move |&x| x.sub(mean)));
                     // Twice, because the first mean is rounded: equal numbers must become exactly 0.
-                    let mean = pairwise_sum(output).div_len(len);
-                    output.iter_mut().for_each(move |x| *x = x.sub(mean));
+                    let rest = pairwise_sum(output).div_len(len);
+                    output.iter_mut().for_each(move |x| *x = x.sub(rest));
                     let variance = pairwise_sum_by(output, output, T::mul).div_len(len);
                     let scale = T::ONE.div(variance.add(eps).sqrt());
                     output.iter_mut().for_each(move |x| *x = x.mul(scale));
-                    *to = scale;
+                    *to = [scale, mean.add(rest), variance];
                 }
             })?;
-            Ok((output, scales))
+            let column = |index: usize| all.iter().skip(index).step_by(3).copied().collect();
+            Ok((output, [0, 1, 2].map(column)))
         }
         let Self::Cpu(input) = self;
-        let (output, scales) = match input {
-            _ if len == 0 || self.len() == 0 => (input.clone(), input.clone()),
+        let (output, all) = match input {
+            _ if len == 0 || self.len() == 0 => {
+                (input.clone(), std::array::from_fn(|_| input.clone()))
+            }
             CpuData::Float32(input) => {
-                let (output, scales) = compute(input, len, eps as f32)?;
-                (CpuData::Float32(output), CpuData::Float32(scales))
+                let (output, all) = compute(input, len, eps as f32)?;
+                (CpuData::Float32(output), all.map(CpuData::Float32))
             }
             CpuData::Float64(input) => {
-                let (output, scales) = compute(input, len, eps)?;
-                (CpuData::Float64(output), CpuData::Float64(scales))
+                let (output, all) = compute(input, len, eps)?;
+                (CpuData::Float64(output), all.map(CpuData::Float64))
             }
             _ => return Err(TensorError("layer_norm needs a float dtype".into())),
         };
-        Ok((Self::Cpu(output), Self::Cpu(scales)))
+        Ok((Self::Cpu(output), all.map(Self::Cpu)))
     }
 
     /// The gradient of the input of `normalize_rows` from the gradient of its output, `self`.

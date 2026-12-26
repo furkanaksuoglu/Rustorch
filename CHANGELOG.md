@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — The everyday names of PyTorch
+
+- Many programs written for PyTorch now run after changing only the imports. The [README](README.md#what-works-and-what-is-missing) lists what works and what is missing.
+- Tensors: about 200 more functions and methods, among them `tensor`, `size`, `max`, `min`, `sort`, `topk`, `gather`, `scatter`, `einsum`, `cumsum`, `std`, `//`, `%`, `**`, and `shape`, `dtype` and `device` objects.
+- `x += y`, `x[index] = y` and methods such as `relu_` keep gradients. If another tensor shares the memory, they are an error.
+- Layers: `Conv1d`, `ConvTranspose1d`, `ConvTranspose2d`, `GroupNorm`, `InstanceNorm2d`, `Upsample`, `LSTM`, `GRU`, `RNN`, `MultiheadAttention`, `TransformerEncoder`, layers for losses, and `groups`, `dilation`, `padding_mode`, `"same"` and `"valid"` of `Conv2d`, `ceil_mode` of pooling.
+- Training: six more optimizers, parameter groups, `state_dict` of optimizers, learning rate schedules, `nn.init`, gradient clipping, `autograd.grad`, `Dataset` and `DataLoader`.
+- `rustorch.save` and `rustorch.load` use PyTorch's file format. Loading never runs code from the file.
+- Models can be copied with `copy.deepcopy`, and layers can be subclassed with other arguments.
+- Changed: `x.data` is a tensor, as in PyTorch, and no longer a list; use `x.flatten().tolist()`. `x.ndim` is a number and no longer a method.
+- In Rust: `Tensor::gradients`, `pow`, `expand`, `repeat`, `gather`, `sort`, `max_dim`, `var_dims`, `floor_divide`, `remainder`, `fmod`, `floor`, `sin`, `log1p` and others, and `conv2d_with` with `ConvOptions`.
+- Random numbers that differ from PyTorch's: `bernoulli`, `nn.init.trunc_normal_` and `WeightedRandomSampler`.
+
+## Unreleased — BatchNorm and average pooling
+
+- Add `rustorch.nn.BatchNorm1d`, `BatchNorm2d`, `AvgPool2d` and `AdaptiveAvgPool2d`, and `avg_pool2d` and `adaptive_avg_pool2d` in `rustorch.nn.functional`, with gradients. ResNets train like in PyTorch.
+- Add `Module.register_buffer`, `buffers` and `named_buffers`: tensors that belong to `state_dict` but are not trained.
+- Not supported yet: integer images, and `BatchNorm` of a batch without elements.
+
 ## Unreleased — MNIST example
 
 - `examples/cnn.py` trains a small CNN on pictures of handwritten digits.

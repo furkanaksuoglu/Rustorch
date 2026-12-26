@@ -1,14 +1,14 @@
 //! `rustorch.nn`: `Parameter`, `Module`, `Sequential`, `ModuleList` and the layers.
 
-use super::{int_args, new_size, type_name};
-use crate::{Conv2d, Embedding, LayerNorm, Linear, Tensor};
+use super::{int_args, type_name};
+use crate::{ConvOptions, Padding, RunningStatistics, Tensor};
+use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyRecursionError,
     PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyFloat, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple};
+use pyo3::types::{PyDict, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple};
 use pyo3::{PyTraverseError, PyVisit, ffi};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -58,9 +58,23 @@ impl Parameter {
         Ok(PyClassInitializer::from(tensor).add_subclass(Self))
     }
 
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let tensor = slf.borrow();
+        let state = (
+            tensor.as_super().detach(),
+            tensor.as_super().requires_grad(),
+        );
+        (slf.get_type(), state).into_bound_py_any(slf.py())
+    }
+
     fn __repr__(slf: PyRef<'_, Self>) -> String {
         format!("Parameter containing:\n{}", slf.as_super().__repr__())
     }
+}
+
+/// A `Parameter` that keeps the gradient of `tensor`.
+pub(super) fn parameter(py: Python<'_>, tensor: Tensor) -> PyResult<Bound<'_, Parameter>> {
+    Bound::new(py, (Parameter, tensor))
 }
 
 /// The base of all layers and models. Python subclasses define `forward`.
@@ -68,8 +82,16 @@ impl Parameter {
 pub(super) struct Module {
     #[pyo3(get, set)]
     training: bool,
-    /// The attributes that are a `Parameter` or a `Module`, or None in place of one.
+    /// The attributes that are a `Parameter`, a `Module` or a buffer (any other tensor that
+    /// belongs to the state of the model), or None in place of one.
     members: Py<PyDict>,
+    /// The names of the members that are buffers.
+    buffers: HashSet<String>,
+    /// The buffers that `state_dict` leaves out.
+    unsaved: HashSet<String>,
+    /// Functions that `register_forward_hook` and others added, or None.
+    #[pyo3(get, set)]
+    _hooks: Option<Py<PyAny>>,
     /// Other attributes of a bare `Module` or `Linear`, which have no `__dict__`. PyO3's own
     /// `dict` option hides them from the garbage collector, so cycles would leak.
     others: Py<PyDict>,
@@ -79,6 +101,9 @@ impl Module {
     fn with_members(members: Bound<'_, PyDict>) -> Self {
         Self {
             training: true,
+            buffers: HashSet::new(),
+            unsaved: HashSet::new(),
+            _hooks: None,
             others: PyDict::new(members.py()).unbind(),
             members: members.unbind(),
         }
@@ -119,18 +144,34 @@ impl Module {
         Ok(found)
     }
 
+    /// The parameters or the buffers of this module, without those of its children.
+    fn tensors<'py>(
+        slf: &Bound<'py, Self>,
+        buffers: bool,
+    ) -> PyResult<Vec<(String, Bound<'py, Tensor>)>> {
+        let mut found = Vec::new();
+        for (key, value) in Self::members(slf) {
+            let name = key.extract::<String>()?;
+            if let Ok(tensor) = value.cast_into::<Tensor>()
+                && slf.borrow().buffers.contains(&name) == buffers
+            {
+                found.push((name, tensor));
+            }
+        }
+        Ok(found)
+    }
+
     fn all_parameters<'py>(
         slf: &Bound<'py, Self>,
     ) -> PyResult<Vec<(String, Bound<'py, Parameter>)>> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         for (prefix, module) in Self::tree(slf)? {
-            for (key, value) in Self::members(&module) {
-                if let Ok(parameter) = value.cast::<Parameter>()
+            for (name, tensor) in Self::tensors(&module, false)? {
+                if let Ok(parameter) = tensor.cast_into::<Parameter>()
                     && seen.insert(parameter.as_ptr())
                 {
-                    let name = join(&prefix, &key.extract::<String>()?);
-                    found.push((name, parameter.clone()));
+                    found.push((join(&prefix, &name), parameter));
                 }
             }
         }
@@ -142,8 +183,9 @@ impl Module {
     fn layers<'py>(slf: &Bound<'py, Self>) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
         Self::members(slf)
             .into_iter()
-            .filter(|(_, value)| !value.is_instance_of::<Parameter>())
-            .map(|(name, value)| Ok((name.extract()?, value)))
+            .filter(|(_, value)| !value.is_instance_of::<Tensor>())
+            .map(|(name, value)| Ok((name.extract::<String>()?, value)))
+            .filter(|layer| !matches!(layer, Ok((name, _)) if slf.borrow().buffers.contains(name)))
             .collect()
     }
 
@@ -183,22 +225,38 @@ impl Module {
         }
     }
 
-    /// Every parameter with its name in `state_dict`: a shared one appears under each name.
+    /// Every parameter and buffer with its name in `state_dict`: a shared one appears under each
+    /// name.
     fn state<'py>(
         slf: &Bound<'py, Self>,
         prefix: &str,
-        found: &mut Vec<(String, Bound<'py, Parameter>)>,
+        found: &mut Vec<(String, Bound<'py, Tensor>)>,
     ) -> PyResult<()> {
         let _nested = Nested::enter()?;
-        for (key, value) in Self::members(slf) {
-            if let Ok(parameter) = value.cast_into::<Parameter>() {
-                found.push((join(prefix, &key.extract::<String>()?), parameter));
+        for buffers in [false, true] {
+            for (name, tensor) in Self::tensors(slf, buffers)? {
+                if !buffers || !slf.borrow().unsaved.contains(&name) {
+                    found.push((join(prefix, &name), tensor));
+                }
             }
         }
         for (name, child) in Self::children(slf)? {
             Self::state(&child, &join(prefix, &name), found)?;
         }
         Ok(())
+    }
+
+    fn all_buffers<'py>(slf: &Bound<'py, Self>) -> PyResult<Vec<(String, Bound<'py, Tensor>)>> {
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        for (prefix, module) in Self::tree(slf)? {
+            for (name, buffer) in Self::tensors(&module, true)? {
+                if seen.insert(buffer.as_ptr()) {
+                    found.push((join(&prefix, &name), buffer));
+                }
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -208,15 +266,10 @@ fn incompatible_keys(
     missing: Vec<String>,
     unexpected: Vec<String>,
 ) -> PyResult<Bound<'_, PyAny>> {
-    static TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let class = TYPE.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-        let fields = ("_IncompatibleKeys", ("missing_keys", "unexpected_keys"));
-        let class = py
-            .import("collections")?
-            .call_method1("namedtuple", fields)?;
-        Ok(class.unbind())
-    })?;
-    class.bind(py).call1((missing, unexpected))
+    let class = py
+        .import("rustorch._layers")?
+        .getattr("_IncompatibleKeys")?;
+    class.call1((missing, unexpected))
 }
 
 fn quoted(names: &[String]) -> String {
@@ -307,6 +360,7 @@ impl Module {
                 plain.del_item(name)?;
             }
             // So would a class attribute, and the parameter could never be read.
+            slf.borrow_mut().buffers.remove(name.to_str()?);
             let is_new = value.is_instance_of::<Parameter>() && !members.contains(name)?;
             if is_new && slf.hasattr(name)? {
                 return Err(PyKeyError::new_err(format!(
@@ -316,7 +370,8 @@ impl Module {
             return members.set_item(name, value);
         }
         if members.contains(name)? {
-            if value.is_none() {
+            let is_buffer = slf.borrow().buffers.contains(name.to_str()?);
+            if value.is_none() || is_buffer && value.is_instance_of::<Tensor>() {
                 return members.set_item(name, value);
             }
             // Otherwise the parameter would silently stop being trained.
@@ -331,6 +386,7 @@ impl Module {
     fn __delattr__(slf: &Bound<'_, Self>, name: &Bound<'_, PyString>) -> PyResult<()> {
         let members = Self::members(slf);
         if members.contains(name)? {
+            slf.borrow_mut().buffers.remove(name.to_str()?);
             return members.del_item(name);
         }
         set_plain_attribute(slf, name, None)
@@ -349,6 +405,10 @@ impl Module {
                 type_name(slf)
             )));
         }
+        if slf.borrow()._hooks.is_some() {
+            let call = slf.py().import("rustorch._layers")?;
+            return call.call_method1("call_with_hooks", (slf, args, kwargs));
+        }
         slf.getattr("forward")?.call(args, kwargs)
     }
 
@@ -358,18 +418,141 @@ impl Module {
         PyList::new(slf.py(), items.collect::<Vec<_>>())?.try_iter()
     }
 
+    /// The direct children with their names, each one once.
+    fn named_children<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let mut children = Self::children(slf)?;
+        let mut seen = HashSet::new();
+        children.retain(|(_, child)| seen.insert(child.as_ptr()));
+        PyList::new(slf.py(), children)?.try_iter()
+    }
+
+    /// This module and everything inside it, each one once, with names like "layers.first".
+    fn named_modules<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        PyList::new(slf.py(), Self::tree(slf)?)?.try_iter()
+    }
+
+    fn add_module(slf: &Bound<'_, Self>, name: &str, module: &Bound<'_, PyAny>) -> PyResult<()> {
+        Self::add_layer(slf, name, module)
+    }
+
     fn parameters<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
         let items = Self::all_parameters(slf)?.into_iter().map(|(_, p)| p);
         PyList::new(slf.py(), items.collect::<Vec<_>>())?.try_iter()
     }
 
-    /// The parameters by name. They share their memory with the model.
+    /// Adds a tensor that is saved with the model, but that optimizers do not change.
+    #[pyo3(signature = (name, tensor, persistent = true))]
+    fn register_buffer(
+        slf: &Bound<'_, Self>,
+        name: &str,
+        tensor: Option<&Bound<'_, Tensor>>,
+        persistent: bool,
+    ) -> PyResult<()> {
+        if name.is_empty() || name.contains('.') {
+            return Err(PyKeyError::new_err(format!(
+                "buffer name can't be empty or contain \".\", got: \"{name}\""
+            )));
+        }
+        let members = Self::members(slf);
+        if !slf.borrow().buffers.contains(name) && slf.hasattr(name)? {
+            return Err(PyKeyError::new_err(format!(
+                "attribute '{name}' already exists"
+            )));
+        }
+        let mut module = slf.borrow_mut();
+        module.buffers.insert(name.into());
+        if persistent {
+            module.unsaved.remove(name);
+        } else {
+            module.unsaved.insert(name.into());
+        }
+        drop(module);
+        members.set_item(name, tensor)
+    }
+
+    fn register_parameter(
+        slf: &Bound<'_, Self>,
+        name: &str,
+        param: Option<&Bound<'_, Parameter>>,
+    ) -> PyResult<()> {
+        if name.is_empty() || name.contains('.') {
+            return Err(PyKeyError::new_err(format!(
+                "parameter name can't be empty or contain \".\", got: \"{name}\""
+            )));
+        }
+        if let Some(param) = param {
+            return slf.setattr(name, param);
+        }
+        let members = Self::members(slf);
+        if !members.contains(name)? && slf.hasattr(name)? {
+            return Err(PyKeyError::new_err(format!(
+                "attribute '{name}' already exists"
+            )));
+        }
+        slf.borrow_mut().buffers.remove(name);
+        members.set_item(name, slf.py().None())
+    }
+
+    /// Everything that a copy needs: `copy.deepcopy` and `pickle` call this.
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let plain = slf.getattr("__dict__").ok();
+        let module = slf.borrow();
+        let state = (
+            module.training,
+            module.members.bind(py).copy()?,
+            module.buffers.clone(),
+            module.others.bind(py).copy()?,
+            plain,
+            module.unsaved.clone(),
+            module._hooks.as_ref().map(|hooks| hooks.clone_ref(py)),
+        );
+        let blank = py.import("copyreg")?.getattr("__newobj__")?;
+        (blank, (slf.get_type(),), state).into_bound_py_any(py)
+    }
+
+    fn __setstate__(slf: &Bound<'_, Self>, state: &Bound<'_, PyTuple>) -> PyResult<()> {
+        type Dict<'py> = Bound<'py, PyDict>;
+        let (training, buffers): (bool, HashSet<String>) =
+            (state.get_item(0)?.extract()?, state.get_item(2)?.extract()?);
+        let (members, others): (Dict<'_>, Dict<'_>) =
+            (state.get_item(1)?.extract()?, state.get_item(3)?.extract()?);
+        let plain: Option<Dict<'_>> = state.get_item(4)?.extract()?;
+        let mut module = slf.borrow_mut();
+        module.training = training;
+        module.buffers = buffers;
+        module.unsaved = state.get_item(5)?.extract()?;
+        module._hooks = state.get_item(6)?.extract()?;
+        module.members = members.copy()?.unbind();
+        module.others = others.copy()?.unbind();
+        drop(module);
+        if let Some(plain) = plain {
+            slf.getattr("__dict__")?
+                .cast_into::<PyDict>()?
+                .update(plain.as_mapping())?;
+        }
+        Ok(())
+    }
+
+    /// An iterator over (name, buffer), with every buffer once.
+    fn named_buffers<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        PyList::new(slf.py(), Self::all_buffers(slf)?)?.try_iter()
+    }
+
+    fn buffers<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let items = Self::all_buffers(slf)?
+            .into_iter()
+            .map(|(_, buffer)| buffer);
+        PyList::new(slf.py(), items.collect::<Vec<_>>())?.try_iter()
+    }
+
+    /// The parameters and buffers by name. They share their memory with the model.
     fn state_dict<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let mut found = Vec::new();
         Self::state(slf, "", &mut found)?;
         let result = ordered_dict(slf.py())?.call0()?;
         for (name, parameter) in found {
-            let tensor = parameter.borrow().as_super().detach();
+            let tensor = parameter.borrow().detach();
             result.set_item(name, Bound::new(slf.py(), tensor)?)?;
         }
         Ok(result)
@@ -401,7 +584,10 @@ impl Module {
         let (mut missing, mut misfits, mut copies) = (Vec::new(), Vec::new(), Vec::new());
         for (name, parameter) in &parameters {
             if !state.contains(name)? {
-                missing.push(name.clone());
+                // PyTorch also accepts old and plain files, which do not have this counter.
+                if name.rsplit('.').next() != Some("num_batches_tracked") {
+                    missing.push(name.clone());
+                }
                 continue;
             }
             let value = state.get_item(name)?;
@@ -411,10 +597,7 @@ impl Module {
                 ));
                 continue;
             };
-            let (from, to) = (
-                value.borrow().py_shape(),
-                parameter.borrow().as_super().py_shape(),
-            );
+            let (from, to) = (value.borrow().py_shape(), parameter.borrow().py_shape());
             if from != to {
                 misfits.push(format!(
                     "size mismatch for {name}: copying a param with shape {from:?} from \
@@ -448,7 +631,6 @@ impl Module {
             for (parameter, value) in copies {
                 let value = value.borrow().snapshot()?;
                 let parameter = parameter.borrow();
-                let parameter = parameter.as_super();
                 parameter.overwrite(value.to(parameter.dtype())?)?;
             }
             Ok(())
@@ -521,186 +703,22 @@ impl Module {
     /// Lets Python's garbage collector see the members.
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.members)?;
+        visit.call(&self._hooks)?;
         visit.call(&self.others)
     }
 }
 
-#[pyclass(name = "Linear", module = "rustorch.nn", extends = Module)]
-pub(super) struct PyLinear {
-    #[pyo3(get)]
-    in_features: usize,
-    #[pyo3(get)]
-    out_features: usize,
-}
-
-#[pymethods]
-impl PyLinear {
-    #[new]
-    #[pyo3(signature = (in_features, out_features, bias = true, *, dtype = "float32"))]
-    fn new(
-        py: Python<'_>,
-        in_features: usize,
-        out_features: usize,
-        bias: bool,
-        dtype: &str,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        let layer = Linear::new(in_features, out_features, bias, dtype.parse()?)?;
-        let members = PyDict::new(py);
-        members.set_item("weight", Bound::new(py, (Parameter, layer.weight))?)?;
-        let bias = layer.bias.map(|bias| Bound::new(py, (Parameter, bias)));
-        members.set_item("bias", bias.transpose()?)?;
-        let layer = Self {
-            in_features,
-            out_features,
-        };
-        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(layer))
-    }
-
-    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        let weight = slf.getattr("weight")?;
-        let bias = slf.getattr("bias")?;
-        py_linear(input, weight.extract()?, bias.extract()?)
-    }
-
-    fn extra_repr(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let layer = slf.borrow();
-        let bias = if slf.getattr("bias")?.is_none() {
-            "False"
-        } else {
-            "True"
-        };
-        Ok(format!(
-            "in_features={}, out_features={}, bias={bias}",
-            layer.in_features, layer.out_features
-        ))
-    }
-}
-
-#[pyclass(name = "Conv2d", module = "rustorch.nn", extends = Module)]
-pub(super) struct PyConv2d {
-    #[pyo3(get)]
-    in_channels: usize,
-    #[pyo3(get)]
-    out_channels: usize,
-    #[pyo3(get)]
-    kernel_size: (usize, usize),
-    #[pyo3(get)]
-    stride: (usize, usize),
-    #[pyo3(get)]
-    padding: (usize, usize),
-}
-
-#[pymethods]
-impl PyConv2d {
-    /// `kernel_size`, `stride` and `padding` are an int, or two for the height and the width.
-    #[new]
-    #[pyo3(signature = (in_channels, out_channels, kernel_size, stride = None, padding = None, *, bias = true, dtype = "float32"))]
-    fn new(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: &Bound<'_, PyAny>,
-        stride: Option<&Bound<'_, PyAny>>,
-        padding: Option<&Bound<'_, PyAny>>,
-        bias: bool,
-        dtype: &str,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        let py = kernel_size.py();
-        let layer = Conv2d::new(
-            in_channels,
-            out_channels,
-            size_pair("kernel_size", Some(kernel_size), 0)?,
-            size_pair("stride", stride, 1)?,
-            size_pair("padding", padding, 0)?,
-            bias,
-            dtype.parse()?,
-        )?;
-        let members = PyDict::new(py);
-        let shape = &layer.weight.shape;
-        let sizes = Self {
-            in_channels,
-            out_channels,
-            kernel_size: (shape[2], shape[3]),
-            stride: layer.stride.into(),
-            padding: layer.padding.into(),
-        };
-        members.set_item("weight", Bound::new(py, (Parameter, layer.weight))?)?;
-        let bias = layer.bias.map(|bias| Bound::new(py, (Parameter, bias)));
-        members.set_item("bias", bias.transpose()?)?;
-        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(sizes))
-    }
-
-    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        let (weight, bias) = (slf.getattr("weight")?, slf.getattr("bias")?);
-        let bias: Option<PyRef<'_, Tensor>> = bias.extract()?;
-        let layer = slf.borrow();
-        Ok(crate::conv2d(
-            &input,
-            &*weight.extract::<PyRef<'_, Tensor>>()?,
-            bias.as_deref(),
-            layer.stride.into(),
-            layer.padding.into(),
-        )?)
-    }
-
-    fn extra_repr(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let layer = slf.borrow();
-        let mut text = format!(
-            "{}, {}, kernel_size={:?}, stride={:?}",
-            layer.in_channels, layer.out_channels, layer.kernel_size, layer.stride
-        );
-        if layer.padding != (0, 0) {
-            text += &format!(", padding={:?}", layer.padding);
-        }
-        if slf.getattr("bias")?.is_none() {
-            text += ", bias=False";
-        }
-        Ok(text)
-    }
-}
-
-/// `kernel_size`, `stride` and `padding` as they were given, like PyTorch.
-#[pyclass(name = "MaxPool2d", module = "rustorch.nn", extends = Module)]
-pub(super) struct MaxPool2d {
-    #[pyo3(get)]
-    kernel_size: Py<PyAny>,
-    #[pyo3(get)]
-    stride: Py<PyAny>,
-    #[pyo3(get)]
-    padding: Py<PyAny>,
-}
-
-#[pymethods]
-impl MaxPool2d {
-    #[new]
-    #[pyo3(signature = (kernel_size, stride = None, padding = None))]
-    fn new(
-        kernel_size: &Bound<'_, PyAny>,
-        stride: Option<&Bound<'_, PyAny>>,
-        padding: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        let py = kernel_size.py();
-        let layer = Self {
-            kernel_size: kernel_size.clone().unbind(),
-            stride: stride.unwrap_or(kernel_size).clone().unbind(),
-            padding: match padding {
-                Some(padding) => padding.clone().unbind(),
-                None => 0i64.into_pyobject(py)?.into_any().unbind(),
-            },
-        };
-        Ok(PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(layer))
-    }
-
-    fn forward(&self, py: Python<'_>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        let [kernel_size, stride, padding] =
-            [&self.kernel_size, &self.stride, &self.padding].map(|value| value.bind(py));
-        py_max_pool2d(input, kernel_size, Some(stride), Some(padding))
-    }
-
-    fn extra_repr(&self) -> String {
-        format!(
-            "kernel_size={}, stride={}, padding={}, dilation=1, ceil_mode=False",
-            self.kernel_size, self.stride, self.padding
-        )
+/// The `padding` of a convolution: numbers, "same" or "valid".
+fn conv_padding(padding: Option<&Bound<'_, PyAny>>) -> PyResult<Padding> {
+    match padding.map(|padding| padding.extract::<String>()) {
+        Some(Ok(name)) => match &*name {
+            "same" => Ok(Padding::Same),
+            "valid" => Ok(Padding::Zeros([0; 2])),
+            _ => Err(PyValueError::new_err(format!(
+                "Invalid padding string '{name}', should be one of 'valid', 'same'"
+            ))),
+        },
+        _ => Ok(Padding::Zeros(size_pair("padding", padding, 0)?)),
     }
 }
 
@@ -721,31 +739,82 @@ pub(super) fn py_max_pool2d(
     Ok(crate::max_pool2d(&input, kernel, stride, padding)?)
 }
 
-/// Joins the dimensions from `start_dim` to `end_dim` into one.
-#[pyclass(name = "Flatten", module = "rustorch.nn", extends = Module)]
-pub(super) struct Flatten {
-    #[pyo3(get)]
-    start_dim: isize,
-    #[pyo3(get)]
-    end_dim: isize,
+#[pyfunction]
+#[pyo3(name = "avg_pool2d", signature = (input, kernel_size, stride = None, padding = None, *, count_include_pad = true))]
+pub(super) fn py_avg_pool2d(
+    input: PyRef<'_, Tensor>,
+    kernel_size: &Bound<'_, PyAny>,
+    stride: Option<&Bound<'_, PyAny>>,
+    padding: Option<&Bound<'_, PyAny>>,
+    count_include_pad: bool,
+) -> PyResult<Tensor> {
+    let kernel = size_pair("kernel_size", Some(kernel_size), 0)?;
+    let stride = match stride {
+        Some(stride) => size_pair("stride", Some(stride), 0)?,
+        None => kernel,
+    };
+    let padding = size_pair("padding", padding, 0)?;
+    let result = crate::avg_pool2d(&input, kernel, stride, padding, count_include_pad)?;
+    Ok(result)
 }
 
-#[pymethods]
-impl Flatten {
-    #[new]
-    #[pyo3(signature = (start_dim = 1, end_dim = -1))]
-    fn new(py: Python<'_>, start_dim: isize, end_dim: isize) -> PyClassInitializer<Self> {
-        let layer = Self { start_dim, end_dim };
-        PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(layer)
-    }
+#[pyfunction]
+#[pyo3(name = "adaptive_avg_pool2d")]
+pub(super) fn py_adaptive_avg_pool2d(
+    input: PyRef<'_, Tensor>,
+    output_size: &Bound<'_, PyAny>,
+) -> PyResult<Tensor> {
+    let sizes: [Option<usize>; 2] = match output_size.extract::<usize>() {
+        Ok(size) => [Some(size); 2],
+        Err(_) => output_size.extract().map_err(|_| {
+            PyTypeError::new_err("output_size must be an int >= 0, or a pair of those or None")
+        })?,
+    };
+    Ok(crate::adaptive_avg_pool2d(&input, sizes)?)
+}
 
-    fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        Ok(input.flatten(self.start_dim, self.end_dim)?)
-    }
+/// One int for both directions, or two for the height and the width.
+#[pyfunction]
+pub(super) fn _size_pair(name: &str, value: &Bound<'_, PyAny>) -> PyResult<(usize, usize)> {
+    Ok(size_pair(name, Some(value), 0)?.into())
+}
 
-    fn extra_repr(&self) -> String {
-        format!("start_dim={}, end_dim={}", self.start_dim, self.end_dim)
-    }
+/// The starting weights and bias of `Linear` and `Conv2d`.
+#[pyfunction]
+pub(super) fn _random_parameters(
+    shape: Vec<usize>,
+    bias: bool,
+    dtype: &str,
+) -> PyResult<(Tensor, Option<Tensor>)> {
+    Ok(crate::nn::random_parameters(shape, bias, dtype.parse()?)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "batch_norm", signature = (input, running_mean, running_var, weight = None, bias = None, training = false, momentum = 0.1, eps = 1e-5))]
+#[allow(clippy::too_many_arguments)] // PyTorch's arguments.
+pub(super) fn py_batch_norm(
+    input: PyRef<'_, Tensor>,
+    running_mean: Option<PyRef<'_, Tensor>>,
+    running_var: Option<PyRef<'_, Tensor>>,
+    weight: Option<PyRef<'_, Tensor>>,
+    bias: Option<PyRef<'_, Tensor>>,
+    training: bool,
+    momentum: f64,
+    eps: f64,
+) -> PyResult<Tensor> {
+    let running = match (&running_mean, &running_var) {
+        (Some(mean), Some(var)) => Some(RunningStatistics { mean, var }),
+        (None, None) if training => None,
+        _ => {
+            return Err(PyRuntimeError::new_err(
+                "running_mean and running_var must be defined in evaluation mode",
+            ));
+        }
+    };
+    let (weight, bias) = (weight.as_deref(), bias.as_deref());
+    Ok(crate::batch_norm(
+        &input, running, weight, bias, training, momentum, eps,
+    )?)
 }
 
 /// An int for both the height and the width, or a sequence with one or two ints.
@@ -771,111 +840,6 @@ fn size_pair(name: &str, value: Option<&Bound<'_, PyAny>>, default: usize) -> Py
         )));
     }
     Ok(pair.map(|size| size as usize))
-}
-
-#[pyclass(name = "Embedding", module = "rustorch.nn", extends = Module)]
-pub(super) struct PyEmbedding {
-    #[pyo3(get)]
-    num_embeddings: usize,
-    #[pyo3(get)]
-    embedding_dim: usize,
-}
-
-#[pymethods]
-impl PyEmbedding {
-    #[new]
-    #[pyo3(signature = (num_embeddings, embedding_dim, *, dtype = "float32"))]
-    fn new(
-        py: Python<'_>,
-        num_embeddings: usize,
-        embedding_dim: usize,
-        dtype: &str,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        let layer = Embedding::new(num_embeddings, embedding_dim, dtype.parse()?)?;
-        let members = PyDict::new(py);
-        members.set_item("weight", Bound::new(py, (Parameter, layer.weight))?)?;
-        let layer = Self {
-            num_embeddings,
-            embedding_dim,
-        };
-        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(layer))
-    }
-
-    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        py_embedding(input, slf.getattr("weight")?.extract()?)
-    }
-
-    fn extra_repr(&self) -> String {
-        format!("{}, {}", self.num_embeddings, self.embedding_dim)
-    }
-}
-
-#[pyclass(name = "LayerNorm", module = "rustorch.nn", extends = Module)]
-pub(super) struct PyLayerNorm {
-    #[pyo3(get)]
-    normalized_shape: Py<PyTuple>,
-    #[pyo3(get)]
-    eps: f64,
-    #[pyo3(get)]
-    elementwise_affine: bool,
-}
-
-#[pymethods]
-impl PyLayerNorm {
-    /// `normalized_shape` is an int or a sequence of ints.
-    #[new]
-    #[pyo3(signature = (normalized_shape, eps = 1e-5, elementwise_affine = true, bias = true, *, dtype = "float32"))]
-    fn new(
-        normalized_shape: &Bound<'_, PyAny>,
-        eps: f64,
-        elementwise_affine: bool,
-        bias: bool,
-        dtype: &str,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        let py = normalized_shape.py();
-        let shape = new_size(&PyTuple::new(py, [normalized_shape])?)?;
-        let layer = LayerNorm::new(
-            shape,
-            eps,
-            elementwise_affine,
-            elementwise_affine && bias,
-            dtype.parse()?,
-        )?;
-        let members = PyDict::new(py);
-        for (name, tensor) in [("weight", layer.weight), ("bias", layer.bias)] {
-            let tensor = tensor.map(|tensor| Bound::new(py, (Parameter, tensor)));
-            members.set_item(name, tensor.transpose()?)?;
-        }
-        let layer = Self {
-            normalized_shape: PyTuple::new(py, layer.normalized_shape)?.unbind(),
-            eps,
-            elementwise_affine,
-        };
-        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(layer))
-    }
-
-    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        let (weight, bias) = (slf.getattr("weight")?, slf.getattr("bias")?);
-        let layer = slf.borrow();
-        py_layer_norm(
-            input,
-            layer.normalized_shape.extract(slf.py())?,
-            weight.extract()?,
-            bias.extract()?,
-            layer.eps,
-        )
-    }
-
-    fn extra_repr(&self, py: Python<'_>) -> PyResult<String> {
-        let shape = self.normalized_shape.bind(py).repr()?;
-        let eps = PyFloat::new(py, self.eps).repr()?;
-        let affine = if self.elementwise_affine {
-            "True"
-        } else {
-            "False"
-        };
-        Ok(format!("{shape}, eps={eps}, elementwise_affine={affine}"))
-    }
 }
 
 /// Runs its layers one after another.
@@ -1055,141 +1019,15 @@ impl ModuleList {
     }
 }
 
-fn reject_inplace(inplace: bool) -> PyResult<()> {
-    if inplace {
-        return Err(PyNotImplementedError::new_err(
-            "dropout with inplace=True is not supported",
-        ));
-    }
-    Ok(())
-}
-
-/// While training, replaces random elements by 0 and scales up the others.
-#[pyclass(module = "rustorch.nn", extends = Module)]
-pub(super) struct Dropout {
-    #[pyo3(get)]
-    p: f64,
-}
-
-#[pymethods]
-impl Dropout {
-    #[new]
-    #[pyo3(signature = (p = 0.5, inplace = false))]
-    fn new(py: Python<'_>, p: f64, inplace: bool) -> PyResult<PyClassInitializer<Self>> {
-        reject_inplace(inplace)?;
-        crate::random::check_probability(p)?;
-        Ok(
-            PyClassInitializer::from(Module::with_members(PyDict::new(py)))
-                .add_subclass(Self { p }),
-        )
-    }
-
-    #[getter]
-    fn inplace(&self) -> bool {
-        false
-    }
-
-    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        let training = slf.as_super().borrow().training;
-        Ok(input.dropout(slf.borrow().p, training)?)
-    }
-
-    fn extra_repr(&self, py: Python<'_>) -> PyResult<String> {
-        let p = PyFloat::new(py, self.p).repr()?;
-        Ok(format!("p={p}, inplace=False"))
-    }
-}
-
 #[pyfunction]
 #[pyo3(name = "dropout", signature = (input, p = 0.5, training = true, inplace = false))]
 pub(super) fn py_dropout(
     input: PyRef<'_, Tensor>,
     p: f64,
     training: bool,
-    inplace: bool,
+    #[allow(unused_variables)] inplace: bool,
 ) -> PyResult<Tensor> {
-    reject_inplace(inplace)?;
     Ok(input.dropout(p, training)?)
-}
-
-/// A layer without settings that calls the tensor method of the same name.
-macro_rules! activation {
-    ($name:ident, $method:ident) => {
-        #[pyclass(module = "rustorch.nn", extends = Module)]
-        pub(super) struct $name;
-
-        #[pymethods]
-        impl $name {
-            #[new]
-            fn new(py: Python<'_>) -> PyClassInitializer<Self> {
-                PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(Self)
-            }
-
-            fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-                Ok(input.$method()?)
-            }
-        }
-    };
-}
-
-activation!(Sigmoid, sigmoid);
-activation!(Tanh, tanh);
-
-/// The same for a method that works along one dimension.
-macro_rules! activation_along {
-    ($name:ident, $method:ident) => {
-        #[pyclass(module = "rustorch.nn", extends = Module)]
-        pub(super) struct $name {
-            #[pyo3(get, set)]
-            dim: isize,
-        }
-
-        #[pymethods]
-        impl $name {
-            #[new]
-            fn new(py: Python<'_>, dim: isize) -> PyClassInitializer<Self> {
-                PyClassInitializer::from(Module::with_members(PyDict::new(py)))
-                    .add_subclass(Self { dim })
-            }
-
-            fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-                Ok(input.$method(self.dim)?)
-            }
-
-            fn extra_repr(&self) -> String {
-                format!("dim={}", self.dim)
-            }
-        }
-    };
-}
-
-activation_along!(Softmax, softmax);
-activation_along!(LogSoftmax, log_softmax);
-
-#[pyclass(module = "rustorch.nn", extends = Module)]
-pub(super) struct ReLU;
-
-#[pymethods]
-impl ReLU {
-    #[new]
-    #[pyo3(signature = (inplace = false))]
-    fn new(py: Python<'_>, inplace: bool) -> PyResult<PyClassInitializer<Self>> {
-        if inplace {
-            return Err(PyNotImplementedError::new_err(
-                "ReLU(inplace=True) is not supported; use ReLU()",
-            ));
-        }
-        Ok(PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(Self))
-    }
-
-    #[getter]
-    fn inplace(&self) -> bool {
-        false
-    }
-
-    fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        Ok(input.relu()?)
-    }
 }
 
 /// Whether `approximate` asks for the `tanh` formula of `gelu`.
@@ -1200,36 +1038,6 @@ fn uses_tanh(approximate: &str) -> PyResult<bool> {
         _ => Err(PyValueError::new_err(
             "approximate argument must be either none or tanh.",
         )),
-    }
-}
-
-#[pyclass(name = "GELU", module = "rustorch.nn", extends = Module)]
-pub(super) struct Gelu {
-    tanh: bool,
-}
-
-#[pymethods]
-impl Gelu {
-    #[new]
-    #[pyo3(signature = (approximate = "none"))]
-    fn new(py: Python<'_>, approximate: &str) -> PyResult<PyClassInitializer<Self>> {
-        let layer = Self {
-            tanh: uses_tanh(approximate)?,
-        };
-        Ok(PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(layer))
-    }
-
-    #[getter]
-    fn approximate(&self) -> &'static str {
-        if self.tanh { "tanh" } else { "none" }
-    }
-
-    fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
-        Ok(input.gelu(self.tanh)?)
-    }
-
-    fn extra_repr(&self) -> String {
-        format!("approximate='{}'", self.approximate())
     }
 }
 
@@ -1267,20 +1075,27 @@ pub(super) fn py_embedding(
 }
 
 #[pyfunction]
-#[pyo3(name = "conv2d", signature = (input, weight, bias = None, stride = None, padding = None))]
+#[pyo3(name = "conv2d", signature = (input, weight, bias = None, stride = None, padding = None, dilation = None, groups = 1))]
 pub(super) fn py_conv2d(
     input: PyRef<'_, Tensor>,
     weight: PyRef<'_, Tensor>,
     bias: Option<PyRef<'_, Tensor>>,
     stride: Option<&Bound<'_, PyAny>>,
     padding: Option<&Bound<'_, PyAny>>,
+    dilation: Option<&Bound<'_, PyAny>>,
+    groups: usize,
 ) -> PyResult<Tensor> {
-    Ok(crate::conv2d(
+    let options = ConvOptions {
+        stride: size_pair("stride", stride, 1)?,
+        padding: conv_padding(padding)?,
+        dilation: size_pair("dilation", dilation, 1)?,
+        groups,
+    };
+    Ok(crate::conv2d_with(
         &input,
         &weight,
         bias.as_deref(),
-        size_pair("stride", stride, 1)?,
-        size_pair("padding", padding, 0)?,
+        options,
     )?)
 }
 

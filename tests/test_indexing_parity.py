@@ -158,10 +158,10 @@ def test_len_and_iteration_match_torch():
     values = [float(v) for v in range(6)]
     reference, candidate = torch.tensor(values).reshape(2, 3), rustorch.Tensor(values, [2, 3])
     assert len(candidate) == len(reference) == 2
-    assert [row.data for row in candidate] == [row.tolist() for row in reference]
+    assert [row._values for row in candidate] == [row.tolist() for row in reference]
     with pytest.raises(TypeError, match="len\\(\\) of a 0-d tensor"):
         len(rustorch.Tensor([1.0], []))
-    assert [v.data for v in rustorch.Tensor([], [0])] == []
+    assert [v._values for v in rustorch.Tensor([], [0])] == []
 
 
 def test_multiple_ellipsis_indexing_is_rejected():

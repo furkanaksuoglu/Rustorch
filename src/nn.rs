@@ -113,7 +113,19 @@ pub fn layer_norm(
         )));
     }
     let len = normalized_shape.iter().product();
-    let (output, scales) = input.dense()?.normalize_rows(len, eps)?;
+    let (mut output, _) = normalize(input, len, eps)?;
+    if let Some(weight) = weight {
+        output = output.mul(weight)?;
+    }
+    if let Some(bias) = bias {
+        output = output.plus(bias)?;
+    }
+    Ok(output)
+}
+
+/// Scale each `len` elements that follow each other to mean 0 and variance 1. Also returns their
+/// means and variances.
+fn normalize(input: &Tensor, len: usize, eps: f64) -> Result<(Tensor, [Tensor; 2]), TensorError> {
     let new = |storage: Storage, shape: Vec<usize>| -> Result<Tensor, TensorError> {
         Ok(Tensor {
             storage: storage.into(),
@@ -123,19 +135,112 @@ pub fn layer_norm(
             shape,
         })
     };
+    let (output, [scales, means, variances]) = input.dense()?.normalize_rows(len, eps)?;
     let rows = scales.len();
-    let mut output = new(output, input.shape.clone())?.recorded(&[input], |output| {
+    let output = new(output, input.shape.clone())?.recorded(&[input], |output| {
         let scales = new(scales, vec![rows])?;
         Ok(Rule::Normalize(
             len,
             autograd::save_with_result(output, &scales)?,
         ))
     })?;
+    Ok((
+        output,
+        [new(means, vec![rows])?, new(variances, vec![rows])?],
+    ))
+}
+
+/// The averages of the means and variances that `batch_norm` has seen, one for each channel.
+pub struct RunningStatistics<'a> {
+    pub mean: &'a Tensor,
+    pub var: &'a Tensor,
+}
+
+/// Scale each channel, the second dimension, to mean 0 and variance 1, then multiply by `weight`
+/// and add `bias`. With `training`, the mean and the variance are those of this input, and
+/// `running` moves towards them by the factor `momentum`. Otherwise they come from `running`.
+pub fn batch_norm(
+    input: &Tensor,
+    running: Option<RunningStatistics<'_>>,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    training: bool,
+    momentum: f64,
+    eps: f64,
+) -> Result<Tensor, TensorError> {
+    input.require_float("batch_norm")?;
+    let &[_, channels, ..] = &input.shape[..] else {
+        return Err(TensorError(format!(
+            "batch_norm expects an input of at least 2 dimensions, but got {:?}",
+            input.shape
+        )));
+    };
+    if input.numel() == 0 {
+        return Err(TensorError(format!(
+            "batch_norm: the input is empty, its shape is {:?}",
+            input.shape
+        )));
+    }
+    let given = [
+        ("running_mean", running.as_ref().map(|running| running.mean)),
+        ("running_var", running.as_ref().map(|running| running.var)),
+        ("weight", weight),
+        ("bias", bias),
+    ];
+    for (name, tensor) in given {
+        let Some(tensor) = tensor else { continue };
+        if tensor.shape != [channels] {
+            return Err(TensorError(format!(
+                "{name} should contain {channels} elements not {}",
+                tensor.numel()
+            )));
+        }
+        if tensor.dtype() != input.dtype() {
+            return Err(TensorError(format!(
+                "batch_norm: the {name} is {}, but the input is {}",
+                tensor.dtype(),
+                input.dtype()
+            )));
+        }
+    }
+    // One number for each channel, in a shape that broadcasts with the input.
+    let mut wide = vec![1; input.ndim()];
+    wide[1] = channels as isize;
+    let mut output = match running {
+        Some(running) if !training => {
+            let scale = running.var.add_scalar(eps)?.sqrt()?;
+            input
+                .sub(&running.mean.reshape(&wide)?)?
+                .div(&scale.reshape(&wide)?)?
+        }
+        running => {
+            let len = input.numel() / channels;
+            if len == 1 {
+                return Err(TensorError(format!(
+                    "Expected more than 1 value per channel when training, got input size {:?}",
+                    input.shape
+                )));
+            }
+            let (output, [mean, var]) = normalize(&input.transpose(0, 1)?, len, eps)?;
+            if let Some(running) = running.filter(|_| training) {
+                autograd::no_grad(|| {
+                    // PyTorch keeps the variance without bias.
+                    let var = var.mul_scalar(len as f64 / (len - 1) as f64)?;
+                    for (running, new) in [(running.mean, mean), (running.var, var)] {
+                        let old = running.mul_scalar(1.0 - momentum)?;
+                        running.overwrite(old.add(&new.mul_scalar(momentum)?)?)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            output.transpose(0, 1)?
+        }
+    };
     if let Some(weight) = weight {
-        output = output.mul(weight)?;
+        output = output.mul(&weight.reshape(&wide)?)?;
     }
     if let Some(bias) = bias {
-        output = output.plus(bias)?;
+        output = output.plus(&bias.reshape(&wide)?)?;
     }
     Ok(output)
 }

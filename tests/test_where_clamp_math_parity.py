@@ -289,4 +289,4 @@ def test_sqrt_is_correctly_rounded(dtype):
     values = torch.tensor([10 ** rng.uniform(*exponent) for _ in range(20_000)],
                           dtype=getattr(torch, dtype)).tolist()
     expected = torch.tensor([math.sqrt(v) for v in values], dtype=getattr(torch, dtype)).tolist()
-    assert rustorch.Tensor(values, [len(values)], dtype=dtype).sqrt().data == expected
+    assert rustorch.Tensor(values, [len(values)], dtype=dtype).sqrt()._values == expected

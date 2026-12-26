@@ -1,5 +1,6 @@
 //! Optional Python adapter; tensor computation stays in the native core.
 
+use crate::optim::NamedTensors;
 use crate::{
     Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd, SgdOptions, Tensor,
     TensorError, TensorIndex,
@@ -11,11 +12,12 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyDict, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PyMapping, PySlice, PyTuple,
+    PyBool, PyBytes, PyDict, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PyMapping, PySlice,
+    PyTuple,
 };
-use std::cell::RefCell;
 use std::ffi::CString;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 mod nn;
 
@@ -444,6 +446,15 @@ fn py_stack(tensors: &Bound<'_, PyAny>, dim: JoinDim) -> PyResult<Tensor> {
     Ok(Tensor::stack(&tensors, dim.0)?)
 }
 
+/// The size of one number.
+fn byte_size(dtype: DType) -> usize {
+    match dtype {
+        DType::Bool => 1,
+        DType::Float32 => 4,
+        DType::Int64 | DType::Float64 => 8,
+    }
+}
+
 /// Method form (`t.add(x)`): unsupported operand types raise TypeError.
 fn method(
     this: &Tensor,
@@ -499,16 +510,23 @@ fn in_place(
     scalar_op: impl ScalarOp,
 ) -> PyResult<()> {
     let this = slf.borrow();
-    let result = crate::no_grad(|| dispatch(&this, other, tensor_op, scalar_op))?;
+    let recorded = match other.cast::<Tensor>() {
+        Ok(other) => crate::autograd::tracks(&[&this, &other.borrow()]),
+        Err(_) => crate::autograd::tracks(&[&this]),
+    };
+    let result = if recorded {
+        dispatch(&this, other, tensor_op, scalar_op)?
+    } else {
+        crate::no_grad(|| dispatch(&this, other, tensor_op, scalar_op))?
+    };
     let Some(result) = result else {
         return Err(PyTypeError::new_err(format!(
             "unsupported operand type(s) for {symbol}: 'Tensor' and '{}'",
             type_name(other)
         )));
     };
-    match other.cast::<Tensor>() {
-        Ok(other) => crate::autograd::reject_write(&this, &other.borrow())?,
-        Err(_) => crate::autograd::reject_write(&this, &this)?,
+    if recorded {
+        crate::autograd::check_replaceable(&this, None)?;
     }
     if crate::category(result.dtype()) > crate::category(this.dtype()) {
         return Err(PyValueError::new_err(format!(
@@ -533,6 +551,12 @@ fn in_place(
     } else {
         result.to(this.dtype())?
     };
+    if recorded {
+        // The object takes over the recorded result, because the graph needs the old values.
+        drop(this);
+        *slf.try_borrow_mut()? = result;
+        return Ok(());
+    }
     Ok(this.overwrite(result)?)
 }
 
@@ -549,8 +573,68 @@ impl Tensor {
 impl Tensor {
     /// Values must already match `dtype`; element conversion raises TypeError.
     #[new]
-    #[pyo3(signature = (data, shape, dtype = "float32"))]
-    fn py_new(data: &Bound<'_, PyAny>, shape: Vec<usize>, dtype: &str) -> PyResult<Self> {
+    #[pyo3(signature = (*args, data = None, shape = None, dtype = None))]
+    fn py_new(
+        args: &Bound<'_, PyTuple>,
+        data: Option<Bound<'_, PyAny>>,
+        shape: Option<Vec<usize>>,
+        dtype: Option<&str>,
+    ) -> PyResult<Self> {
+        if data.is_some() && !args.is_empty() {
+            return Err(PyTypeError::new_err("Tensor() got its data twice"));
+        }
+        let named = data
+            .map(|data| PyTuple::new(args.py(), [data]))
+            .transpose()?;
+        let args = named.as_ref().unwrap_or(args);
+        // `Tensor(2, 3)` is a tensor of this shape, which PyTorch leaves unfilled.
+        let sizes = match args.iter().next() {
+            Some(first) if args.len() == 1 && type_name(&first) == "Size" => {
+                Some(first.extract::<Vec<usize>>()?)
+            }
+            Some(first)
+                if first.is_instance_of::<PyBool>()
+                    || first.hasattr("__len__")?
+                    || !first.hasattr("__index__")? =>
+            {
+                None
+            }
+            _ => Some(args.extract::<Vec<usize>>()?),
+        };
+        if let Some(mut sizes) = sizes
+            && shape.is_none()
+        {
+            if args.is_empty() {
+                sizes.push(0);
+            }
+            return Ok(Self::zeros_dtype(
+                sizes,
+                dtype.unwrap_or("float32").parse()?,
+            )?);
+        }
+        if args.is_empty() || args.len() > 3 {
+            return Err(PyTypeError::new_err(
+                "Tensor() takes a shape, or data and optionally its shape and dtype",
+            ));
+        }
+        let (data, given) = (args.get_item(0)?, args.get_item(1).ok());
+        let shape = match given {
+            Some(shape) => shape.extract()?,
+            None => shape,
+        };
+        let given = args.get_item(2).ok();
+        let dtype = match &given {
+            Some(dtype) => dtype.extract()?,
+            None => dtype.unwrap_or("float32"),
+        };
+        let Some(shape) = shape else {
+            // `Tensor([[1.0], [2.0]])` finds the shape itself.
+            let tensor = data.py().import("rustorch._tensors")?.getattr("tensor")?;
+            let options = PyDict::new(data.py());
+            options.set_item("dtype", dtype)?;
+            let tensor = tensor.call((data,), Some(&options))?;
+            return Ok(tensor.extract::<PyRef<'_, Self>>()?.detach());
+        };
         Ok(match dtype.parse::<DType>()? {
             DType::Bool => Self::from_vec(data.extract::<Vec<bool>>()?, shape),
             DType::Int64 => Self::from_vec(data.extract::<Vec<i64>>()?, shape),
@@ -605,14 +689,25 @@ impl Tensor {
         self.grad()
     }
 
-    /// Only `t.grad = None` is supported.
     #[setter(grad)]
-    fn py_set_grad(&self, gradient: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-        if gradient.is_some() {
-            return Err(PyTypeError::new_err("grad can only be set to None"));
+    fn py_set_grad(slf: &Bound<'_, Self>, gradient: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let tensor = slf.borrow();
+        let Some(gradient) = gradient else {
+            tensor.clear_grad();
+            return Ok(());
+        };
+        if gradient.is(slf) {
+            return Err(PyTypeError::new_err(
+                "can't assign Variable as its own grad",
+            ));
         }
-        self.clear_grad();
-        Ok(())
+        let gradient = gradient.cast::<Self>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "assigned grad expected to be a Tensor or None but got {}",
+                type_name(gradient)
+            ))
+        })?;
+        Ok(tensor.keep_grad(gradient.borrow().detach())?)
     }
 
     #[pyo3(name = "detach")]
@@ -636,7 +731,7 @@ impl Tensor {
     }
 
     /// Values as Python bool, int or float objects, matching `torch.Tensor.tolist()`.
-    #[getter(data)]
+    #[getter(_values)]
     fn py_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         fn list<'py, T: crate::Element + IntoPyObject<'py>>(
             tensor: &Tensor,
@@ -688,14 +783,26 @@ impl Tensor {
     }
 
     /// For `copy.deepcopy(model.state_dict())`, which keeps the current weights.
-    fn __deepcopy__(slf: &Bound<'_, Self>, _memo: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn __deepcopy__<'py>(
+        slf: &Bound<'py, Self>,
+        _memo: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let tensor = slf.borrow();
-        if tensor.requires_grad() || !slf.is_exact_instance_of::<Self>() {
-            return Err(PyTypeError::new_err(
-                "cannot copy a Parameter or a Tensor that requires grad; use tensor.detach().clone()",
+        if !tensor.is_leaf() {
+            return Err(PyRuntimeError::new_err(
+                "Only Tensors created explicitly by the user support the deepcopy protocol at the \
+                 moment; use tensor.detach().clone()",
             ));
         }
-        Ok(tensor.snapshot()?)
+        let mut copy = tensor.snapshot()?;
+        copy.set_requires_grad(tensor.requires_grad())?;
+        if let Some(gradient) = tensor.grad() {
+            copy.keep_grad(gradient.snapshot()?)?;
+        }
+        match slf.is_instance_of::<nn::Parameter>() {
+            true => Ok(nn::parameter(slf.py(), copy)?.into_any()),
+            false => Ok(Bound::new(slf.py(), copy)?.into_any()),
+        }
     }
 
     /// A copy for NumPy. Without this, NumPy would call `float` and lose the shape.
@@ -718,8 +825,9 @@ impl Tensor {
         }
         let array = py
             .import("numpy")?
-            .call_method1("array", (self.py_data(py)?, self.dtype().name()))?
-            .call_method1("reshape", (PyTuple::new(py, &self.shape)?,))?;
+            .call_method1("frombuffer", (self._bytes(py)?, self.dtype().name()))?
+            .call_method1("reshape", (PyTuple::new(py, &self.shape)?,))?
+            .call_method0("copy")?;
         match dtype {
             Some(dtype) => array.call_method1("astype", (dtype,)),
             None => Ok(array),
@@ -771,7 +879,7 @@ impl Tensor {
         self.numel()
     }
 
-    #[pyo3(name = "ndim")]
+    #[getter(ndim)]
     fn py_ndim(&self) -> usize {
         self.ndim()
     }
@@ -779,6 +887,225 @@ impl Tensor {
     #[pyo3(name = "__repr__")]
     fn py_repr(&self) -> String {
         self.__repr__()
+    }
+
+    /// The bytes of the values in row-major order.
+    fn _bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        fn bytes<'py, T: crate::Element, const N: usize>(
+            tensor: &Tensor,
+            py: Python<'py>,
+            convert: impl Fn(T) -> [u8; N],
+        ) -> PyResult<Bound<'py, PyBytes>> {
+            let storage = tensor.dense()?;
+            let values = storage.cpu_values::<T>().unwrap_or_default();
+            PyBytes::new_with(py, values.len() * N, |output| {
+                let output = output.as_chunks_mut::<N>().0.iter_mut();
+                output
+                    .zip(values)
+                    .for_each(|(to, &value)| *to = convert(value));
+                Ok(())
+            })
+        }
+        match self.dtype() {
+            DType::Bool => bytes::<bool, 1>(self, py, |value| [u8::from(value)]),
+            DType::Int64 => bytes(self, py, i64::to_ne_bytes),
+            DType::Float32 => bytes(self, py, f32::to_ne_bytes),
+            DType::Float64 => bytes(self, py, f64::to_ne_bytes),
+        }
+    }
+
+    /// The elements from `offset` on, `strides` apart, in the same memory.
+    fn _part(&self, offset: usize, shape: Vec<usize>, strides: Vec<usize>) -> PyResult<Self> {
+        let part = self.view_of(offset, shape, strides);
+        part.validate()?;
+        Ok(part)
+    }
+
+    /// The reverse of `_bytes`, for a part of the values that starts at `offset`. `strides` is
+    /// None for values next to each other.
+    #[staticmethod]
+    #[pyo3(signature = (bytes, dtype, offset, shape, strides, requires_grad = false))]
+    fn _from_bytes(
+        bytes: &[u8],
+        dtype: &str,
+        offset: usize,
+        shape: Vec<usize>,
+        strides: Option<Vec<usize>>,
+        requires_grad: bool,
+    ) -> PyResult<Self> {
+        fn values<T, const N: usize>(
+            bytes: &[u8],
+            convert: impl Fn([u8; N]) -> T,
+        ) -> Result<Vec<T>, TensorError> {
+            let (values, rest) = bytes.as_chunks::<N>();
+            if !rest.is_empty() {
+                return Err(TensorError("the data ends inside a number".into()));
+            }
+            let mut data = crate::backend::reserve(values.len())?;
+            data.extend(values.iter().map(|&value| convert(value)));
+            Ok(data)
+        }
+        let count = bytes.len() / byte_size(dtype.parse()?);
+        let len = vec![count];
+        let mut all = match dtype.parse()? {
+            DType::Bool => Self::from_vec(values(bytes, |[value]| value != 0)?, len),
+            DType::Int64 => Self::from_vec(values(bytes, i64::from_ne_bytes)?, len),
+            DType::Float32 => Self::from_vec(values(bytes, f32::from_ne_bytes)?, len),
+            DType::Float64 => Self::from_vec(values(bytes, f64::from_ne_bytes)?, len),
+        }?;
+        let strides = match strides {
+            Some(strides) if strides.len() == shape.len() => strides,
+            Some(_) => return Err(PyValueError::new_err("a stride is missing")),
+            None => crate::layout(&shape)?.1,
+        };
+        all = all.view_of(offset, shape, strides);
+        all.validate()?;
+        // Not a view, which would keep all the bytes in memory.
+        if !all.is_contiguous() || all.numel() != count {
+            all = all.snapshot()?;
+        }
+        if requires_grad {
+            all.set_requires_grad(true)?;
+        }
+        Ok(all)
+    }
+
+    /// Takes over the values, shape and dtype of `other`. Everything that refers to this tensor,
+    /// such as an optimizer, sees the change.
+    fn _become(slf: &Bound<'_, Self>, other: &Bound<'_, Self>) -> PyResult<()> {
+        let mut tensor = other.borrow().detach();
+        let mut target = slf.borrow_mut();
+        if !target.is_leaf() {
+            return Err(PyRuntimeError::new_err(
+                "only the data of a leaf can be replaced, not that of a result",
+            ));
+        }
+        let gradient = target.grad();
+        tensor.set_requires_grad(target.requires_grad())?;
+        if let Some(gradient) = gradient
+            && gradient.shape == tensor.shape
+        {
+            tensor.keep_grad(gradient.to(tensor.dtype())?)?;
+        }
+        *target = tensor;
+        Ok(())
+    }
+
+    /// The largest or smallest elements along `dim`, and their positions.
+    /// Takes over `other` with its graph. With `write`, this is an in-place operation with new
+    /// values; otherwise `other` is only another view of the same ones.
+    fn _replace(slf: &Bound<'_, Self>, other: &Bound<'_, Self>, write: bool) -> PyResult<()> {
+        let mut result = other.borrow().alias();
+        let this = slf.borrow();
+        let leaf = this.requires_grad() && this.is_leaf();
+        if write || leaf {
+            crate::autograd::check_replaceable(&this, None)?;
+        }
+        if leaf {
+            // Only without recording: it stays the same leaf, with its gradient.
+            result.node = this.node.clone();
+        }
+        drop(this);
+        *slf.try_borrow_mut()? = result;
+        Ok(())
+    }
+
+    /// Gradients for `inputs`, without changing those that the leaves collect.
+    #[pyo3(signature = (inputs, gradient, retain_graph))]
+    fn _gradients(
+        &self,
+        inputs: Vec<PyRef<'_, Self>>,
+        gradient: Option<PyRef<'_, Self>>,
+        retain_graph: bool,
+    ) -> PyResult<Vec<Option<Self>>> {
+        let inputs: Vec<&Self> = inputs.iter().map(|input| &**input).collect();
+        self.gradients(&inputs, gradient.as_deref(), retain_graph)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+
+    fn _extremum(
+        &self,
+        #[pyo3(from_py_with = int_dim)] dim: isize,
+        keepdim: bool,
+        largest: bool,
+    ) -> PyResult<(Self, Self)> {
+        Ok(match largest {
+            true => self.max_dim(dim, keepdim)?,
+            false => self.min_dim(dim, keepdim)?,
+        })
+    }
+
+    fn _sort(
+        &self,
+        #[pyo3(from_py_with = int_dim)] dim: isize,
+        descending: bool,
+    ) -> PyResult<(Self, Self)> {
+        Ok(self.sort(dim, descending)?)
+    }
+
+    /// The variance, or with `root` the standard deviation.
+    fn _variance(
+        &self,
+        dim: Option<&Bound<'_, PyAny>>,
+        correction: f64,
+        keepdim: bool,
+        root: bool,
+    ) -> PyResult<Self> {
+        let dims = dims(dim)?;
+        Ok(match root {
+            true => self.std_dims(&dims, correction, keepdim)?,
+            false => self.var_dims(&dims, correction, keepdim)?,
+        })
+    }
+
+    #[pyo3(name = "gather")]
+    fn py_gather(
+        &self,
+        #[pyo3(from_py_with = int_dim)] dim: isize,
+        index: PyRef<'_, Tensor>,
+    ) -> PyResult<Self> {
+        Ok(self.gather(dim, &index)?)
+    }
+
+    #[pyo3(name = "expand", signature = (*sizes))]
+    fn py_expand(&self, sizes: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        Ok(self.expand(&int_args(sizes)?)?)
+    }
+
+    #[pyo3(name = "repeat", signature = (*repeats))]
+    fn py_repeat(&self, repeats: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        Ok(self.repeat(&new_size(repeats)?)?)
+    }
+
+    #[pyo3(name = "pow")]
+    fn py_pow(&self, exponent: &Bound<'_, PyAny>) -> PyResult<Self> {
+        method(self, exponent, Self::pow, Self::pow_scalar)
+    }
+
+    fn __pow__(
+        &self,
+        exponent: &Bound<'_, PyAny>,
+        _modulo: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        operator(self, exponent, Self::pow, Self::pow_scalar)
+    }
+
+    fn __rpow__(&self, base: &Bound<'_, PyAny>, _modulo: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        operator(
+            self,
+            base,
+            |this: &Self, base: &Self| base.pow(this),
+            Self::rpow_scalar,
+        )
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let (py, tensor) = (slf.py(), slf.borrow());
+        let create = py.get_type::<Self>().getattr("_from_bytes")?;
+        let (dtype, shape) = (tensor.dtype().name(), tensor.shape.clone());
+        let grad = tensor.requires_grad();
+        let arguments = (tensor._bytes(py)?, dtype, 0, shape, py.None(), grad);
+        (create, arguments).into_bound_py_any(py)
     }
 
     #[pyo3(name = "neg")]
@@ -954,6 +1281,77 @@ impl Tensor {
     #[pyo3(name = "erf")]
     fn py_erf(&self) -> Result<Self, TensorError> {
         self.erf()
+    }
+
+    #[pyo3(name = "floor")]
+    fn py_floor(&self) -> Result<Self, TensorError> {
+        self.floor()
+    }
+
+    #[pyo3(name = "ceil")]
+    fn py_ceil(&self) -> Result<Self, TensorError> {
+        self.ceil()
+    }
+
+    #[pyo3(name = "round")]
+    fn py_round(&self) -> Result<Self, TensorError> {
+        self.round()
+    }
+
+    #[pyo3(name = "sin")]
+    fn py_sin(&self) -> Result<Self, TensorError> {
+        self.sin()
+    }
+
+    #[pyo3(name = "cos")]
+    fn py_cos(&self) -> Result<Self, TensorError> {
+        self.cos()
+    }
+
+    #[pyo3(name = "tan")]
+    fn py_tan(&self) -> Result<Self, TensorError> {
+        self.tan()
+    }
+
+    #[pyo3(name = "atan")]
+    fn py_atan(&self) -> Result<Self, TensorError> {
+        self.atan()
+    }
+
+    #[pyo3(name = "log1p")]
+    fn py_log1p(&self) -> Result<Self, TensorError> {
+        self.log1p()
+    }
+
+    #[pyo3(name = "expm1")]
+    fn py_expm1(&self) -> Result<Self, TensorError> {
+        self.expm1()
+    }
+
+    #[pyo3(name = "log2")]
+    fn py_log2(&self) -> Result<Self, TensorError> {
+        self.log2()
+    }
+
+    #[pyo3(name = "log10")]
+    fn py_log10(&self) -> Result<Self, TensorError> {
+        self.log10()
+    }
+
+    /// `kind` is "floor_divide", "remainder" or "fmod". `reversed` swaps the operands.
+    fn _divide(&self, other: &Bound<'_, PyAny>, kind: &str, reversed: bool) -> PyResult<Self> {
+        let function = match kind {
+            "floor_divide" => Self::floor_divide,
+            "remainder" => Self::remainder,
+            _ => Self::fmod,
+        };
+        let divide = |this: &Self, other: &Self| match reversed {
+            true => function(other, this),
+            false => function(this, other),
+        };
+        method(self, other, divide, |this: &Self, number: Scalar| {
+            divide(this, &this.scalar_operand(number)?)
+        })
     }
 
     #[pyo3(name = "sigmoid")]
@@ -1153,10 +1551,27 @@ impl Tensor {
         };
         let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
         let this = slf.borrow();
+        let float = crate::category(dtype) >= 2;
+        if float && crate::autograd::tracks(&[&this, &source]) {
+            crate::autograd::check_replaceable(&this, Some(&source))?;
+            let target = this
+                .resolve_index(&indices)
+                .map_err(|error| PyIndexError::new_err(error.to_string()))?;
+            let result = this.recorded_index(&indices, &target, &source)?;
+            drop((this, source, target));
+            *slf.try_borrow_mut()? = result;
+            return Ok(());
+        }
         let target = this
             .resolve_index(&indices)
             .map_err(|error| PyIndexError::new_err(error.to_string()))?;
-        Ok(this.assign(&target, &source)?)
+        // Whole numbers have no gradient, wherever they come from.
+        let assign = || this.assign(&target, &source);
+        Ok(if float {
+            assign()
+        } else {
+            crate::no_grad(assign)
+        }?)
     }
 
     fn __len__(&self) -> PyResult<usize> {
@@ -1393,13 +1808,17 @@ fn py_cross_entropy(
 #[pyfunction]
 #[pyo3(name = "manual_seed")]
 fn py_manual_seed(seed: &Bound<'_, PyInt>) -> PyResult<()> {
-    let seed = seed
-        .extract::<i128>()
+    let seed = seed_number(seed)?;
+    crate::manual_seed(seed);
+    Ok(())
+}
+
+fn seed_number(seed: &Bound<'_, PyInt>) -> PyResult<u64> {
+    seed.extract::<i128>()
         .ok()
         .filter(|&seed| seed >= i64::MIN.into() && seed <= u64::MAX.into())
-        .ok_or_else(|| PyValueError::new_err("the seed must fit in 64 bits"))?;
-    crate::manual_seed(seed as u64);
-    Ok(())
+        .map(|seed| seed as u64)
+        .ok_or_else(|| PyValueError::new_err("the seed must fit in 64 bits"))
 }
 
 /// How many threads one operation may use. This never changes a result.
@@ -1529,6 +1948,70 @@ fn py_randint(
     Ok(Tensor::randint(low as i64, high as i64, size)?)
 }
 
+/// Random numbers of its own, separate from those of `manual_seed`.
+#[pyclass(name = "Generator", module = "rustorch")]
+struct PyGenerator {
+    generator: crate::random::OwnGenerator,
+    seed: u64,
+}
+
+#[pymethods]
+impl PyGenerator {
+    #[new]
+    #[pyo3(signature = (device = None))]
+    fn new(device: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        if let Some(device) = device {
+            device
+                .py()
+                .import("rustorch._tensors")?
+                .call_method1("device", (device,))?;
+        }
+        let seed = 67_280_421_310_721; // PyTorch's default.
+        Ok(Self {
+            generator: Arc::new(Mutex::new(crate::random::Generator::new(seed))),
+            seed,
+        })
+    }
+
+    fn manual_seed<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        seed: &Bound<'_, PyInt>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.seed = seed_number(seed)?;
+        let fresh = crate::random::Generator::new(slf.seed);
+        *slf.generator.lock().unwrap_or_else(PoisonError::into_inner) = fresh;
+        Ok(slf)
+    }
+
+    fn initial_seed(&self) -> u64 {
+        self.seed
+    }
+}
+
+/// The numbers from 0 to `len` - 1 in random order.
+#[pyfunction]
+fn _randperm(len: usize) -> Result<Tensor, TensorError> {
+    Tensor::randperm(len)
+}
+
+/// Draws the random numbers of this thread from `generator`; None for those of `manual_seed`.
+#[pyfunction]
+fn _use_generator(generator: Option<PyRef<'_, PyGenerator>>) {
+    crate::random::use_generator(generator.map(|generator| Arc::clone(&generator.generator)));
+}
+
+/// A seed for another generator.
+#[pyfunction]
+fn _random_seed() -> u64 {
+    crate::random::random_seed()
+}
+
+/// Switches the recording of operations on or off, and returns what it was.
+#[pyfunction]
+fn _set_grad_enabled(enabled: bool) -> bool {
+    crate::autograd::set_grad_enabled(enabled)
+}
+
 #[pyfunction]
 #[pyo3(name = "multinomial", signature = (input, num_samples, replacement = false))]
 fn py_multinomial(
@@ -1584,10 +2067,37 @@ impl PyOptimizer {
         Ok(self.optimizer.step(&parameters)?)
     }
 
-    fn zero_grad(&self, py: Python<'_>) {
-        for parameter in &self.parameters {
-            parameter.borrow(py).clear_grad();
+    fn _state<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let state = |tensors: NamedTensors| {
+            let result = PyDict::new(py);
+            for (name, tensor) in tensors {
+                result.set_item(name, Bound::new(py, tensor)?)?;
+            }
+            Ok(result)
+        };
+        self.optimizer.state()?.into_iter().map(state).collect()
+    }
+
+    fn _set_state(&mut self, state: Vec<Bound<'_, PyDict>>) -> PyResult<()> {
+        let mut states = Vec::with_capacity(state.len());
+        for (state, parameter) in state.into_iter().zip(&self.parameters) {
+            let mut tensors = NamedTensors::new();
+            for (name, tensor) in state {
+                // The averages follow the dtype of the parameter, like in PyTorch.
+                let name: String = name.extract()?;
+                let tensor: PyRef<'_, Tensor> = tensor.extract()?;
+                let dtype = parameter.borrow(tensor.py()).dtype();
+                let same = name == "step";
+                let tensor = if same {
+                    tensor.detach()
+                } else {
+                    tensor.detach().to(dtype)?
+                };
+                tensors.push((name, tensor));
+            }
+            states.push(tensors);
         }
+        Ok(self.optimizer.set_state(states)?)
     }
 }
 
@@ -1779,7 +2289,10 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     functional.add_function(wrap_pyfunction!(py_cross_entropy, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_linear, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_conv2d, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_batch_norm, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_max_pool2d, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_avg_pool2d, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_adaptive_avg_pool2d, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_embedding, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_gelu, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_dropout, &functional)?)?;
@@ -1787,21 +2300,8 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let nn = PyModule::new(py, "rustorch.nn")?;
     nn.add_class::<nn::Parameter>()?;
     nn.add_class::<nn::Module>()?;
-    nn.add_class::<nn::PyLinear>()?;
-    nn.add_class::<nn::PyConv2d>()?;
-    nn.add_class::<nn::MaxPool2d>()?;
-    nn.add_class::<nn::Flatten>()?;
-    nn.add_class::<nn::PyEmbedding>()?;
-    nn.add_class::<nn::PyLayerNorm>()?;
-    nn.add_class::<nn::Gelu>()?;
     nn.add_class::<nn::Sequential>()?;
     nn.add_class::<nn::ModuleList>()?;
-    nn.add_class::<nn::Dropout>()?;
-    nn.add_class::<nn::ReLU>()?;
-    nn.add_class::<nn::Sigmoid>()?;
-    nn.add_class::<nn::Tanh>()?;
-    nn.add_class::<nn::Softmax>()?;
-    nn.add_class::<nn::LogSoftmax>()?;
     nn.add("functional", &functional)?;
     module.add("nn", &nn)?;
     let optim = PyModule::new(py, "rustorch.optim")?;
@@ -1822,40 +2322,10 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     modules.set_item("rustorch.optim", optim)
 }
 
-thread_local! {
-    /// The settings to restore, one for every `no_grad` block this thread is in.
-    static NO_GRAD_BLOCKS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
-}
-
-/// `with rustorch.no_grad():` stops recording operations for `backward` in this thread.
-#[pyclass(name = "no_grad", module = "rustorch")]
-struct NoGrad;
-
-#[pymethods]
-impl NoGrad {
-    #[new]
-    fn new() -> Self {
-        Self
-    }
-
-    fn __enter__(&self) {
-        let previous = crate::autograd::set_grad_enabled(false);
-        NO_GRAD_BLOCKS.with_borrow_mut(|blocks| blocks.push(previous));
-    }
-
-    #[pyo3(signature = (*_error))]
-    fn __exit__(&self, _error: &Bound<'_, PyTuple>) {
-        if let Some(previous) = NO_GRAD_BLOCKS.with_borrow_mut(Vec::pop) {
-            crate::autograd::set_grad_enabled(previous);
-        }
-    }
-}
-
 // Not verified without the GIL yet, so free-threaded Python keeps it enabled.
 #[pymodule(gil_used = true)]
 fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Tensor>()?;
-    module.add_class::<NoGrad>()?;
     module.add_function(wrap_pyfunction!(py_where, module)?)?;
     module.add_function(wrap_pyfunction!(py_cat, module)?)?;
     module.add_function(wrap_pyfunction!(py_stack, module)?)?;
@@ -1873,5 +2343,36 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_multinomial, module)?)?;
     module.add_function(wrap_pyfunction!(py_argmax, module)?)?;
     module.add_function(wrap_pyfunction!(py_argmin, module)?)?;
-    add_submodules(module)
+    module.add_function(wrap_pyfunction!(_randperm, module)?)?;
+    module.add_function(wrap_pyfunction!(_use_generator, module)?)?;
+    module.add_function(wrap_pyfunction!(_set_grad_enabled, module)?)?;
+    module.add_function(wrap_pyfunction!(_random_seed, module)?)?;
+    add_submodules(module)?;
+    module.add_class::<PyGenerator>()?;
+    module.add_function(wrap_pyfunction!(nn::_size_pair, module)?)?;
+    module.add_function(wrap_pyfunction!(nn::_random_parameters, module)?)?;
+    // Names that only combine the ones above. They import the module that is being made.
+    let py = module.py();
+    let modules = py.import("sys")?.getattr("modules")?;
+    modules.set_item("rustorch._native", module)?;
+    let mut install = None;
+    for (name, code) in [
+        ("tensors", include_str!("python/tensors.py")),
+        ("operations", include_str!("python/operations.py")),
+        ("layers", include_str!("python/layers.py")),
+        ("blocks", include_str!("python/blocks.py")),
+        ("sequences", include_str!("python/sequences.py")),
+        ("optim", include_str!("python/optim.py")),
+        ("data", include_str!("python/data.py")),
+        ("files", include_str!("python/files.py")),
+        ("everyday", include_str!("python/everyday.py")),
+    ] {
+        let (file, name) = (format!("rustorch/_{name}.py"), format!("rustorch._{name}"));
+        let [code, file, name] = [code.into(), file, name].map(CString::new);
+        install = Some(PyModule::from_code(py, &code?, &file?, &name?)?);
+    }
+    if let Some(everyday) = install {
+        everyday.call_method0("install")?;
+    }
+    Ok(())
 }

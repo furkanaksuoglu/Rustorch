@@ -1,9 +1,40 @@
 //! Two-dimensional convolution and pooling.
 
 use crate::autograd::Rule;
-use crate::backend::Windows;
+use crate::backend::{Region, Regions, Windows, reserve};
 use crate::nn::random_parameters;
 use crate::{DType, Tensor, TensorError, layout};
+
+/// The zeros around the image in a convolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Padding {
+    /// Above and below, and to the left and to the right.
+    Zeros([usize; 2]),
+    /// As many as the result needs to have the size of the image.
+    Same,
+}
+
+/// How the filters of a convolution move. The pairs are for the height and the width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvOptions {
+    pub stride: [usize; 2],
+    pub padding: Padding,
+    /// How far apart the pixels under a filter are.
+    pub dilation: [usize; 2],
+    /// Cuts the channels into this many parts, each with its own filters.
+    pub groups: usize,
+}
+
+impl Default for ConvOptions {
+    fn default() -> Self {
+        Self {
+            stride: [1; 2],
+            padding: Padding::Zeros([0; 2]),
+            dilation: [1; 2],
+            groups: 1,
+        }
+    }
+}
 
 /// Slide the filters `weight`, of shape (out channels, in channels, height, width), over images
 /// of shape (batch, channels, height, width) or (channels, height, width). `stride` and
@@ -15,6 +46,27 @@ pub fn conv2d(
     stride: [usize; 2],
     padding: [usize; 2],
 ) -> Result<Tensor, TensorError> {
+    let options = ConvOptions {
+        stride,
+        padding: Padding::Zeros(padding),
+        ..ConvOptions::default()
+    };
+    conv2d_with(input, weight, bias, options)
+}
+
+/// `conv2d` with all options. The filters have only the input channels of their own group.
+pub fn conv2d_with(
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    options: ConvOptions,
+) -> Result<Tensor, TensorError> {
+    let ConvOptions {
+        stride,
+        padding,
+        dilation,
+        groups,
+    } = options;
     let error = |message: String| Err(TensorError(message));
     let &[filters, channels, kernel_height, kernel_width] = &weight.shape[..] else {
         return error(format!(
@@ -36,9 +88,25 @@ pub fn conv2d(
     if stride.contains(&0) {
         return error("non-positive stride is not supported".into());
     }
+    if dilation.contains(&0) {
+        return error("dilation should be greater than zero".into());
+    }
+    if groups == 0 {
+        return error("non-positive groups is not supported".into());
+    }
+    if padding == Padding::Same && stride != [1; 2] {
+        return error("padding='same' is not supported for strided convolutions".into());
+    }
     if filters == 0 {
         return error(format!(
             "expected weight to be at least 1 at dimension 0, but got weight of size {:?} instead",
+            weight.shape
+        ));
+    }
+    if filters % groups != 0 {
+        return error(format!(
+            "Given groups={groups}, expected weight to be divisible by {groups} at dimension 0, \
+             but got weight of size {:?} instead",
             weight.shape
         ));
     }
@@ -48,10 +116,11 @@ pub fn conv2d(
              kernel_width: {kernel_width}"
         ));
     }
-    if image[0] != channels {
+    let expected = channels.saturating_mul(groups);
+    if image[0] != expected {
         return error(format!(
-            "Given weight of size {:?}, expected input{:?} to have {channels} channels, but got \
-             {} channels instead",
+            "Given groups={groups}, weight of size {:?}, expected input{:?} to have {expected} \
+             channels, but got {} channels instead",
             weight.shape, input.shape, image[0]
         ));
     }
@@ -78,21 +147,46 @@ pub fn conv2d(
         }
     }
     let kernel = [kernel_height, kernel_width];
-    let output = positions([image[1], image[2]], kernel, stride, padding)?;
+    // From the first to the last pixel under the filter.
+    let mut span = [0; 2];
+    for axis in 0..2 {
+        span[axis] = (kernel[axis] - 1)
+            .checked_mul(dilation[axis])
+            .and_then(|span| span.checked_add(1))
+            .ok_or_else(|| TensorError("the dilation is too large".into()))?;
+    }
+    let (padding, output) = match padding {
+        Padding::Zeros(zeros) => (zeros, positions([image[1], image[2]], span, stride, zeros)?),
+        // An odd number of zeros has one more below and to the right.
+        Padding::Same => (span.map(|span| (span - 1) / 2), [image[1], image[2]]),
+    };
     let windows = Windows {
         batch: batch.unwrap_or(1),
         image,
         kernel,
         stride,
+        dilation,
         padding,
         output,
     };
+    let images = windows.batch;
     // A convolution is a linear layer that sees one patch of the image at a time.
-    let weight = weight.reshape(&[
-        filters as isize,
-        (channels * kernel[0] * kernel[1]) as isize,
-    ])?;
-    let mut result = weight.matmul(&patches(input, windows)?)?;
+    let mut patches = patches(input, windows)?;
+    // `patches` has checked that these do not overflow.
+    let positions = output[0] * output[1];
+    let patch = channels * kernel[0] * kernel[1];
+    let mut result = if groups == 1 {
+        weight
+            .reshape(&[filters as isize, patch as isize])?
+            .matmul(&patches)?
+    } else {
+        // The patches of a group are next to each other.
+        let sizes = [images, groups, patch, positions].map(|size| size as isize);
+        patches = patches.reshape(&sizes)?;
+        let sizes = [groups, filters / groups, patch].map(|size| size as isize);
+        let result = weight.reshape(&sizes)?.matmul(&patches)?;
+        result.reshape(&[images, filters, positions].map(|size| size as isize))?
+    };
     if let Some(bias) = bias {
         result = result.plus(&bias.unsqueeze(1)?)?;
     }
@@ -176,6 +270,7 @@ pub fn max_pool2d(
         image: [1, height, width],
         kernel,
         stride,
+        dilation: [1; 2],
         padding,
         output,
     })?;
@@ -187,6 +282,121 @@ pub fn max_pool2d(
         strides,
     }
     .recorded(&[input], |_| Ok(Rule::elements(offsets)))
+}
+
+/// The average of the numbers under a window of the size `kernel` at each of its positions, for
+/// images of shape (batch, channels, height, width) or (channels, height, width). Every channel
+/// is on its own. `padding` is the empty space around the image, at most half of the window. Its
+/// zeros count for the average, unless `count_include_pad` is false.
+pub fn avg_pool2d(
+    input: &Tensor,
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+    count_include_pad: bool,
+) -> Result<Tensor, TensorError> {
+    let error = |message: String| Err(TensorError(message));
+    if stride.contains(&0) {
+        return error("stride should not be zero".into());
+    }
+    if kernel.contains(&0) {
+        return error(format!(
+            "kernel size should be greater than zero, but got {kernel:?}"
+        ));
+    }
+    if (0..2).any(|axis| padding[axis] > kernel[axis] / 2) {
+        return error(format!(
+            "pad should be at most half of effective kernel size, but got pad={padding:?} and \
+             kernel_size={kernel:?}"
+        ));
+    }
+    let image = image_size("avg_pool2d", input)?;
+    let output = positions(image, kernel, stride, padding)?;
+    let regions = |axis: usize| {
+        (0..output[axis]).map(move |position| {
+            let start = position * stride[axis];
+            let from = start.saturating_sub(padding[axis]);
+            let to = (start + kernel[axis] - padding[axis]).min(image[axis]);
+            let size = if count_include_pad {
+                kernel[axis]
+            } else {
+                to - from
+            };
+            Region { from, to, size }
+        })
+    };
+    average(input, image, regions(0).collect(), regions(1).collect())
+}
+
+/// Averages that cut each image into `output` rows and columns of almost equal size. None keeps
+/// the size of the image.
+pub fn adaptive_avg_pool2d(
+    input: &Tensor,
+    output: [Option<usize>; 2],
+) -> Result<Tensor, TensorError> {
+    let image = image_size("adaptive_avg_pool2d", input)?;
+    let counts = [0, 1].map(|axis| output[axis].unwrap_or(image[axis]));
+    // Fails for sizes that no memory can hold, before anything is written.
+    let outer = &input.shape[..input.ndim() - 2];
+    reserve::<f64>(layout(&[outer, &counts].concat())?.0)?;
+    let regions = |axis: usize| {
+        let (size, count) = (image[axis], counts[axis]);
+        // Checks that the products below do not overflow.
+        layout(&[size, count])?;
+        let mut regions = reserve(count)?;
+        regions.extend((0..count).map(|index| {
+            let (from, to) = (index * size / count, ((index + 1) * size).div_ceil(count));
+            Region {
+                from,
+                to,
+                size: to - from,
+            }
+        }));
+        Ok(regions)
+    };
+    average(input, image, regions(0)?, regions(1)?)
+}
+
+/// The height and the width of the images in `input`.
+fn image_size(name: &str, input: &Tensor) -> Result<[usize; 2], TensorError> {
+    input.require_float(name)?;
+    match input.shape[..] {
+        // Only the batch may be empty.
+        [_, channels, height, width] | [channels, height, width]
+            if channels > 0 && height > 0 && width > 0 =>
+        {
+            Ok([height, width])
+        }
+        _ => Err(TensorError(format!(
+            "{name}: Expected 3D or 4D (batch mode) tensor with optional 0 dim batch size for \
+             input, but got:{:?}",
+            input.shape
+        ))),
+    }
+}
+
+fn average(
+    input: &Tensor,
+    image: [usize; 2],
+    rows: Vec<Region>,
+    columns: Vec<Region>,
+) -> Result<Tensor, TensorError> {
+    let outer = &input.shape[..input.ndim() - 2];
+    let shape = [outer, &[rows.len(), columns.len()]].concat();
+    let (_, strides) = layout(&shape)?;
+    let regions = Regions {
+        image,
+        rows,
+        columns,
+    };
+    Tensor {
+        storage: input.dense()?.average_regions(&regions)?.into(),
+        offset: 0,
+        node: None,
+        shape,
+        strides,
+    }
+    .recorded(&[input], |_| Ok(Rule::Averages(regions)))
 }
 
 /// The elements under the filter at each of its positions: a tensor of shape (batch, elements of
@@ -223,8 +433,7 @@ pub struct Conv2d {
     pub weight: Tensor,
     /// Shape (out channels).
     pub bias: Option<Tensor>,
-    pub stride: [usize; 2],
-    pub padding: [usize; 2],
+    pub options: ConvOptions,
 }
 
 impl Conv2d {
@@ -238,24 +447,50 @@ impl Conv2d {
         bias: bool,
         dtype: DType,
     ) -> Result<Self, TensorError> {
-        let shape = vec![out_channels, in_channels, kernel_size[0], kernel_size[1]];
+        let options = ConvOptions {
+            stride,
+            padding: Padding::Zeros(padding),
+            ..ConvOptions::default()
+        };
+        Self::with_options(in_channels, out_channels, kernel_size, options, bias, dtype)
+    }
+
+    pub fn with_options(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: [usize; 2],
+        options: ConvOptions,
+        bias: bool,
+        dtype: DType,
+    ) -> Result<Self, TensorError> {
+        let groups = options.groups;
+        if groups == 0 {
+            return Err(TensorError("groups must be a positive integer".into()));
+        }
+        for (name, channels) in [("in", in_channels), ("out", out_channels)] {
+            if channels % groups != 0 {
+                return Err(TensorError(format!(
+                    "{name}_channels must be divisible by groups"
+                )));
+            }
+        }
+        if options.padding == Padding::Same && options.stride != [1; 2] {
+            return Err(TensorError(
+                "padding='same' is not supported for strided convolutions".into(),
+            ));
+        }
+        let [height, width] = kernel_size;
+        let shape = vec![out_channels, in_channels / groups, height, width];
         let (weight, bias) = random_parameters(shape, bias, dtype)?;
         Ok(Self {
             weight,
             bias,
-            stride,
-            padding,
+            options,
         })
     }
 
     pub fn forward(&self, input: &Tensor) -> Result<Tensor, TensorError> {
-        conv2d(
-            input,
-            &self.weight,
-            self.bias.as_ref(),
-            self.stride,
-            self.padding,
-        )
+        conv2d_with(input, &self.weight, self.bias.as_ref(), self.options)
     }
 
     /// The tensors to pass to an optimizer.

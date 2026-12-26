@@ -440,8 +440,9 @@ def test_relu_arguments():
         assert lib.nn.ReLU(False).inplace is False
         with pytest.raises(TypeError):
             lib.nn.Tanh(1)
-    with pytest.raises(NotImplementedError, match="inplace"):
-        rustorch.nn.ReLU(inplace=True)
+        layer = lib.nn.ReLU(inplace=True)
+        assert layer.inplace is True and repr(layer) == "ReLU(inplace=True)"
+        assert layer(lib.tensor([-1.0, 2.0])).tolist() == [0.0, 2.0]
 
 
 def layers(lib):

@@ -654,28 +654,32 @@ const SIDE_BY_SIDE: usize = 32;
 /// The largest or smallest of `values`, which must not be empty. `exact` also handles NaN and
 /// the sign of zero; it is only needed if one of them could be the result.
 fn extremum<T: Arith>(values: &[T], better: impl Fn(T, T) -> bool, exact: impl Fn(T, T) -> T) -> T {
-    let (mut best, mut nan) = ([values[0]; SIDE_BY_SIDE], [T::ZERO; SIDE_BY_SIDE]);
-    let (chunks, rest) = values.as_chunks::<SIDE_BY_SIDE>();
-    let mut visit = |chunk: &[T]| {
+    // Fewer than for sums, because most rows are short and the last step joins these.
+    const LEN: usize = SIDE_BY_SIDE / 2;
+    let exactly = || values[1..].iter().fold(values[0], |a, &b| exact(a, b));
+    let (Some(first), Some(last)) = (values.first_chunk::<LEN>(), values.last_chunk::<LEN>())
+    else {
+        return exactly();
+    };
+    let (mut best, mut nan) = (*first, [0u32; LEN]);
+    // The last chunk may overlap the one before it, which does no harm here.
+    for chunk in values.as_chunks::<LEN>().0.iter().chain([last]) {
         for ((best, nan), &x) in best.iter_mut().zip(&mut nan).zip(chunk) {
             *best = if better(x, *best) { x } else { *best };
-            *nan = if is_nan(&x) { x } else { *nan };
+            *nan |= u32::from(is_nan(&x));
         }
-    };
-    chunks.iter().for_each(|chunk| visit(chunk));
-    visit(rest);
+    }
     let result = fold_halves(best, |a, b| if better(b, a) { b } else { a });
-    let nan = fold_halves(nan, |a, b| if is_nan(&a) { a } else { b });
-    if result == T::ZERO || is_nan(&result) || is_nan(&nan) {
-        return values[1..].iter().fold(values[0], |a, &b| exact(a, b));
+    if result == T::ZERO || nan.iter().fold(0, |a, b| a | b) != 0 {
+        return exactly();
     }
     result
 }
 
-/// Join the results of `SIDE_BY_SIDE` calculations: the second half into the first, and again.
+/// Join the results of `LEN` calculations, a power of two: the second half into the first, and again.
 #[inline(always)]
-fn fold_halves<T: Copy>(mut parts: [T; SIDE_BY_SIDE], join: impl Fn(T, T) -> T) -> T {
-    let mut half = SIDE_BY_SIDE / 2;
+fn fold_halves<T: Copy, const LEN: usize>(mut parts: [T; LEN], join: impl Fn(T, T) -> T) -> T {
+    let mut half = LEN / 2;
     while half > 0 {
         for index in 0..half {
             parts[index] = join(parts[index], parts[index + half]);
@@ -1266,7 +1270,7 @@ fn broadcast_map<T: Copy, U>(
     left: &[T],
     right: &[T],
     layout: &BroadcastLayout<'_>,
-    function: impl Fn(T, T) -> U,
+    function: impl Fn(T, T) -> U + Copy,
 ) -> Result<Vec<U>, TensorError> {
     let mut data = reserve(layout.len)?;
     let strides = [layout.left_strides, layout.right_strides];
@@ -1279,11 +1283,11 @@ fn broadcast_map<T: Copy, U>(
         ),
         [1, 0] => {
             let y = right[r];
-            data.extend(left[l..l + len].iter().map(|&x| function(x, y)));
+            data.extend(left[l..l + len].iter().map(move |&x| function(x, y)));
         }
         [0, 1] => {
             let x = left[l];
-            data.extend(right[r..r + len].iter().map(|&y| function(x, y)));
+            data.extend(right[r..r + len].iter().map(move |&y| function(x, y)));
         }
         [a, b] => data.extend((0..len).map(|i| function(left[l + i * a], right[r + i * b]))),
     });
@@ -1351,7 +1355,7 @@ fn compare_values<T: Arith>(
         left: &[T],
         right: &[T],
         layout: Option<&BroadcastLayout<'_>>,
-        compare: impl Fn(T, T) -> bool,
+        compare: impl Fn(T, T) -> bool + Copy,
     ) -> Result<Vec<bool>, TensorError> {
         if let Some(layout) = layout {
             return broadcast_map(left, right, layout, compare);
@@ -1520,7 +1524,7 @@ impl Storage {
             for_each_run(shape, [strides], |[offset], [step], len| {
                 let from = start + offset;
                 match step {
-                    0 => output.resize(output.len() + len, input[from]),
+                    0 => output.extend(std::iter::repeat_n(input[from], len)),
                     1 => output.extend_from_slice(&input[from..from + len]),
                     _ => output.extend((0..len).map(|index| input[from + index * step])),
                 }
@@ -1737,8 +1741,7 @@ impl Storage {
             inner: usize,
             log: bool,
         ) -> Result<Vec<T>, TensorError> {
-            let mut output = reserve(input.len())?;
-            output.resize(input.len(), T::ZERO);
+            let mut output = reserve_zeroed(input.len())?;
             let block = len * inner;
             if block == 0 {
                 return Ok(output);

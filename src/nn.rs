@@ -153,7 +153,7 @@ pub fn layer_norm(
         output = output.mul(weight)?;
     }
     if let Some(bias) = bias {
-        output = output.add(bias)?;
+        output = output.plus(bias)?;
     }
     Ok(output)
 }

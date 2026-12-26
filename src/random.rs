@@ -1,7 +1,7 @@
 //! Random tensors that match PyTorch's CPU generator for the same seed.
 
 use crate::backend::reserve;
-use crate::{DType, Tensor, TensorError, layout};
+use crate::{DType, Element, Tensor, TensorError, layout};
 use std::f64::consts::PI;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -11,6 +11,8 @@ const N: usize = 624;
 /// The 32-bit Mersenne Twister (MT19937), which PyTorch uses on the CPU.
 struct Generator {
     state: [u32; N],
+    /// The numbers made from `state`, of which `next` is the first one not used yet.
+    ready: [u32; N],
     next: usize,
     /// `normal` makes two samples at a time and keeps the second for the next call.
     spare_normal: Option<f64>,
@@ -28,6 +30,7 @@ impl Generator {
         }
         Self {
             state,
+            ready: [0; N],
             next: N,
             spare_normal: None,
         }
@@ -35,19 +38,39 @@ impl Generator {
 
     fn next_u32(&mut self) -> u32 {
         if self.next == N {
-            for i in 0..N {
-                let bits = (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % N] & 0x7fff_ffff);
-                let twist = if bits & 1 == 1 { 0x9908_b0df } else { 0 };
-                self.state[i] = self.state[(i + 397) % N] ^ (bits >> 1) ^ twist;
-            }
-            self.next = 0;
+            self.refill();
         }
-        let mut bits = self.state[self.next];
         self.next += 1;
-        bits ^= bits >> 11;
-        bits ^= (bits << 7) & 0x9d2c_5680;
-        bits ^= (bits << 15) & 0xefc6_0000;
-        bits ^ (bits >> 18)
+        self.ready[self.next - 1]
+    }
+
+    /// Calculate the next N numbers. The loops have no branches and no wrap-around, so that the
+    /// compiler uses vector instructions.
+    fn refill(&mut self) {
+        const M: usize = 397;
+        let twist = |high: u32, low: u32| {
+            let bits = (high & 0x8000_0000) | (low & 0x7fff_ffff);
+            (bits >> 1) ^ ((bits & 1).wrapping_neg() & 0x9908_b0df)
+        };
+        let state = &mut self.state;
+        for i in 0..N - M {
+            state[i] = state[i + M] ^ twist(state[i], state[i + 1]);
+        }
+        // These use numbers from the first loop, in two parts that do not read what they write.
+        for i in N - M..2 * (N - M) {
+            state[i] = state[i + M - N] ^ twist(state[i], state[i + 1]);
+        }
+        for i in 2 * (N - M)..N - 1 {
+            state[i] = state[i + M - N] ^ twist(state[i], state[i + 1]);
+        }
+        state[N - 1] = state[M - 1] ^ twist(state[N - 1], state[0]);
+        for (ready, &bits) in self.ready.iter_mut().zip(&self.state) {
+            let bits = bits ^ (bits >> 11);
+            let bits = bits ^ ((bits << 7) & 0x9d2c_5680);
+            let bits = bits ^ ((bits << 15) & 0xefc6_0000);
+            *ready = bits ^ (bits >> 18);
+        }
+        self.next = 0;
     }
 
     /// Uniform in [0, 1), with the 24 bits that a float32 holds exactly.
@@ -317,18 +340,24 @@ impl Tensor {
         if p == 1.0 {
             return self.mul_scalar(0.0);
         }
-        let mut mask = reserve(self.numel())?;
-        with_generator(|generator| {
-            let factor = 1.0 / (1.0 - p);
-            mask.extend((0..self.numel()).map(|_| {
-                if generator.uniform_f64() < 1.0 - p {
-                    factor
-                } else {
-                    0.0
-                }
-            }));
-        });
-        let mask = Self::from_vec(mask, self.shape.clone())?.to(self.dtype())?;
+        fn mask<T: Element>(
+            shape: &[usize],
+            p: f64,
+            [zero, factor]: [T; 2],
+        ) -> Result<Tensor, TensorError> {
+            let len = shape.iter().product();
+            let mut mask = reserve(len)?;
+            with_generator(|generator| {
+                let mut keep = || generator.uniform_f64() < 1.0 - p;
+                mask.extend((0..len).map(|_| [zero, factor][usize::from(keep())]));
+            });
+            Tensor::from_vec(mask, shape.to_vec())
+        }
+        let factor = 1.0 / (1.0 - p);
+        let mask = match self.dtype() {
+            DType::Float32 => mask(&self.shape, p, [0.0, factor as f32])?,
+            _ => mask(&self.shape, p, [0.0, factor])?,
+        };
         self.mul(&mask)
     }
 

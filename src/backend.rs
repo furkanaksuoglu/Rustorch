@@ -784,6 +784,56 @@ fn matmul_values<T: Arith>(
     Ok(output)
 }
 
+/// The positions of a filter that slides over images of the shape (channels, height, width).
+/// The other pairs are for the height and the width.
+pub(crate) struct Windows {
+    pub batch: usize,
+    pub image: [usize; 3],
+    pub kernel: [usize; 2],
+    pub stride: [usize; 2],
+    /// Zeros on each side of the image.
+    pub padding: [usize; 2],
+    /// The number of positions.
+    pub output: [usize; 2],
+}
+
+impl Windows {
+    /// Call `visit(image offset, patch offset, len)` for each part of a filter row that lies on
+    /// the image. Patches are stored one after the other, each as (channels, height, width).
+    fn for_each_row(&self, mut visit: impl FnMut(usize, usize, usize)) {
+        let [channels, height, width] = self.image;
+        if channels == 0 {
+            return;
+        }
+        let mut patch = 0;
+        for image in 0..self.batch {
+            for top in (0..self.output[0]).map(|index| index * self.stride[0]) {
+                for left in (0..self.output[1]).map(|index| index * self.stride[1]) {
+                    // Counted from the edge of the padding, as `top` and `left` are.
+                    let start = left.max(self.padding[1]);
+                    let end = (left + self.kernel[1]).min(self.padding[1] + width);
+                    for channel in 0..channels {
+                        let channel = (image * channels + channel) * height * width;
+                        for row in top..top + self.kernel[0] {
+                            let on_image =
+                                (self.padding[0]..self.padding[0] + height).contains(&row);
+                            if on_image && start < end {
+                                let row = channel + (row - self.padding[0]) * width;
+                                visit(
+                                    row + start - self.padding[1],
+                                    patch + start - left,
+                                    end - start,
+                                );
+                            }
+                            patch += self.kernel[1];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Map a storage to a new storage of the same dtype with a generic kernel.
 macro_rules! keep_dtype {
     ($storage:expr, $values:ident => $body:expr) => {
@@ -1200,6 +1250,34 @@ impl Storage {
             _ => return Err(TensorError("Assigned values must share a dtype".into())),
         }
         Ok(())
+    }
+
+    /// The patches of the images at all positions of `windows`, with zeros for the padding.
+    pub fn take_windows(&self, windows: &Windows) -> Result<Self, TensorError> {
+        let [channels, ..] = windows.image;
+        let sizes = [&windows.output[..], &windows.kernel].concat();
+        let len = windows.batch * channels * sizes.iter().product::<usize>();
+        Ok(keep_dtype!(self, input => {
+            let mut patches = reserve_zeroed(len)?;
+            windows.for_each_row(|from, to, len| {
+                patches[to..to + len].copy_from_slice(&input[from..from + len]);
+            });
+            patches
+        }))
+    }
+
+    /// The reverse of `take_windows`: images in which every pixel is the sum of its copies.
+    pub fn add_windows(&self, windows: &Windows) -> Result<Self, TensorError> {
+        let len = windows.batch * windows.image.iter().product::<usize>();
+        Ok(keep_dtype!(self, patches => {
+            let mut images = reserve_zeroed(len)?;
+            windows.for_each_row(|to, from, len| {
+                for (sum, &value) in images[to..to + len].iter_mut().zip(&patches[from..from + len]) {
+                    *sum = Arith::add(*sum, value);
+                }
+            });
+            images
+        }))
     }
 
     /// Add each of `values` to the element at its offset, which may repeat.

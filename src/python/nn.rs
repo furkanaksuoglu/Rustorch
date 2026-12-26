@@ -1,7 +1,7 @@
 //! `rustorch.nn`: `Parameter`, `Module`, `Sequential`, `ModuleList` and the layers.
 
-use super::{new_size, type_name};
-use crate::{Embedding, LayerNorm, Linear, Tensor};
+use super::{int_args, new_size, type_name};
+use crate::{Conv2d, Embedding, LayerNorm, Linear, Tensor};
 use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyNotImplementedError, PyRecursionError,
     PyRuntimeError, PyTypeError, PyValueError,
@@ -576,6 +576,113 @@ impl PyLinear {
     }
 }
 
+#[pyclass(name = "Conv2d", module = "rustorch.nn", extends = Module)]
+pub(super) struct PyConv2d {
+    #[pyo3(get)]
+    in_channels: usize,
+    #[pyo3(get)]
+    out_channels: usize,
+    #[pyo3(get)]
+    kernel_size: (usize, usize),
+    #[pyo3(get)]
+    stride: (usize, usize),
+    #[pyo3(get)]
+    padding: (usize, usize),
+}
+
+#[pymethods]
+impl PyConv2d {
+    /// `kernel_size`, `stride` and `padding` are an int, or two for the height and the width.
+    #[new]
+    #[pyo3(signature = (in_channels, out_channels, kernel_size, stride = None, padding = None, *, bias = true, dtype = "float32"))]
+    fn new(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: &Bound<'_, PyAny>,
+        stride: Option<&Bound<'_, PyAny>>,
+        padding: Option<&Bound<'_, PyAny>>,
+        bias: bool,
+        dtype: &str,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let py = kernel_size.py();
+        let layer = Conv2d::new(
+            in_channels,
+            out_channels,
+            size_pair("kernel_size", Some(kernel_size), 0)?,
+            size_pair("stride", stride, 1)?,
+            size_pair("padding", padding, 0)?,
+            bias,
+            dtype.parse()?,
+        )?;
+        let members = PyDict::new(py);
+        let shape = &layer.weight.shape;
+        let sizes = Self {
+            in_channels,
+            out_channels,
+            kernel_size: (shape[2], shape[3]),
+            stride: layer.stride.into(),
+            padding: layer.padding.into(),
+        };
+        members.set_item("weight", Bound::new(py, (Parameter, layer.weight))?)?;
+        let bias = layer.bias.map(|bias| Bound::new(py, (Parameter, bias)));
+        members.set_item("bias", bias.transpose()?)?;
+        Ok(PyClassInitializer::from(Module::with_members(members)).add_subclass(sizes))
+    }
+
+    fn forward(slf: &Bound<'_, Self>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+        let (weight, bias) = (slf.getattr("weight")?, slf.getattr("bias")?);
+        let bias: Option<PyRef<'_, Tensor>> = bias.extract()?;
+        let layer = slf.borrow();
+        Ok(crate::conv2d(
+            &input,
+            &*weight.extract::<PyRef<'_, Tensor>>()?,
+            bias.as_deref(),
+            layer.stride.into(),
+            layer.padding.into(),
+        )?)
+    }
+
+    fn extra_repr(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let layer = slf.borrow();
+        let mut text = format!(
+            "{}, {}, kernel_size={:?}, stride={:?}",
+            layer.in_channels, layer.out_channels, layer.kernel_size, layer.stride
+        );
+        if layer.padding != (0, 0) {
+            text += &format!(", padding={:?}", layer.padding);
+        }
+        if slf.getattr("bias")?.is_none() {
+            text += ", bias=False";
+        }
+        Ok(text)
+    }
+}
+
+/// An int for both the height and the width, or a sequence with one or two ints.
+fn size_pair(name: &str, value: Option<&Bound<'_, PyAny>>, default: usize) -> PyResult<[usize; 2]> {
+    let Some(value) = value else {
+        return Ok([default; 2]);
+    };
+    let sizes = int_args(&PyTuple::new(value.py(), [value])?)
+        .map_err(|_| PyTypeError::new_err(format!("{name} must be an int or a pair of ints")))?;
+    let pair = match sizes[..] {
+        [size] => [size; 2],
+        [height, width] => [height, width],
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "expected {name} to be a single integer value or a list of 2 values, but got \
+                 {name}={sizes:?}"
+            )))
+        }
+    };
+    if pair[0] < 0 || pair[1] < 0 {
+        return Err(PyValueError::new_err(format!(
+            "negative {name} is not supported"
+        )));
+    }
+    Ok(pair.map(|size| size as usize))
+}
+
 #[pyclass(name = "Embedding", module = "rustorch.nn", extends = Module)]
 pub(super) struct PyEmbedding {
     #[pyo3(get)]
@@ -1071,6 +1178,24 @@ pub(super) fn py_embedding(
     weight: PyRef<'_, Tensor>,
 ) -> PyResult<Tensor> {
     Ok(crate::embedding(&input, &weight)?)
+}
+
+#[pyfunction]
+#[pyo3(name = "conv2d", signature = (input, weight, bias = None, stride = None, padding = None))]
+pub(super) fn py_conv2d(
+    input: PyRef<'_, Tensor>,
+    weight: PyRef<'_, Tensor>,
+    bias: Option<PyRef<'_, Tensor>>,
+    stride: Option<&Bound<'_, PyAny>>,
+    padding: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Tensor> {
+    Ok(crate::conv2d(
+        &input,
+        &weight,
+        bias.as_deref(),
+        size_pair("stride", stride, 1)?,
+        size_pair("padding", padding, 0)?,
+    )?)
 }
 
 #[pyfunction]

@@ -6,7 +6,7 @@ import math
 import numbers
 
 import rustorch._native as rt
-from rustorch._tensors import Tensor, randperm, tensor
+from rustorch._tensors import Tensor, drawn, randperm, tensor
 
 
 class Dataset:
@@ -91,7 +91,7 @@ class RandomSampler(SequentialSampler):
 
     def __iter__(self):
         if self.generator is None:
-            order = rt._randperm(len(self), rt.Generator().manual_seed(rt._random_seed(None)))
+            order = randperm(len(self), generator=rt.Generator().manual_seed(rt._random_seed()))
         else:
             order = randperm(len(self), generator=self.generator)
         yield from order.tolist()
@@ -203,7 +203,7 @@ class DataLoader:
                 yield batch
 
     def __iter__(self):
-        rt._random_seed(self.generator)  # PyTorch draws a number for its workers.
+        drawn(self.generator, rt._random_seed)  # PyTorch draws a number for its workers.
         return self.load()
 
     def load(self):

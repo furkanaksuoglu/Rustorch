@@ -3,7 +3,10 @@
 import copy
 import io
 import pickle
+import sys
+import tracemalloc
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 import pytest
@@ -86,6 +89,36 @@ def test_index_assignment_errors():
     assert kept.tolist() == [2.0] * 3
 
 
+def test_whole_numbers_never_get_a_gradient():
+    for lib in LIBRARIES:
+        x = lib.zeros(3, dtype=lib.int64)
+        x[0] = lib.tensor([2.5], requires_grad=True)[0]
+        assert x.tolist() == [2, 0, 0] and not x.requires_grad
+        file = io.BytesIO()
+        lib.save(x, file)
+        file.seek(0)
+        assert lib.load(file).tolist() == [2, 0, 0]
+
+
+def test_generators_in_several_threads():
+    def numbers(seed):
+        generator = rustorch.Generator().manual_seed(seed)
+        return [rustorch.rand(3, generator=generator).tolist() for _ in range(200)]
+
+    expected = [numbers(seed) for seed in range(4)]
+    rustorch.manual_seed(5)
+    shared = rustorch.rand(4).tolist()
+    rustorch.manual_seed(5)
+    before = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(numbers, range(4))) == expected
+    finally:
+        sys.setswitchinterval(before)
+    assert rustorch.rand(4).tolist() == shared
+
+
 @pytest.mark.parametrize("change", ["squeeze_", "unsqueeze_"])
 def test_reshaping_in_place_keeps_gradients(change):
     def run(lib, x):
@@ -151,6 +184,82 @@ SCHEDULES = {
 def test_schedules_together_and_with_changes_by_hand(name, change):
     expected, found = (rates(lib, SCHEDULES[name], change) for lib in LIBRARIES)
     assert found == pytest.approx(expected, rel=1e-9, abs=1e-12)
+
+
+def test_one_cycle_leaves_its_rates_in_the_groups():
+    found = []
+    for lib in LIBRARIES:
+        optimizer = lib.optim.Adam([lib.ones(1, requires_grad=True)], lr=0.1)
+        cycle = lib.optim.lr_scheduler.OneCycleLR(optimizer, 1.0, total_steps=10)
+        step = lib.optim.lr_scheduler.StepLR(optimizer, 3, 0.5)
+        for _ in range(7):
+            cycle.step()
+            step.step()
+        group = optimizer.param_groups[0]
+        found.append([step.base_lrs[0], group["lr"], group["betas"][0], *(group[key] for key in ("initial_lr", "max_lr", "min_lr", "max_momentum", "base_momentum"))])
+    assert found[1] == pytest.approx(found[0], rel=1e-9)
+
+
+@pytest.mark.parametrize("mode", ["min", "max"])
+@pytest.mark.parametrize("threshold_mode", ["rel", "abs"])
+def test_plateaus(mode, threshold_mode):
+    found = []
+    for lib in LIBRARIES:
+        optimizer = lib.optim.SGD([lib.ones(1, requires_grad=True)], lr=1.0)
+        schedule = lib.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode, 0.5, 0, 0.1, threshold_mode)
+        rates = []
+        for value in (float("nan"), 1.0, 1.05, 1.05, 0.95, 0.5, -1.0, -1.05, 2.0, float("inf"), 3.0):
+            schedule.step(value)
+            rates += [optimizer.param_groups[0]["lr"], schedule.best]
+        found.append(rates)
+    assert found[0] == found[1]
+
+
+@pytest.mark.parametrize("name", ["lambda", "factor", "cycle"])
+def test_pytorch_continues_our_schedules(name):
+    class Halves:
+        def __init__(self, share):
+            self.share = share
+
+        def __call__(self, epoch):
+            return self.share**epoch
+
+    make = {"lambda": lambda s, o, share: s.LambdaLR(o, Halves(share)), "factor": lambda s, o, share: s.MultiplicativeLR(o, lambda epoch: 0.9), "cycle": lambda s, o, share: s.OneCycleLR(o, 1.0, total_steps=12)}[name]
+    made = []
+    for lib, share in ((rustorch, 0.5), (torch, 0.9)):
+        optimizer = lib.optim.SGD([lib.ones(1, requires_grad=True)], lr=0.1, momentum=0.9)
+        made.append((optimizer, make(lib.optim.lr_scheduler, optimizer, share)))
+    (ours, first), (official, second) = made
+    for _ in range(3):
+        ours.step()
+        first.step()
+    official.load_state_dict(ours.state_dict())
+    second.load_state_dict(first.state_dict())
+    for _ in range(4):
+        first.step()
+        official.step()
+        second.step()
+        assert ours.param_groups[0]["lr"] == pytest.approx(official.param_groups[0]["lr"], rel=1e-9)
+
+
+def test_tensors_in_the_state_stay_the_same_ones():
+    for name, key in (("SGD", "momentum_buffer"), ("Adam", "exp_avg"), ("RMSprop", "square_avg")):
+        found = []
+        for lib in LIBRARIES:
+            parameter = lib.ones(2, requires_grad=True)
+            optimizer = getattr(lib.optim, name)([parameter], lr=0.1, **({"momentum": 0.9} if name == "SGD" else {}))
+            parameter.grad = lib.ones(2)
+            optimizer.step()
+            held = optimizer.state[parameter][key]
+            optimizer.step()
+            found.append(held.tolist())
+            held.zero_()
+            optimizer.step()
+            other = copy.deepcopy(optimizer)
+            other.param_groups[0]["params"][0].grad = lib.ones(2)
+            other.step()
+            found[-1] += parameter.tolist() + other.param_groups[0]["params"][0].tolist()
+        assert found[1] == pytest.approx(found[0], rel=1e-5)
 
 
 @pytest.mark.parametrize("name", ["milestones", "constant", "factor", "sequence", "cosine"])
@@ -237,6 +346,10 @@ OPERATIONS = {
     "einsum": lambda lib, x: [lib.einsum("i,i->", x[0], x[1]), lib.einsum("ij,ij->", x, x), lib.einsum(",i->i", x[0, 0], x[1])],
     "alpha": lambda lib, x: [x.add(x, alpha=2), lib.add(x, 1, alpha=3), x.sub(x, alpha=2), lib.sub(x, x, alpha=0.5)],
     "div": lambda lib, x: [x.div(0.7, rounding_mode="floor"), lib.div(x, 0.7, rounding_mode="trunc"), x.div(x * x + 0.1, rounding_mode="trunc"), lib.div((x * 9).long(), 4, rounding_mode="trunc"), x.div(3)],
+    "div_exact": lambda lib, x: [lib.div(lib.tensor([1.0, -1.0, float("inf"), -7.0]), other, rounding_mode="trunc") for other in (0.1, 2.0, 0.0, float("inf"))],
+    "div_gradient": lambda lib, x: [lib.autograd.grad((x.div(0.7, rounding_mode=mode) + x).sum(), x)[0] for mode in ("floor", "trunc")],
+    "init": lambda lib, x: [getattr(lib.nn.init, name)(lib.empty(4, 5), generator=lib.Generator().manual_seed(2)) for name in ("normal_", "uniform_", "xavier_uniform_", "xavier_normal_", "kaiming_uniform_", "kaiming_normal_")],
+    "multinomial": lambda lib, x: lib.multinomial(lib.ones(9), 6, True, generator=lib.Generator().manual_seed(2)),
     "pow": lambda lib, x: [lib.pow(2, x), lib.pow(x, 2), lib.pow(input=x, exponent=2)], "round": lambda lib, x: [x.round(decimals=1), lib.round(x * 100, decimals=-1), x.round()],
     "dtypes": lambda lib, x: [lib.zeros(2, dtype=float), lib.ones(2, dtype=int), lib.tensor([0, 1], dtype=bool), x.to(int), x.to(dtype=float), lib.full((2,), 1, dtype=float), x.type(lib.FloatTensor), x.type(lib.LongTensor)],
     "numpy": lambda lib, x: [lib.tensor([numpy.ones(2), numpy.ones(2)]), lib.tensor([numpy.float64(1.5)]), lib.tensor([numpy.float32(1.5), 2]), lib.tensor([1.5, 2]), lib.tensor([numpy.int64(3)])],
@@ -256,9 +369,15 @@ def test_operations(name):
 def test_sizes_modes_and_wrong_options():
     for lib in LIBRARIES:
         assert tuple(lib.Tensor(2, 3).shape) == (2, 3) and tuple(lib.Tensor(lib.Size([2, 1])).shape) == (2, 1) and tuple(lib.Tensor().shape) == (0,)
-        assert lib.Tensor([2, 3]).tolist() == [2.0, 3.0] and str(lib.Tensor(1).dtype).endswith("float32")
+        assert lib.Tensor(data=[2.0]).tolist() == [2.0] and lib.Tensor([2, 3]).tolist() == [2.0, 3.0] and str(lib.Tensor(1).dtype).endswith("float32")
         with lib.inference_mode():
             assert not (lib.ones(1, requires_grad=True) * 2).requires_grad
+            for wrap in (lib.inference_mode, lib.inference_mode(), lib.no_grad(), lib.inference_mode(True)):
+                assert not wrap(lambda: lib.ones(1, requires_grad=True) * 2)().requires_grad
+        assert not lib.inference_mode()(lambda: lib.ones(1, requires_grad=True) * 2)().requires_grad
+        with lib.no_grad():
+            assert lib.enable_grad()(lambda: lib.ones(1, requires_grad=True) * 2)().requires_grad
+        assert tuple(lib.Tensor(numpy.int64(3), 2).shape) == (3, 2)
         with lib.inference_mode(False):
             assert (lib.ones(1, requires_grad=True) * 2).requires_grad
 
@@ -290,6 +409,8 @@ def test_files_keep_plain_values_and_shared_memory(tmp_path):
         assert loaded["dtype"] == reader.float32 and str(loaded["device"]) == "cpu" and loaded["wide"].tolist() == [[1.0] * 4] * 3
         loaded["a"][0] = 9.0
         assert loaded["b"][0].item() == 9.0
+    rustorch.save({"nothing": b""}, path)
+    assert rustorch.load(path) == {"nothing": b""}  # PyTorch refuses its own file here.
     for value in (len, slice(1), rustorch.nn.Linear, numpy.float64(1)):
         with pytest.raises(TypeError, match="cannot save"):
             rustorch.save({"a": value}, path)
@@ -313,6 +434,24 @@ def test_bad_files_change_nothing_and_use_little_memory():
     for data in bad.values():
         with pytest.raises((pickle.UnpicklingError, KeyError)):
             rustorch.load(archive(data))
+    def nested(start, end):
+        return b"\x80\x02" + start + b"X\x01\x00\x00\x00a" + b"q\x000h\x00h\x00\x86" * 12 + end
+
+    text = b"X\x20\x4e\x00\x00" + b"a" * 20000 + b"q\x01"
+    encode, array = b"c_codecs\nencode\n", b"cbuiltins\nbytearray\n"
+    many = b"\x80\x02" + encode + b"q\x02(" + text + b"X\x06\x00\x00\x00latin1q\x030" + b"h\x02h\x01h\x03\x86R" * 1000 + b"t."
+    large = [
+        nested(b"ctorch\ndevice\n", b"\x85R."), nested(encode + b"X\x01\x00\x00\x00a", b"\x86R."), many,
+        b"\x80\x02" + array + b"(" + text + b"h\x01" * 1000 + b"tR.",
+    ]
+    for data in large:
+        tracemalloc.start()
+        try:
+            with pytest.raises((pickle.UnpicklingError, RuntimeError)):
+                rustorch.load(archive(data))
+            assert tracemalloc.get_traced_memory()[1] < 2**25
+        finally:
+            tracemalloc.stop()
     assert rustorch.Size([2, 3]).numel() == 6
     assert rustorch.load(archive(b"\x80\x02]r\xff\xff\xff\x7f.")) == []  # A large place in the memo.
     with pytest.raises(RuntimeError, match="compressed"):

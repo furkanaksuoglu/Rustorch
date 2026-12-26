@@ -3,6 +3,7 @@
 import bisect
 import itertools
 import math
+import types
 from collections import Counter, defaultdict
 
 import rustorch._native as rt
@@ -53,10 +54,30 @@ class Optimizer:
     def state(self, value):
         self.shown = value
 
+    def __getstate__(self):
+        self.take_state()
+        return {**self.__dict__, "natives": [native._state() for native in self.natives], "shown": None if self.native else self.shown}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.natives = [self.build(group) for group in self.param_groups] if self.native else []
+        for native, saved in zip(self.natives, state["natives"]):
+            native._set_state(saved)
+
     def show_state(self):
-        self.shown.clear()
         for group, native in zip(self.param_groups, self.natives):
-            self.shown.update({param: state for param, state in zip(group["params"], native._state()) if state})
+            for param, state in zip(group["params"], native._state()):
+                if not state:
+                    self.shown.pop(param, None)
+                    continue
+                shown = self.shown[param]
+                for key, value in state.items():
+                    old = shown.get(key)
+                    # In place, because the program may keep these tensors.
+                    if isinstance(old, Tensor) and old.shape == value.shape and old.dtype == value.dtype:
+                        old.detach().copy_(value)
+                    else:
+                        shown[key] = value.clone()
 
     def take_state(self):
         """Passes on changes to `state`, if anybody has looked at it."""
@@ -379,10 +400,16 @@ class LRScheduler:
         return self._last_lr
 
     def state_dict(self):
-        return {key: value for key, value in self.__dict__.items() if key not in ("optimizer", "lr_lambdas")}
+        state = {key: value for key, value in self.__dict__.items() if key not in ("optimizer", "lr_lambdas")}
+        if hasattr(self, "lr_lambdas"):  # Functions cannot be saved, the attributes of other objects can.
+            state["lr_lambdas"] = [None if isinstance(item, types.FunctionType) else dict(vars(item)) for item in self.lr_lambdas]
+        return state
 
     def load_state_dict(self, state_dict):
         self.__dict__.update({key: value for key, value in state_dict.items() if key != "lr_lambdas"})
+        for item, state in zip(getattr(self, "lr_lambdas", ()), state_dict.get("lr_lambdas") or ()):
+            if state is not None:
+                vars(item).update(state)
 
 
 class LambdaLR(LRScheduler):
@@ -490,11 +517,18 @@ class OneCycleLR(LRScheduler):
         if anneal_strategy not in ("cos", "linear"):
             raise ValueError(f"anneal_strategy must be one of 'cos' or 'linear', instead got {anneal_strategy}")
         self.total_steps, self.pct_start, self.anneal_strategy = total_steps, pct_start, anneal_strategy
-        self.max_lrs = list(max_lr) if isinstance(max_lr, (list, tuple)) else [max_lr] * len(optimizer.param_groups)
-        self.div_factor, self.final_div_factor = div_factor, final_div_factor
-        self.momenta = (base_momentum, max_momentum) if cycle_momentum else None
+        self.cycle_momentum = cycle_momentum
         if cycle_momentum and not {"momentum", "betas"} & set(optimizer.defaults):
             raise ValueError("optimizer must support momentum or beta1 with `cycle_momentum` option enabled")
+        if last_epoch == -1:
+            many = [value if isinstance(value, (list, tuple)) else [value] * len(optimizer.param_groups) for value in (max_lr, max_momentum, base_momentum)]
+            if any(len(values) != len(optimizer.param_groups) for values in many):
+                raise ValueError(f"expected {len(optimizer.param_groups)} values for max_lr, max_momentum and base_momentum")
+            for group, peak, high, low in zip(optimizer.param_groups, *many):
+                first = peak / div_factor
+                group.update(initial_lr=first, max_lr=peak, min_lr=first / final_div_factor)
+                if cycle_momentum:
+                    group.update(max_momentum=high, base_momentum=low)
         super().__init__(optimizer, last_epoch)
 
     def between(self, start, end):
@@ -509,19 +543,17 @@ class OneCycleLR(LRScheduler):
         return first + (last - first) * share
 
     def get_lr(self):
-        if self.momenta:
-            low, high = self.momenta
-            momentum = self.between((high, low), (low, high))
+        if self.cycle_momentum:
             for group in self.optimizer.param_groups:
+                low, high = group["base_momentum"], group["max_momentum"]
+                momentum = self.between((high, low), (low, high))
                 if "betas" in group:
                     group["betas"] = (momentum, *group["betas"][1:])
                 else:
                     group["momentum"] = momentum
-        rates = []
-        for peak in self.max_lrs:
-            first = peak / self.div_factor
-            rates.append(self.between((first, peak), (peak, first / self.final_div_factor)))
-        return rates
+        return [
+            self.between((group["initial_lr"], group["max_lr"]), (group["max_lr"], group["min_lr"])) for group in self.optimizer.param_groups
+        ]
 
 
 class ReduceLROnPlateau(LRScheduler):
@@ -539,9 +571,9 @@ class ReduceLROnPlateau(LRScheduler):
         self._last_lr = [group["lr"] for group in optimizer.param_groups]
 
     def is_better(self, value):
-        sign = 1 if self.mode == "min" else -1
-        margin = self.threshold if self.threshold_mode == "abs" else self.threshold * self.best * sign
-        return math.isinf(self.best) and value != self.best or sign * value < sign * self.best - margin
+        sign = -1 if self.mode == "min" else 1
+        limit = self.best * (1 + sign * self.threshold) if self.threshold_mode == "rel" else self.best + sign * self.threshold
+        return value < limit if self.mode == "min" else value > limit
 
     def step(self, metrics, epoch=None):
         value = float(metrics)

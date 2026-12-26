@@ -17,6 +17,7 @@ use pyo3::types::{
 };
 use std::ffi::CString;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 mod nn;
 
@@ -572,18 +573,29 @@ impl Tensor {
 impl Tensor {
     /// Values must already match `dtype`; element conversion raises TypeError.
     #[new]
-    #[pyo3(signature = (*args, shape = None, dtype = None))]
+    #[pyo3(signature = (*args, data = None, shape = None, dtype = None))]
     fn py_new(
         args: &Bound<'_, PyTuple>,
+        data: Option<Bound<'_, PyAny>>,
         shape: Option<Vec<usize>>,
         dtype: Option<&str>,
     ) -> PyResult<Self> {
+        let named = data
+            .map(|data| PyTuple::new(args.py(), [data]))
+            .transpose()?;
+        let args = named.as_ref().unwrap_or(args);
         // `Tensor(2, 3)` is a tensor of this shape, which PyTorch leaves unfilled.
         let sizes = match args.iter().next() {
             Some(first) if args.len() == 1 && type_name(&first) == "Size" => {
                 Some(first.extract::<Vec<usize>>()?)
             }
-            Some(first) if !first.is_exact_instance_of::<PyInt>() => None,
+            Some(first)
+                if first.is_instance_of::<PyBool>()
+                    || first.hasattr("__len__")?
+                    || !first.hasattr("__index__")? =>
+            {
+                None
+            }
             _ => Some(args.extract::<Vec<usize>>()?),
         };
         if let Some(mut sizes) = sizes
@@ -1536,7 +1548,8 @@ impl Tensor {
         };
         let indices: Vec<_> = items.iter().map(IndexItem::as_index).collect();
         let this = slf.borrow();
-        if crate::autograd::tracks(&[&this, &source]) {
+        let float = crate::category(dtype) >= 2;
+        if float && crate::autograd::tracks(&[&this, &source]) {
             crate::autograd::check_replaceable(&this, Some(&source))?;
             let target = this
                 .resolve_index(&indices)
@@ -1549,7 +1562,13 @@ impl Tensor {
         let target = this
             .resolve_index(&indices)
             .map_err(|error| PyIndexError::new_err(error.to_string()))?;
-        Ok(this.assign(&target, &source)?)
+        // Whole numbers have no gradient, wherever they come from.
+        let assign = || this.assign(&target, &source);
+        Ok(if float {
+            assign()
+        } else {
+            crate::no_grad(assign)
+        }?)
     }
 
     fn __len__(&self) -> PyResult<usize> {
@@ -1929,7 +1948,7 @@ fn py_randint(
 /// Random numbers of its own, separate from those of `manual_seed`.
 #[pyclass(name = "Generator", module = "rustorch")]
 struct PyGenerator {
-    generator: crate::random::Generator,
+    generator: crate::random::OwnGenerator,
     seed: u64,
 }
 
@@ -1946,7 +1965,7 @@ impl PyGenerator {
         }
         let seed = 67_280_421_310_721; // PyTorch's default.
         Ok(Self {
-            generator: crate::random::Generator::new(seed),
+            generator: Arc::new(Mutex::new(crate::random::Generator::new(seed))),
             seed,
         })
     }
@@ -1956,33 +1975,32 @@ impl PyGenerator {
         seed: &Bound<'_, PyInt>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         slf.seed = seed_number(seed)?;
-        slf.generator = crate::random::Generator::new(slf.seed);
+        let fresh = crate::random::Generator::new(slf.seed);
+        *slf.generator.lock().unwrap_or_else(PoisonError::into_inner) = fresh;
         Ok(slf)
     }
 
     fn initial_seed(&self) -> u64 {
         self.seed
     }
-
-    /// Changes places with the generator of `manual_seed`.
-    fn _swap(&mut self) {
-        crate::random::with_generator(|shared| std::mem::swap(shared, &mut self.generator));
-    }
 }
 
 /// The numbers from 0 to `len` - 1 in random order.
 #[pyfunction]
-fn _randperm(len: usize, generator: Option<PyRefMut<'_, PyGenerator>>) -> PyResult<Tensor> {
-    let mut generator = generator;
-    let generator = generator.as_mut().map(|generator| &mut generator.generator);
-    Ok(Tensor::randperm(len, generator)?)
+fn _randperm(len: usize) -> Result<Tensor, TensorError> {
+    Tensor::randperm(len)
+}
+
+/// Draws the random numbers of this thread from `generator`; None for those of `manual_seed`.
+#[pyfunction]
+fn _use_generator(generator: Option<PyRef<'_, PyGenerator>>) {
+    crate::random::use_generator(generator.map(|generator| Arc::clone(&generator.generator)));
 }
 
 /// A seed for another generator.
 #[pyfunction]
-fn _random_seed(generator: Option<PyRefMut<'_, PyGenerator>>) -> u64 {
-    let mut generator = generator;
-    crate::random::random_seed(generator.as_mut().map(|generator| &mut generator.generator))
+fn _random_seed() -> u64 {
+    crate::random::random_seed()
 }
 
 /// Switches the recording of operations on or off, and returns what it was.
@@ -2323,6 +2341,7 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_argmax, module)?)?;
     module.add_function(wrap_pyfunction!(py_argmin, module)?)?;
     module.add_function(wrap_pyfunction!(_randperm, module)?)?;
+    module.add_function(wrap_pyfunction!(_use_generator, module)?)?;
     module.add_function(wrap_pyfunction!(_set_grad_enabled, module)?)?;
     module.add_function(wrap_pyfunction!(_random_seed, module)?)?;
     add_submodules(module)?;

@@ -171,8 +171,29 @@ fn lock() -> MutexGuard<'static, Option<Generator>> {
     GENERATOR.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Run `body` with the generator that all threads share, seeding it randomly on first use.
-pub(crate) fn with_generator<R>(body: impl FnOnce(&mut Generator) -> R) -> R {
+/// A generator of its own, which several threads may use.
+#[cfg(feature = "python")]
+pub(crate) type OwnGenerator = std::sync::Arc<Mutex<Generator>>;
+
+#[cfg(feature = "python")]
+thread_local! {
+    /// Takes the place of the shared generator in this thread.
+    static OWN: std::cell::RefCell<Option<OwnGenerator>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Draw the random numbers of this thread from `generator`; None for the shared one again.
+#[cfg(feature = "python")]
+pub(crate) fn use_generator(generator: Option<OwnGenerator>) {
+    OWN.set(generator);
+}
+
+/// Run `body` with the generator of this thread, or with the one that all threads share,
+/// seeding that randomly on first use.
+fn with_generator<R>(body: impl FnOnce(&mut Generator) -> R) -> R {
+    #[cfg(feature = "python")]
+    if let Some(own) = OWN.with_borrow(Clone::clone) {
+        return body(&mut own.lock().unwrap_or_else(PoisonError::into_inner));
+    }
     body(lock().get_or_insert_with(|| Generator::new(RandomState::new().build_hasher().finish())))
 }
 
@@ -194,15 +215,11 @@ fn float_error(name: &str) -> TensorError {
     TensorError(format!("{name} needs a float dtype"))
 }
 
-/// A seed for another generator, from the given one or from that of `manual_seed`.
+/// A seed for another generator.
 #[cfg(feature = "python")]
-pub(crate) fn random_seed(generator: Option<&mut Generator>) -> u64 {
+pub(crate) fn random_seed() -> u64 {
     // PyTorch draws an int64 that is not negative.
-    let draw = |generator: &mut Generator| generator.below(1 << 63);
-    match generator {
-        Some(generator) => draw(generator),
-        None => with_generator(draw),
-    }
+    with_generator(|generator| generator.below(1 << 63))
 }
 
 impl Tensor {
@@ -268,14 +285,11 @@ impl Tensor {
     /// The numbers from 0 to `len` - 1 in random order, from the given generator or
     /// from that of `manual_seed`.
     #[cfg(feature = "python")]
-    pub(crate) fn randperm(
-        len: usize,
-        generator: Option<&mut Generator>,
-    ) -> Result<Self, TensorError> {
+    pub(crate) fn randperm(len: usize) -> Result<Self, TensorError> {
         layout(&[len])?;
         let mut order = reserve(len)?;
         order.extend(0..len as i64);
-        let mut shuffle = |generator: &mut Generator| {
+        let shuffle = |generator: &mut Generator| {
             for index in 0..len.saturating_sub(1) {
                 let left = (len - index) as u64;
                 // PyTorch draws larger numbers only for lengths that need them.
@@ -287,10 +301,7 @@ impl Tensor {
                 order.swap(index, index + other as usize);
             }
         };
-        match generator {
-            Some(generator) => shuffle(generator),
-            None => with_generator(shuffle),
-        }
+        with_generator(shuffle);
         Self::from_vec(order, vec![len])
     }
 

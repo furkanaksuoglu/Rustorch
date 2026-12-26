@@ -145,11 +145,11 @@ def drawn(generator, create, *args, **options):
     """The result of `create`, with random numbers from `generator`."""
     if generator is None:
         return create(*args, **options)
-    generator._swap()
+    rt._use_generator(generator)
     try:
         return create(*args, **options)
     finally:
-        generator._swap()
+        rt._use_generator(None)
 
 
 def creator(native):
@@ -279,7 +279,7 @@ def linspace(start, end, steps, *, dtype=None, device=None, requires_grad=False)
 def randperm(
     n, *, generator=None, dtype=None, device=None, requires_grad=False
 ):
-    order = rt._randperm(n, generator).to(dtype or "int64")
+    order = drawn(generator, rt._randperm, n).to(dtype or "int64")
     return finish(order, device, requires_grad)
 
 
@@ -534,7 +534,7 @@ class GradMode:
     def __call__(self, function):
         @functools.wraps(function)
         def call(*args, **options):
-            with type(self)(self.mode):
+            with GradMode(self.mode):
                 return function(*args, **options)
 
         return call

@@ -8,7 +8,7 @@ from types import MappingProxyType
 
 import rustorch._native as rt
 from rustorch._operations import no_dtype
-from rustorch._tensors import DTYPES, Tensor, full, no_grad, not_available, submodule, target, tensor
+from rustorch._tensors import DTYPES, Tensor, drawn, full, no_grad, not_available, submodule, target, tensor
 
 nn = rt.nn
 F = nn.functional
@@ -930,16 +930,16 @@ def fans(tensor):
 
 def in_place(fill):
     @functools.wraps(fill)
-    def run(tensor, *args, **options):
+    def run(tensor, *args, generator=None, **options):
         with no_grad():
-            fill(tensor, *args, **options)
+            drawn(generator, fill, tensor, *args, **options)
         return tensor
 
     return run
 
 
 def init_calculate_gain(nonlinearity, param=None):
-    if nonlinearity in ("linear", "conv1d", "conv2d", "conv3d", "sigmoid"):
+    if nonlinearity in ("linear", "conv1d", "conv2d", "conv3d", "conv_transpose1d", "conv_transpose2d", "conv_transpose3d", "sigmoid"):
         return 1
     if nonlinearity == "leaky_relu":
         return math.sqrt(2.0 / (1 + (0.01 if param is None else param) ** 2))
@@ -985,10 +985,8 @@ def init_kaiming_normal_(tensor, a=0, mode="fan_in", nonlinearity="leaky_relu"):
 
 
 @in_place
-def init_trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
+def init_trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0):
     """Normal numbers between `a` and `b`, but not the same ones as in PyTorch."""
-    if generator is not None:
-        raise NotImplementedError("a generator is not supported here")
     if not a < b or b < mean - 4 * std or a > mean + 4 * std:
         raise ValueError(f"trunc_normal_ needs a < b close to the mean, but got a={a}, b={b}, mean={mean}, std={std}")
     tensor.normal_(mean, std)

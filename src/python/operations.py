@@ -7,7 +7,7 @@ import os
 from collections import namedtuple
 
 import rustorch._native as rt
-from rustorch._tensors import Tensor, full, is_grad_enabled, set_grad_enabled, tensor
+from rustorch._tensors import Tensor, drawn, full, is_grad_enabled, set_grad_enabled, tensor
 
 METHODS = {}
 FUNCTIONS = {}
@@ -45,7 +45,12 @@ def along(dim, ndim, index):
 # Division and rounding
 
 
-native_round = Tensor.round
+native_round, native_multinomial = Tensor.round, Tensor.multinomial
+
+
+@both
+def multinomial(input, num_samples, replacement=False, *, generator=None):
+    return drawn(generator, native_multinomial, input, num_samples, replacement)
 
 
 def tracked(*values):
@@ -86,13 +91,20 @@ def true_divide(input, other):
     return input / other
 
 
+def check_alpha(alpha, *values):
+    if isinstance(alpha, float) and not any(isinstance(value, float) or isinstance(value, Tensor) and value.is_floating_point() for value in values):
+        raise RuntimeError("For integral input tensors, argument alpha must not be a floating point number.")
+
+
 @both
 def add(input, other, *, alpha=1):
+    check_alpha(alpha, input, other)
     return input + (other if alpha == 1 else other * alpha)
 
 
 @both
 def sub(input, other, *, alpha=1):
+    check_alpha(alpha, input, other)
     return input - (other if alpha == 1 else other * alpha)
 
 
@@ -102,10 +114,14 @@ def div(input, other, *, rounding_mode=None):
         raise RuntimeError(f"div expected rounding_mode to be one of None, 'trunc', or 'floor' but found '{rounding_mode}'")
     if rounding_mode is None:
         return input / other
-    if rounding_mode == "floor":
-        return floor_divide(input, other)
-    whole = divide("fmod", input, other)
-    return divide("floor_divide", plain(input) - whole, other)
+    quotient = input / other
+    if rounding_mode == "trunc":
+        if not any(isinstance(value, float) or isinstance(value, Tensor) and value.is_floating_point() for value in (input, other)):
+            return divide("floor_divide", plain(input) - divide("fmod", input, other), other)
+        return trunc(quotient)
+    result = floor_divide(input, other)
+    # The same values, with the gradient 0.
+    return rt.where(rt.ones_like(result, dtype="bool"), result, quotient.floor()) if tracked(input, other) else result
 
 
 @both

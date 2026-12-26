@@ -69,7 +69,7 @@ class Writer(pickle._Pickler):
         self.save_reduce(Global("torch", "device"), (str(value),), obj=value)
 
     def save_global(self, value, name=None):
-        if not any(value is known for known in (Counter, OrderedDict, bytearray, codecs.encode, complex, set)):
+        if not any(value is known for known in (Counter, OrderedDict, bytearray, bytes, codecs.encode, complex, set)):
             raise TypeError(f"cannot save {value!r}: only tensors, numbers, strings, lists, dicts and other plain values can be loaded again")
         super().save_global(value, name)
 
@@ -112,19 +112,6 @@ GLOBAL BINPERSID REDUCE BUILD""".split()
 MOST_COPIED = 2**24
 
 
-def plain_bytes(text, encoding):
-    """How pickle writes `bytes`."""
-    if encoding != "latin1":
-        raise pickle.UnpicklingError(f"unexpected encoding {encoding}")
-    return text.encode("latin1")
-
-
-def plain_bytearray(*data):
-    if data and not isinstance(data[0], (bytes, str)):  # A number would ask for that much memory.
-        raise pickle.UnpicklingError("unexpected bytearray")
-    return bytearray(plain_bytes(*data) if len(data) == 2 else b"".join(data))
-
-
 # The Python version of the unpickler: the numbers in a file cannot make it reserve much memory, and it can
 # leave out instructions.
 class Reader(pickle._Unpickler):
@@ -145,20 +132,44 @@ class Reader(pickle._Unpickler):
 
     dispatch[pickle.BUILD[0]] = load_build
 
+    def count(self, size):
+        """A few bytes can ask for a copy of something large, again and again."""
+        self.copied += size
+        if self.copied > MOST_COPIED:
+            raise RuntimeError("the file would need too much memory. Tensors made with expand() are saved better as x.clone()")
+
+    def plain(self, create, *kinds):
+        """`create`, only for arguments of these kinds, or equal to these strings."""
+
+        def call(*data):
+            if len(data) > len(kinds) or any(item != kind if isinstance(kind, str) else not isinstance(item, kind) for item, kind in zip(data, kinds)):
+                raise pickle.UnpicklingError(f"unexpected arguments of {create.__name__} in a file")
+            self.count(sum(len(item) for item in data if hasattr(item, "__len__")))
+            return create(*data)
+
+        return call
+
     def persistent_load(self, saved):
         _, kind, key, _, count = saved
+        if not isinstance(key, str) or kind not in STORAGES.values():
+            raise pickle.UnpicklingError("unexpected storage in a file")
         if key not in self.storages:
             self.storages[key] = Tensor._from_bytes(self.read_storage(key), kind, 0, [count], None)
         return self.storages[key]
 
     def find_class(self, module, name):
         allowed = {
-            ("collections", "OrderedDict"): OrderedDict, ("collections", "Counter"): Counter, ("torch._utils", "_rebuild_tensor_v2"): self.rebuild,
+            ("collections", "OrderedDict"): self.plain(OrderedDict, (list, dict)), ("collections", "Counter"): self.plain(Counter, dict),
+            ("torch._utils", "_rebuild_tensor_v2"): self.rebuild,
             ("torch._utils", "_rebuild_parameter"): lambda data, requires_grad, hooks: nn.Parameter(data, requires_grad),
-            ("torch", "Size"): Size, ("torch", "device"): device, ("_codecs", "encode"): plain_bytes,
+            ("torch", "Size"): self.plain(Size, (tuple, list)), ("torch", "device"): self.plain(device, str, int),
+            ("_codecs", "encode"): self.plain(codecs.encode, str, "latin1"),
         }
         if module in ("builtins", "__builtin__"):
-            allowed = {(module, "set"): set, (module, "complex"): complex, (module, "bytearray"): plain_bytearray}
+            allowed = {
+                (module, "set"): self.plain(set, (list, tuple)), (module, "complex"): self.plain(complex, (int, float), (int, float)),
+                (module, "bytearray"): self.plain(bytearray, (bytes, str), "latin1"), (module, "bytes"): self.plain(bytes, (bytes, tuple, list)),
+            }
         if module == "torch" and name in DTYPES:
             return DTYPES[name]
         if module == "torch" and name.endswith("Storage"):
@@ -177,9 +188,7 @@ class Reader(pickle._Unpickler):
         repeated = [size > 1 and stride == 0 for size, stride in zip(shape, strides)]
         result = storage._part(offset, [1 if repeat else size for size, repeat in zip(shape, repeated)], [stride or 1 for stride in strides])
         if any(repeated):
-            self.copied += math.prod(shape)
-            if self.copied > MOST_COPIED:
-                raise RuntimeError("the file has tensors made with expand() that would need too much memory. Save x.clone() instead")
+            self.count(math.prod(shape))
             result = result.expand(*shape)
         return result.requires_grad_() if requires_grad else result
 

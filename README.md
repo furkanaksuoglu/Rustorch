@@ -82,6 +82,17 @@ python examples/cnn.py
 
 It gets 98.1% of the new pictures right. The first run downloads the pictures (11 MB) to the folder `mnist`.
 
+### Update a GPT after an edit
+
+[examples/edits.rs](examples/edits.rs) is an experiment in Rust. Its GPT has random weights, and each letter looks
+back only 16 letters, so an inserted letter can change at most the 45 letters after it. Only those are computed again,
+and the result is bit for bit what the same code gives for the whole text. In a text of 10,000 letters this takes
+0.6 ms with one thread on a recent Mac, and computing everything after the edit takes 69 ms.
+
+```sh
+cargo run --release --example edits
+```
+
 ## What works and what is missing
 
 | | Works | Missing |

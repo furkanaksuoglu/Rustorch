@@ -5,7 +5,7 @@
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
 use crate::backend::{UnaryOp, Windows};
-use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex};
+use crate::{layout, Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_2_SQRT_PI;
@@ -341,7 +341,16 @@ fn unary_gradient(
 
 /// Repeat a reduction's `gradient`, first given the shape `kept`, over the `input`.
 fn expand(gradient: &Tensor, kept: &[usize], input: &Edge) -> Result<Tensor, TensorError> {
-    Tensor::ones_dtype(input.shape.clone(), input.dtype)?.mul(&with_shape(gradient, kept)?)
+    let gradient = with_shape(gradient, kept)?;
+    let strides = gradient.broadcast_strides(input.shape.len())?;
+    let values = gradient.storage_as(input.dtype)?;
+    Ok(Tensor {
+        storage: values.gather_view(0, &input.shape, &strides)?.into(),
+        offset: 0,
+        node: None,
+        shape: input.shape.clone(),
+        strides: layout(&input.shape)?.1,
+    })
 }
 
 /// Sum the dimensions that broadcasting added, giving a gradient of the input's `shape`.

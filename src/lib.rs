@@ -707,22 +707,10 @@ impl Tensor {
             let start = if len == 0 { 0 } else { self.offset };
             return Ok(Arc::new(storage.slice(start, len)?));
         }
-        // shortcut: strided tensors are copied through an offset table before any math; add
-        // strided kernels if math on transposed or stepped tensors must be fast.
-        Ok(Arc::new(storage.gather(&self.offsets()?)?))
-    }
-
-    /// The storage position of every element in row-major order.
-    fn offsets(&self) -> Result<Vec<usize>, TensorError> {
-        let axes: Vec<_> = self
-            .shape
-            .iter()
-            .copied()
-            .zip(self.strides.iter().copied())
-            .collect();
-        let mut offsets = axis_offsets(&axes)?;
-        offsets.iter_mut().for_each(|offset| *offset += self.offset);
-        Ok(offsets)
+        // shortcut: strided tensors are copied before any math; add strided kernels if math on
+        // transposed or stepped tensors must be fast.
+        let copy = storage.gather_view(self.offset, &self.shape, &self.strides)?;
+        Ok(Arc::new(copy))
     }
 
     /// `dense()` converted to `dtype`.
@@ -1777,22 +1765,23 @@ impl Tensor {
             }
             _ => value.storage_as(dtype)?,
         };
-        // Offsets for the dimensions the value has; they repeat over the ones before.
-        let strides = broadcast_strides(shape, &layout(shape)?.1, shape.len());
-        let axes: Vec<_> = target_shape[covered..]
-            .iter()
-            .copied()
-            .zip(strides)
-            .collect();
-        let positions;
+        let strides = broadcast_strides(shape, &layout(shape)?.1, target_shape.len());
         let positions = match target {
             IndexTarget::View(view) => {
-                positions = view.offsets()?;
-                &positions
+                return self.storage.write(|output| {
+                    output.scatter_view(view.offset, &view.shape, &view.strides, &storage, &strides)
+                })
             }
             IndexTarget::Elements { offsets, .. } => offsets,
         };
         if !positions.is_empty() {
+            // Offsets for the dimensions the value has; they repeat over the ones before.
+            let axes: Vec<_> = target_shape
+                .iter()
+                .copied()
+                .zip(strides)
+                .skip(covered)
+                .collect();
             let offsets = axis_offsets(&axes)?;
             self.storage
                 .write(|output| output.scatter(positions, &storage, &offsets))?;

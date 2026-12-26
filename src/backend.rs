@@ -164,7 +164,7 @@ macro_rules! numeric_cast {
 
 numeric_cast!(i64, f32, f64);
 
-fn convert<S: Copy, T>(input: &[S], convert: fn(S) -> T) -> Result<Vec<T>, TensorError> {
+fn convert<S: Copy, T>(input: &[S], convert: impl Fn(S) -> T) -> Result<Vec<T>, TensorError> {
     let mut data = reserve(input.len())?;
     data.extend(input.iter().map(|&value| convert(value)));
     Ok(data)
@@ -350,20 +350,6 @@ pub enum Comparison {
     Le,
     Gt,
     Ge,
-}
-
-impl Comparison {
-    /// IEEE comparison: NaN is unequal to everything and unordered, and -0.0 == +0.0.
-    fn apply<T: PartialOrd>(self, left: T, right: T) -> bool {
-        match self {
-            Self::Eq => left == right,
-            Self::Ne => left != right,
-            Self::Lt => left < right,
-            Self::Le => left <= right,
-            Self::Gt => left > right,
-            Self::Ge => left >= right,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -643,19 +629,48 @@ impl ReduceOp {
             Self::Mean => pairwise_sum(values).div_len(values.len()),
             Self::Prod => values.iter().fold(T::ONE, |acc, &value| acc.mul(value)),
             Self::Amax | Self::Amin => {
-                let (name, fold): (_, fn(T, T) -> T) = match self {
-                    Self::Amax => ("amax", Arith::maximum),
-                    _ => ("amin", Arith::minimum),
-                };
-                let (&first, rest) = values.split_first().ok_or_else(|| {
-                    TensorError(format!(
+                let largest = matches!(self, Self::Amax);
+                if values.is_empty() {
+                    let name = if largest { "amax" } else { "amin" };
+                    return Err(TensorError(format!(
                         "{name}(): Expected reduction dim to be specified for input.numel() == 0."
-                    ))
-                })?;
-                rest.iter().fold(first, |acc, &value| fold(acc, value))
+                    )));
+                }
+                if largest {
+                    extremum(values, |x, best| x > best, T::maximum)
+                } else {
+                    extremum(values, |x, best| x < best, T::minimum)
+                }
             }
         })
     }
+}
+
+/// How many numbers sums and extrema handle side by side, so that the compiler uses vector
+/// instructions. It must be known at compile time; 32 was the fastest for long inputs.
+const SIDE_BY_SIDE: usize = 32;
+
+/// The largest or smallest of `values`, which must not be empty. `exact` also handles NaN and
+/// the sign of zero; it is only needed if one of them could be the result.
+fn extremum<T: Arith>(values: &[T], better: impl Fn(T, T) -> bool, exact: impl Fn(T, T) -> T) -> T {
+    let (mut best, mut nan) = ([values[0]; SIDE_BY_SIDE], [T::ZERO; SIDE_BY_SIDE]);
+    let (chunks, rest) = values.as_chunks::<SIDE_BY_SIDE>();
+    let mut visit = |chunk: &[T]| {
+        for ((best, nan), &x) in best.iter_mut().zip(&mut nan).zip(chunk) {
+            *best = if better(x, *best) { x } else { *best };
+            *nan = if is_nan(&x) { x } else { *nan };
+        }
+    };
+    chunks.iter().for_each(|chunk| visit(chunk));
+    visit(rest);
+    let result = best
+        .into_iter()
+        .reduce(|a, b| if better(b, a) { b } else { a })
+        .unwrap_or(values[0]);
+    if result == T::ZERO || is_nan(&result) || nan.iter().any(is_nan) {
+        return values[1..].iter().fold(values[0], |a, &b| exact(a, b));
+    }
+    result
 }
 
 /// Pairwise summation: floating-point error grows with log2(n) rather than n.
@@ -664,9 +679,43 @@ fn pairwise_sum<T: Arith>(values: &[T]) -> T {
     if values.len() <= 8 {
         // Starting from +0.0 makes an all-negative-zero sum +0.0, as in PyTorch.
         values.iter().fold(T::ZERO, |acc, &value| acc.add(value))
+    } else if (SIDE_BY_SIDE..=16 * SIDE_BY_SIDE).contains(&values.len()) {
+        // Many short sums side by side, which the compiler turns into vector instructions.
+        let mut sums = [T::ZERO; SIDE_BY_SIDE];
+        let (chunks, rest) = values.as_chunks::<SIDE_BY_SIDE>();
+        for chunk in chunks {
+            for (sum, &value) in sums.iter_mut().zip(chunk) {
+                *sum = sum.add(value);
+            }
+        }
+        let (parts, _) = sums.as_chunks::<8>();
+        parts
+            .iter()
+            .fold(pairwise_sum(rest), |sum, part| sum.add(pairwise_sum(part)))
     } else {
         let (left, right) = values.split_at(values.len() / 2);
         pairwise_sum(left).add(pairwise_sum(right))
+    }
+}
+
+/// Add the rows of `input` that start at `offsets` to `sums`, which must be zeros, in the order
+/// of `pairwise_sum`.
+fn sum_rows<T: Arith>(input: &[T], offsets: &[usize], sums: &mut [T]) {
+    let add = |sums: &mut [T], row: &[T]| {
+        for (sum, &value) in sums.iter_mut().zip(row) {
+            *sum = sum.add(value);
+        }
+    };
+    if offsets.len() <= 8 {
+        for &offset in offsets {
+            add(sums, &input[offset..offset + sums.len()]);
+        }
+    } else {
+        let (first, second) = offsets.split_at(offsets.len() / 2);
+        sum_rows(input, first, sums);
+        let mut others = vec![T::ZERO; sums.len()];
+        sum_rows(input, second, &mut others);
+        add(sums, &others);
     }
 }
 
@@ -684,6 +733,24 @@ fn gather_reduce<T: Arith>(
     {
         for &base in bases {
             output.push(operation.apply(&input[base..base + offsets.len()])?);
+        }
+        return Ok(output);
+    }
+    // Outputs that are next to each other have inputs that are too, so add whole rows.
+    let width = bases
+        .iter()
+        .zip(0..)
+        .take_while(|&(&base, i)| base == i)
+        .count();
+    let sums = matches!(operation, ReduceOp::Sum | ReduceOp::Mean);
+    if width > 1 && sums && !offsets.is_empty() {
+        output.resize(bases.len(), T::ZERO);
+        for (sums, bases) in output.chunks_mut(width).zip(bases.chunks(width)) {
+            sum_rows(&input[bases[0]..], offsets, sums);
+            if let ReduceOp::Mean = operation {
+                sums.iter_mut()
+                    .for_each(|sum| *sum = sum.div_len(offsets.len()));
+            }
         }
         return Ok(output);
     }
@@ -1180,15 +1247,43 @@ fn where_values<T: Copy>(
     let mut data = reserve(shape.iter().product())?;
     let strides = strides.each_ref().map(Vec::as_slice);
     for_each_run(shape, strides, |[c, i, o], [by_c, by_i, by_o], len| {
-        data.extend((0..len).map(|index| {
-            // Reading both values first avoids a branch, which random masks make slow.
-            let (yes, no) = (input[i + index * by_i], other[o + index * by_o]);
-            if condition[c + index * by_c] {
-                yes
-            } else {
-                no
+        // Choosing between two values that are read already avoids a branch, which random masks
+        // make slow.
+        let choose = |condition: bool, yes: T, no: T| if condition { yes } else { no };
+        if (by_c, by_i.max(by_o)) != (1, 1) {
+            data.extend((0..len).map(|index| {
+                let (yes, no) = (input[i + index * by_i], other[o + index * by_o]);
+                choose(condition[c + index * by_c], yes, no)
+            }));
+            return;
+        }
+        // Steps are 0 or 1 here. Each loop below compiles to vector instructions.
+        let condition = condition[c..c + len].iter();
+        let (inputs, others) = (&input[i..], &other[o..]);
+        match (by_i, by_o) {
+            (1, 1) => data.extend(
+                condition
+                    .zip(&inputs[..len])
+                    .zip(&others[..len])
+                    .map(|((&c, &yes), &no)| choose(c, yes, no)),
+            ),
+            (1, _) => {
+                let no = others[0];
+                data.extend(
+                    condition
+                        .zip(&inputs[..len])
+                        .map(|(&c, &yes)| choose(c, yes, no)),
+                );
             }
-        }));
+            _ => {
+                let yes = inputs[0];
+                data.extend(
+                    condition
+                        .zip(&others[..len])
+                        .map(|(&c, &no)| choose(c, yes, no)),
+                );
+            }
+        }
     });
     Ok(data)
 }
@@ -1199,17 +1294,28 @@ fn compare_values<T: Arith>(
     comparison: Comparison,
     layout: Option<&BroadcastLayout<'_>>,
 ) -> Result<Vec<bool>, TensorError> {
-    match layout {
-        Some(layout) => broadcast_map(left, right, layout, |x, y| comparison.apply(x, y)),
-        None => {
-            let mut data = reserve(left.len())?;
-            data.extend(
-                left.iter()
-                    .zip(right)
-                    .map(|(&x, &y)| comparison.apply(x, y)),
-            );
-            Ok(data)
+    fn run<T: Arith>(
+        left: &[T],
+        right: &[T],
+        layout: Option<&BroadcastLayout<'_>>,
+        compare: impl Fn(T, T) -> bool,
+    ) -> Result<Vec<bool>, TensorError> {
+        if let Some(layout) = layout {
+            return broadcast_map(left, right, layout, compare);
         }
+        let mut data = reserve(left.len())?;
+        data.extend(left.iter().zip(right).map(|(&x, &y)| compare(x, y)));
+        Ok(data)
+    }
+    // Choosing the comparison outside the loop lets the compiler vectorize each one. As in IEEE
+    // 754, NaN is unequal to everything and unordered, and -0.0 == +0.0.
+    match comparison {
+        Comparison::Eq => run(left, right, layout, |x, y| x == y),
+        Comparison::Ne => run(left, right, layout, |x, y| x != y),
+        Comparison::Lt => run(left, right, layout, |x, y| x < y),
+        Comparison::Le => run(left, right, layout, |x, y| x <= y),
+        Comparison::Gt => run(left, right, layout, |x, y| x > y),
+        Comparison::Ge => run(left, right, layout, |x, y| x >= y),
     }
 }
 
@@ -1347,6 +1453,63 @@ impl Storage {
             output.extend_from_slice(&input[start..start + len]);
             output
         }))
+    }
+
+    /// The elements of a view, in row-major order.
+    pub fn gather_view(
+        &self,
+        start: usize,
+        shape: &[usize],
+        strides: &[usize],
+    ) -> Result<Self, TensorError> {
+        Ok(keep_dtype!(self, input => {
+            let mut output = reserve(shape.iter().product())?;
+            for_each_run(shape, [strides], |[offset], [step], len| {
+                let from = start + offset;
+                if step == 1 {
+                    output.extend_from_slice(&input[from..from + len]);
+                } else {
+                    output.extend((0..len).map(|index| input[from + index * step]));
+                }
+            });
+            output
+        }))
+    }
+
+    /// Write `values`, whose strides broadcast them to `shape`, to the elements of a view.
+    pub fn scatter_view(
+        &mut self,
+        start: usize,
+        shape: &[usize],
+        strides: &[usize],
+        values: &Self,
+        value_strides: &[usize],
+    ) -> Result<(), TensorError> {
+        let (Self::Cpu(output), Self::Cpu(values)) = (self, values);
+        macro_rules! write {
+            ($output:expr, $values:expr) => {
+                for_each_run(
+                    shape,
+                    [strides, value_strides],
+                    |[to, from], [by, step], len| {
+                        let to = start + to;
+                        if (by, step) == (1, 1) {
+                            $output[to..to + len].copy_from_slice(&$values[from..from + len]);
+                        } else {
+                            (0..len).for_each(|i| $output[to + i * by] = $values[from + i * step]);
+                        }
+                    },
+                )
+            };
+        }
+        match (output, values) {
+            (CpuData::Bool(o), CpuData::Bool(v)) => write!(o, v),
+            (CpuData::Int64(o), CpuData::Int64(v)) => write!(o, v),
+            (CpuData::Float32(o), CpuData::Float32(v)) => write!(o, v),
+            (CpuData::Float64(o), CpuData::Float64(v)) => write!(o, v),
+            _ => return Err(TensorError("Assigned values must share a dtype".into())),
+        }
+        Ok(())
     }
 
     /// A new storage holding the elements at `offsets`, in order.

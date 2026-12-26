@@ -84,3 +84,22 @@ fn per_dtype_rules_apply_along_dims() {
     let ints = Tensor::from_vec(vec![1i64, 2, 3, 4], vec![2, 2]).unwrap();
     assert!(ints.mean_dims(&[0], false).is_err());
 }
+
+#[test]
+fn sums_over_a_middle_dimension() {
+    // Nothing to add: every sum is 0, also in the second block.
+    let empty = Tensor::zeros(vec![2, 0, 3]).unwrap();
+    let sums = empty.sum_dims(&[1], false).unwrap();
+    assert_eq!(
+        (sums.shape.clone(), sums.cpu_data().unwrap()),
+        (vec![2, 3], vec![0.0; 6])
+    );
+    let means = empty.mean_dims(&[1], false).unwrap().cpu_data().unwrap();
+    assert!(means.len() == 6 && means.iter().all(|mean| mean.is_nan()));
+
+    // 20 rows, more than are added in one go, in each of two blocks.
+    let data: Vec<f32> = (0..2 * 20 * 3).map(|index| index as f32).collect();
+    let sums = Tensor::new(data, vec![2, 20, 3]).unwrap();
+    let sums = sums.sum_dims(&[1], false).unwrap().cpu_data().unwrap();
+    assert_eq!(sums, [570.0, 590.0, 610.0, 1770.0, 1790.0, 1810.0]);
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Convolution
+
+- Add `rustorch.nn.Conv2d(in_channels, out_channels, kernel_size, stride=1, padding=0)` and `rustorch.nn.functional.conv2d`, with gradients. `kernel_size`, `stride` and `padding` are an int or a pair for the height and the width. The starting weights are PyTorch's for the same `manual_seed`. In Rust, use `conv2d` and `Conv2d`.
+- Not supported yet: `dilation`, `groups`, `padding_mode`, and the paddings `"same"` and `"valid"`. `bias` must be given by name.
+- Known differences: a negative `stride` or `padding` is already an error when the layer is created. For images with 0 channels the result has all output channels, filled with the bias, where PyTorch gives it 0 channels.
+
 ## Unreleased — Faster matrix products
 
 - `matmul`, `@` and `nn.Linear` are about twice as fast on a Mac when the left matrix has 12 or more rows. The results are the same, bit for bit.

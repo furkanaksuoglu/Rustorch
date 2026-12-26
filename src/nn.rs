@@ -179,6 +179,34 @@ impl LayerNorm {
     }
 }
 
+/// The starting weights of `Linear` and `Conv2d`, of the given `shape`, and the bias, one number
+/// for each output.
+pub(crate) fn random_parameters(
+    shape: Vec<usize>,
+    bias: bool,
+    dtype: DType,
+) -> Result<(Tensor, Option<Tensor>), TensorError> {
+    let outputs = shape[0];
+    let inputs: f64 = shape[1..].iter().map(|&size| size as f64).product();
+    // Both bounds are 1 / sqrt(in), but PyTorch rounds the first one differently.
+    let slope = 5f64.sqrt();
+    let gain = (2.0 / (1.0 + slope * slope)).sqrt();
+    let weight_bound = 3f64.sqrt() * (gain / inputs.sqrt());
+    let bias_bound = if inputs > 0.0 {
+        1.0 / inputs.sqrt()
+    } else {
+        0.0
+    };
+    let parameter = |shape, bound: f64| {
+        let mut tensor = Tensor::uniform(shape, -bound, bound, dtype)?;
+        tensor.set_requires_grad(true)?;
+        Ok(tensor)
+    };
+    let weight = parameter(shape, weight_bound)?;
+    let bias = bias.then(|| parameter(vec![outputs], bias_bound));
+    Ok((weight, bias.transpose()?))
+}
+
 /// A fully connected layer, like `torch.nn.Linear`.
 pub struct Linear {
     /// Shape (out, in).
@@ -195,27 +223,8 @@ impl Linear {
         bias: bool,
         dtype: DType,
     ) -> Result<Self, TensorError> {
-        let inputs = in_features as f64;
-        // Both bounds are 1 / sqrt(in), but PyTorch rounds the first one differently.
-        let slope = 5f64.sqrt();
-        let gain = (2.0 / (1.0 + slope * slope)).sqrt();
-        let weight_bound = 3f64.sqrt() * (gain / inputs.sqrt());
-        let bias_bound = if in_features > 0 {
-            1.0 / inputs.sqrt()
-        } else {
-            0.0
-        };
-        let parameter = |shape, bound: f64| {
-            let mut tensor = Tensor::uniform(shape, -bound, bound, dtype)?;
-            tensor.set_requires_grad(true)?;
-            Ok(tensor)
-        };
-        Ok(Self {
-            weight: parameter(vec![out_features, in_features], weight_bound)?,
-            bias: bias
-                .then(|| parameter(vec![out_features], bias_bound))
-                .transpose()?,
-        })
+        let (weight, bias) = random_parameters(vec![out_features, in_features], bias, dtype)?;
+        Ok(Self { weight, bias })
     }
 
     pub fn forward(&self, input: &Tensor) -> Result<Tensor, TensorError> {

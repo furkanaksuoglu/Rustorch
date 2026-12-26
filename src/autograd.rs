@@ -4,7 +4,7 @@
 //! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
-use crate::backend::UnaryOp;
+use crate::backend::{UnaryOp, Windows};
 use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -78,6 +78,8 @@ pub(crate) enum Rule {
     Permute(Vec<usize>),
     /// Basic indexing: the result's offset and strides within a contiguous input.
     Slice(usize, Vec<usize>),
+    /// Cutting images into patches for `conv2d`.
+    Windows(Windows),
     /// Index tensors: the position of each result element in a contiguous input.
     Elements(Mutex<Option<Arc<Vec<usize>>>>),
     /// `where`, `clamp`, `maximum` and `minimum`: each result element comes from one input.
@@ -501,6 +503,12 @@ impl Node {
                 // A caller can change the public `shape` of a view after it was recorded.
                 part.validate()?;
                 result.assign(&IndexTarget::View(part), &gradient)?;
+                vec![Some(result)]
+            }
+            Rule::Windows(windows) => {
+                let input = &self.inputs[0];
+                let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                result.storage = gradient.dense()?.add_windows(windows)?.into();
                 vec![Some(result)]
             }
             Rule::Elements(offsets) => {

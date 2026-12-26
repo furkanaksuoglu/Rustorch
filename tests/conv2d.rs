@@ -1,0 +1,99 @@
+use rustorch::{conv2d, Conv2d, DType, Tensor};
+
+fn numbers(shape: Vec<usize>, start: usize) -> Tensor {
+    let data: Vec<f64> = (0..shape.iter().product())
+        .map(|index| ((index * 7 + start) % 11) as f64 - 4.0)
+        .collect();
+    Tensor::from_vec(data, shape).unwrap()
+}
+
+#[test]
+fn one_filter_adds_each_patch() {
+    let image = Tensor::from_vec((1..=9).map(f64::from).collect(), vec![1, 3, 3]).unwrap();
+    let ones = Tensor::ones_dtype(vec![1, 1, 2, 2], DType::Float64).unwrap();
+    let sums = conv2d(&image, &ones, None, [1, 1], [0, 0]).unwrap();
+    assert_eq!(sums.shape, [1, 2, 2]);
+    assert_eq!(sums.cpu_values::<f64>().unwrap(), [12.0, 16.0, 24.0, 28.0]);
+    let padded = conv2d(&image, &ones, None, [2, 2], [1, 1]).unwrap();
+    assert_eq!(padded.cpu_values::<f64>().unwrap(), [1.0, 5.0, 11.0, 28.0]);
+}
+
+/// Compares every result with the definition of a convolution.
+#[test]
+fn equals_the_definition() {
+    let sizes = [1, 2, 3];
+    for (kernel_height, kernel_width) in sizes.iter().flat_map(|&a| sizes.map(|b| (a, b))) {
+        for (stride, padding) in [([1, 1], [0, 0]), ([2, 1], [0, 2]), ([1, 3], [4, 1])] {
+            let (image, weight) = (
+                numbers(vec![2, 2, 4, 5], 1),
+                numbers(vec![3, 2, kernel_height, kernel_width], 6),
+            );
+            let result = conv2d(&image, &weight, None, stride, padding).unwrap();
+            let [_, _, height, width] = result.shape[..] else {
+                panic!("a result of shape {:?}", result.shape)
+            };
+            assert_eq!(height, (4 + 2 * padding[0] - kernel_height) / stride[0] + 1);
+            assert_eq!(width, (5 + 2 * padding[1] - kernel_width) / stride[1] + 1);
+            let (pixels, filters) = (
+                image.cpu_values::<f64>().unwrap(),
+                weight.cpu_values::<f64>().unwrap(),
+            );
+            let mut expected = Vec::new();
+            for index in 0..2 * 3 * height * width {
+                let (batch, filter) = (index / (3 * height * width), index / (height * width) % 3);
+                let (top, left) = (
+                    index / width % height * stride[0],
+                    index % width * stride[1],
+                );
+                let mut sum = 0.0;
+                for (position, value) in filters
+                    .chunks_exact(2 * kernel_height * kernel_width)
+                    .nth(filter)
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                {
+                    let channel = position / (kernel_height * kernel_width);
+                    let y = top + position / kernel_width % kernel_height;
+                    let x = left + position % kernel_width;
+                    let inside = (padding[0]..padding[0] + 4).contains(&y)
+                        && (padding[1]..padding[1] + 5).contains(&x);
+                    if inside {
+                        let row = (batch * 2 + channel) * 4 + y - padding[0];
+                        sum += value * pixels[row * 5 + x - padding[1]];
+                    }
+                }
+                expected.push(sum);
+            }
+            assert_eq!(result.cpu_values::<f64>().unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn wrong_sizes_are_errors_and_not_panics() {
+    let (image, weight) = (numbers(vec![1, 4, 4], 0), numbers(vec![1, 1, 3, 3], 0));
+    let run = |stride, padding| conv2d(&image, &weight, None, stride, padding);
+    assert!(run([0, 1], [0, 0]).is_err());
+    assert!(run([1, 1], [usize::MAX, 0]).is_err());
+    assert!(run([1, 1], [usize::MAX / 2, 0]).is_err());
+    assert!(run([1, 1], [1 << 31, 1 << 31]).is_err());
+    assert_eq!(run([usize::MAX, 9], [0, 0]).unwrap().shape, [1, 1, 1]);
+    let none = Tensor::zeros_dtype(vec![0, 1, 4, 4], DType::Float64).unwrap();
+    assert!(conv2d(&none, &weight, None, [1, 1], [1 << 31, 1 << 31]).is_err());
+}
+
+#[test]
+fn the_layer_trains() {
+    let layer = Conv2d::new(2, 3, [3, 3], [1, 1], [1, 1], true, DType::Float64).unwrap();
+    let output = layer.forward(&numbers(vec![2, 2, 4, 4], 3)).unwrap();
+    assert_eq!(output.shape, [2, 3, 4, 4]);
+    output.sum().unwrap().backward().unwrap();
+    let [weight, bias] = layer.parameters()[..] else {
+        panic!("expected a weight and a bias")
+    };
+    assert_eq!(weight.grad().unwrap().shape, [3, 2, 3, 3]);
+    // Every one of the 2 x 4 x 4 positions adds the bias once.
+    let bias = bias.grad().unwrap().cpu_values::<f64>().unwrap();
+    assert_eq!(bias, [32.0; 3]);
+}

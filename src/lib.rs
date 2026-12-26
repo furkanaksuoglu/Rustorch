@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 mod autograd;
 mod backend;
+mod conv;
 mod losses;
 mod nn;
 mod optim;
@@ -28,6 +29,7 @@ pub use autograd::no_grad;
 use autograd::Rule;
 use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
 pub use backend::{Comparison, DType, Device, Element};
+pub use conv::{conv2d, Conv2d};
 pub use losses::Reduction;
 pub use nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};

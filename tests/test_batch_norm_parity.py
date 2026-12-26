@@ -59,11 +59,17 @@ def test_batch_norm(name, layer, shape, dtype):
     compare(results, 20 * limit(dtype))
 
 
+def test_batch_norm_of_equal_numbers():
+    x = rustorch.tensor([[5.0], [5.0], [5.0]])
+    assert rustorch.nn.BatchNorm1d(1)(x).tolist() == [[0.0]] * 3
+
+
 def test_batch_norm_of_special_numbers():
     results = []
     for lib in LIBRARIES:
         model = lib.nn.BatchNorm1d(4)
-        x = make(lib, [1.0, 5.0, float("nan"), 1e10, 2.0, 5.0, 1.0, -1e10, 4.0, 5.0, 0.0, 1e10], (3, 4), "float32")
+        # The equal numbers are 0: for others, PyTorch rounds differently on each system.
+        x = make(lib, [1.0, 0.0, float("nan"), 1e10, 2.0, 0.0, 1.0, -1e10, 4.0, 0.0, 0.0, 1e10], (3, 4), "float32")
         results.append([model(x).detach(), *buffers(model)])
     compare(results)
 

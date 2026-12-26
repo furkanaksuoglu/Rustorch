@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Faster matrix products
+
+- `matmul`, `@` and `nn.Linear` are about twice as fast on a Mac when the left matrix has 12 or more rows. The results are the same, bit for bit.
+
 ## Unreleased — Faster broadcasting
 
 - Operations between tensors of different shapes, or with a number, are much faster, and so are `where`, `masked_fill`, and sums and means over the last dimensions. On a Mac, `LayerNorm` is about 8 times faster, `GELU` about 4 times, and training the small GPT twice as fast. The results are the same, bit for bit.

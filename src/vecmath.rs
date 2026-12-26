@@ -79,6 +79,45 @@ exponential!(double, f64, i64, bias 1023, mantissa 52, round 6755399441055744.0,
     factors [6227020800.0, 479001600.0, 39916800.0, 3628800.0, 362880.0, 40320.0, 5040.0, 720.0,
         120.0, 24.0, 6.0, 2.0]);
 
+/// The natural logarithm, by the method of the Cephes library: x = 2^n (1 + m) with 1 + m between
+/// the square roots of 1/2 and 2, and a polynomial for ln(1 + m).
+#[inline(always)]
+pub fn ln(x: f32) -> f32 {
+    // Numbers below the normal range have fewer bits; multiplying makes them normal.
+    let small = x < f32::MIN_POSITIVE;
+    let normal = if small { x * 8_388_608.0 } else { x };
+    let bits = normal.to_bits();
+    let n = (bits >> 23) as i32 - if small { 126 + 23 } else { 126 };
+    // The same digits between 1/2 and 1.
+    let half = f32::from_bits(bits & 0x007f_ffff | 0x3f00_0000);
+    let low = half < std::f32::consts::FRAC_1_SQRT_2;
+    let n = (n - i32::from(low)) as f32;
+    let m = if low { half + half - 1.0 } else { half - 1.0 };
+    let factors: [f32; 9] = [
+        7.037_683_6e-2,
+        -1.151_461e-1,
+        1.167_699_9e-1,
+        -1.242_014_1e-1,
+        1.424_932_3e-1,
+        -1.666_805_8e-1,
+        2.000_071_5e-1,
+        -2.499_999_4e-1,
+        3.333_333e-1,
+    ];
+    let mut p = 0.0f32;
+    for factor in factors {
+        p = mul_add!(p, m, factor);
+    }
+    // ln 2 in two parts, so that adding n ln 2 loses no digits.
+    let square = m * m;
+    let p = mul_add!(p * m, square, n * -2.121_944_4e-4);
+    let result = mul_add!(n, 0.693_359_4, m + mul_add!(square, -0.5, p));
+    let result = if x == 0.0 { f32::NEG_INFINITY } else { result };
+    // Keeps infinity, and NaN fails both comparisons.
+    let result = if x < f32::INFINITY { result } else { x };
+    if x < 0.0 { f32::NAN } else { result }
+}
+
 /// `erf` = 1 - e^(-x P(x)), with a polynomial P fitted to -ln(erfc(x)) / x between 0 and 4.
 #[inline(always)]
 pub fn erf(x: f32) -> f32 {
@@ -158,6 +197,28 @@ mod tests {
             let size = limit * f64::powi(0.999, index / 2);
             if index % 2 == 0 { size } else { -size }
         })
+    }
+
+    #[test]
+    fn logarithms_of_all_kinds_of_numbers() {
+        // A prime step reaches every exponent, also below the normal range, with many digits.
+        let all = (1..f32::INFINITY.to_bits()).step_by(1_009);
+        for x in all.chain(0x3f7f_0000..0x3f81_0000).map(f32::from_bits) {
+            let (got, exact) = (ln(x), f64::from(x).ln());
+            let digit = f64::from((exact as f32).abs().next_up() - (exact as f32).abs());
+            let wrong = (f64::from(got) - exact).abs() / digit;
+            assert!(wrong < 1.0, "ln({x:e}) = {got}, {wrong} digits off");
+        }
+        assert_eq!(ln(1.0).to_bits(), 0);
+        assert_eq!(
+            [0.0, -0.0, f32::INFINITY].map(ln),
+            [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY]
+        );
+        assert!(
+            [-1.0, -1e-45, f32::NEG_INFINITY, f32::NAN]
+                .iter()
+                .all(|&x| ln(x).is_nan())
+        );
     }
 
     #[test]

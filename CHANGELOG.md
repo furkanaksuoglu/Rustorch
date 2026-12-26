@@ -6,6 +6,7 @@
 - Results are the same, bit for bit, for any number of threads. A process made by `fork` uses one thread.
 - On a Mac with an M4 chip, a training step of a small CNN takes 2.3 ms with 4 threads instead of 3.6 ms with one, and a step of a small GPT 3.5 ms instead of 4.7 ms.
 - `Adam` and `AdamW` change their numbers in place: a step for a million numbers is 3 times faster with one thread and 7 times with four. `amax`, `amin` and `prod` over the first dimensions are 2 to 17 times faster with one thread if the other dimensions have many elements.
+- `clamp`, `prod`, float32 `log`, `SGD`, copies of transposed matrices, and `softmax` over other dimensions than the last are several times faster with one thread too. Their results can differ from earlier versions in the last digits.
 - An operation never uses more than 256 threads. Random numbers and the gradient of `embedding` use one. On macOS, Accelerate decides itself how to calculate float matrix products.
 
 ## Unreleased — Pooling

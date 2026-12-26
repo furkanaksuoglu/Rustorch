@@ -340,37 +340,22 @@ fn is_nan<T: PartialOrd>(value: &T) -> bool {
     value.partial_cmp(value).is_none()
 }
 
-impl BinaryOp {
-    fn apply<T: Arith>(self, left: T, right: T) -> T {
-        match self {
-            Self::Add => left.add(right),
-            Self::Sub => left.sub(right),
-            Self::Mul => left.mul(right),
-            Self::Div => left.div(right),
-            Self::Maximum => left.maximum(right),
-            Self::Minimum => left.minimum(right),
-            Self::BitAnd => left.bitand(right),
-            Self::BitOr => left.bitor(right),
-            Self::BitXor => left.bitxor(right),
-            // Ties keep `left`, so a -0.0 input survives a +0.0 bound, like PyTorch's scalar loop.
-            Self::ClampMin if is_nan(&right) => right,
-            Self::ClampMax if is_nan(&right) => right,
-            Self::ClampMin | Self::ClampMinScalar => {
-                if left < right {
-                    right
-                } else {
-                    left
-                }
-            }
-            Self::ClampMax | Self::ClampMaxScalar => {
-                if left > right {
-                    right
-                } else {
-                    left
-                }
-            }
-        }
-    }
+/// Ties keep `x`, so a -0.0 input survives a +0.0 bound, like PyTorch's scalar loop.
+fn at_least<T: Arith>(x: T, bound: T) -> T {
+    std::hint::select_unpredictable(x < bound, bound, x)
+}
+
+fn at_most<T: Arith>(x: T, bound: T) -> T {
+    std::hint::select_unpredictable(x > bound, bound, x)
+}
+
+/// For bounds that are tensors: a NaN there is the result.
+fn at_least_or_nan<T: Arith>(x: T, bound: T) -> T {
+    std::hint::select_unpredictable((x < bound) | is_nan(&bound), bound, x)
+}
+
+fn at_most_or_nan<T: Arith>(x: T, bound: T) -> T {
+    std::hint::select_unpredictable((x > bound) | is_nan(&bound), bound, x)
 }
 
 /// An elementwise comparison producing a bool tensor.
@@ -559,7 +544,7 @@ unsafe extern "C" {
 }
 
 macro_rules! float_arith {
-    ($($type:ty, $math:ident, $erf:expr, $extremum:expr);*) => {$(
+    ($($type:ty, $math:ident, $ln:expr, $erf:expr, $extremum:expr);*) => {$(
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -616,7 +601,7 @@ macro_rules! float_arith {
                 vecmath::$math::exp(self)
             }
             fn ln(self) -> Self {
-                <$type>::ln(self)
+                $ln(self)
             }
             fn sqrt(self) -> Self {
                 <$type>::sqrt(self)
@@ -636,8 +621,8 @@ macro_rules! float_arith {
 
 // SAFETY: this C function takes and returns plain numbers.
 float_arith!(
-    f32, single, vecmath::erf, vecmath::extremum;
-    f64, double, |x| unsafe { erf(x) }, |_, _| None
+    f32, single, vecmath::ln, vecmath::erf, vecmath::extremum;
+    f64, double, f64::ln, |x| unsafe { erf(x) }, |_, _| None
 );
 
 /// What an optimizer does to each element `x`, given an element of two other storages.
@@ -645,6 +630,8 @@ float_arith!(
 pub(super) enum Change {
     /// `x + weight * (first - x)`, computed from the nearer end as PyTorch does.
     Towards(f64),
+    /// `keep * x + rate * first`
+    Scaled { keep: f64, rate: f64 },
     /// `beta * x + (1 - beta) * first * first`
     AverageSquare(f64),
     /// `keep * x - rate * first / (sqrt(second) / correction + eps)`
@@ -672,7 +659,7 @@ impl ReduceOp {
             Self::Sum => shared_sum(values),
             // 0 / 0 yields NaN for an empty tensor, as in PyTorch.
             Self::Mean => shared_sum(values).div_len(values.len()),
-            Self::Prod => values.iter().fold(T::ONE, |acc, &value| acc.mul(value)),
+            Self::Prod => product(values),
             Self::Amax | Self::Amin => {
                 let largest = matches!(self, Self::Amax);
                 if values.is_empty() {
@@ -757,6 +744,23 @@ fn fold_halves<T: Copy, const LEN: usize>(mut parts: [T; LEN], join: impl Fn(T, 
 /// Wrapping int64 addition is associative, so the order does not matter there.
 fn pairwise_sum<T: Arith>(values: &[T]) -> T {
     pairwise_sum_by(values, values, |x, _| x)
+}
+
+/// The product of `values`, of `SIDE_BY_SIDE` interleaved parts at the same time.
+fn product<T: Arith>(values: &[T]) -> T {
+    let (blocks, rest) = values.as_chunks::<SIDE_BY_SIDE>();
+    let rest = rest.iter().fold(T::ONE, |all, &x| all.mul(x));
+    if blocks.is_empty() {
+        return rest;
+    }
+    let mut parts = [T::ONE; SIDE_BY_SIDE];
+    for block in blocks {
+        parts
+            .iter_mut()
+            .zip(block)
+            .for_each(|(part, &x)| *part = part.mul(x));
+    }
+    fold_halves(parts, T::mul).mul(rest)
 }
 
 /// `pairwise_sum` by several threads: each adds up some branches of the same tree, so that the
@@ -848,9 +852,18 @@ fn sum_rows<T: Arith>(input: &[T], offsets: &[usize], sums: &mut [T]) -> Result<
     } else {
         let (first, second) = offsets.split_at(offsets.len() / 2);
         sum_rows(input, first, sums)?;
-        let mut others = reserve_zeroed(sums.len())?;
-        sum_rows(input, second, &mut others)?;
-        add(sums, &others);
+        // Short rows need no allocation, which would take longer than adding them.
+        let (mut few, mut many);
+        few = [T::ZERO; 64];
+        let others = match few.get_mut(..sums.len()) {
+            Some(few) => few,
+            None => {
+                many = reserve_zeroed(sums.len())?;
+                &mut many[..]
+            }
+        };
+        sum_rows(input, second, others)?;
+        add(sums, others);
     }
     Ok(())
 }
@@ -900,6 +913,9 @@ fn gather_reduce<T: Arith>(
         );
     } else {
         for_rows((&mut output, 1), no_output(), grain, |first, output, _| {
+            if dense && offsets.len() < SIDE_BY_SIDE / 2 {
+                return reduce_short(input, operation, &bases[first..], offsets.len(), output);
+            }
             let mut slice = Vec::new();
             for (output, &base) in output.iter_mut().zip(&bases[first..]) {
                 let result = if dense {
@@ -916,6 +932,30 @@ fn gather_reduce<T: Arith>(
     match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
         Some(error) => Err(error),
         None => Ok(output),
+    }
+}
+
+/// The same results as `ReduceOp::apply` for rows of `len` elements, with little work around them.
+fn reduce_short<T: Arith>(
+    input: &[T],
+    operation: ReduceOp,
+    bases: &[usize],
+    len: usize,
+    output: &mut [T],
+) {
+    let rows = output.iter_mut().zip(bases);
+    let rows = rows.map(|(output, &base)| (output, &input[base..base + len]));
+    let sum = |row: &[T]| row.iter().fold(T::ZERO, |sum, &x| sum.add(x));
+    match operation {
+        ReduceOp::Sum => rows.for_each(|(output, row)| *output = sum(row)),
+        ReduceOp::Mean => rows.for_each(|(output, row)| *output = sum(row).div_len(len)),
+        ReduceOp::Prod => rows.for_each(|(output, row)| *output = product(row)),
+        ReduceOp::Amax => rows.for_each(|(output, row)| {
+            *output = row[1..].iter().fold(row[0], |best, &x| best.maximum(x));
+        }),
+        ReduceOp::Amin => rows.for_each(|(output, row)| {
+            *output = row[1..].iter().fold(row[0], |best, &x| best.minimum(x));
+        }),
     }
 }
 
@@ -1391,12 +1431,10 @@ fn contiguous_values<T: Arith>(
         BinaryOp::BitAnd => zip_map(left, right, CHEAP, T::bitand),
         BinaryOp::BitOr => zip_map(left, right, CHEAP, T::bitor),
         BinaryOp::BitXor => zip_map(left, right, CHEAP, T::bitxor),
-        BinaryOp::ClampMin
-        | BinaryOp::ClampMax
-        | BinaryOp::ClampMinScalar
-        | BinaryOp::ClampMaxScalar => {
-            zip_map(left, right, CHEAP, move |x, y| operation.apply(x, y))
-        }
+        BinaryOp::ClampMin => zip_map(left, right, CHEAP, at_least_or_nan),
+        BinaryOp::ClampMax => zip_map(left, right, CHEAP, at_most_or_nan),
+        BinaryOp::ClampMinScalar => zip_map(left, right, CHEAP, at_least),
+        BinaryOp::ClampMaxScalar => zip_map(left, right, CHEAP, at_most),
     }
 }
 
@@ -1412,7 +1450,15 @@ fn broadcast_values<T: Arith>(
         BinaryOp::Sub => broadcast_map(left, right, layout, T::sub),
         BinaryOp::Mul => broadcast_map(left, right, layout, T::mul),
         BinaryOp::Div => broadcast_map(left, right, layout, T::div),
-        _ => broadcast_map(left, right, layout, move |x, y| operation.apply(x, y)),
+        BinaryOp::Maximum => broadcast_map(left, right, layout, T::maximum),
+        BinaryOp::Minimum => broadcast_map(left, right, layout, T::minimum),
+        BinaryOp::BitAnd => broadcast_map(left, right, layout, T::bitand),
+        BinaryOp::BitOr => broadcast_map(left, right, layout, T::bitor),
+        BinaryOp::BitXor => broadcast_map(left, right, layout, T::bitxor),
+        BinaryOp::ClampMin => broadcast_map(left, right, layout, at_least_or_nan),
+        BinaryOp::ClampMax => broadcast_map(left, right, layout, at_most_or_nan),
+        BinaryOp::ClampMinScalar => broadcast_map(left, right, layout, at_least),
+        BinaryOp::ClampMaxScalar => broadcast_map(left, right, layout, at_most),
     }
 }
 
@@ -1493,6 +1539,69 @@ fn collect_runs<const N: usize, U: Element>(
             visit(output, offsets, steps, len);
         });
     })
+}
+
+/// The size of the squares in which `gather_flipped` moves a matrix.
+const TILE: usize = 8;
+
+/// Copy a view of matrices that are stored column by column, with columns that are `right` apart.
+/// It moves square tiles, because reading a whole row would touch as many places as it has
+/// elements.
+fn gather_flipped<T: Element>(
+    input: &[T],
+    shape: &[usize],
+    strides: &[usize],
+    (rows, columns, right): (usize, usize, usize),
+) -> Result<Vec<T>, TensorError> {
+    let matrix = rows * columns;
+    let mut output = reserve_zeroed(shape.iter().product())?;
+    // The threads share the matrices, or the rows of a single one.
+    let unit = if output.len() == matrix {
+        TILE * columns
+    } else {
+        matrix
+    };
+    for_rows(
+        (&mut output, unit),
+        no_output(),
+        CHEAP,
+        |first, output, _| {
+            let first = first * unit;
+            for (index, output) in output.chunks_mut(matrix).enumerate() {
+                // Where the matrix begins, from the last of the outer dimensions to the first.
+                let mut rest = first / matrix + index;
+                let mut start = first % matrix / columns;
+                for (size, stride) in shape.iter().zip(strides).rev().skip(2) {
+                    start += rest % size * stride;
+                    rest /= size;
+                }
+                for (tile, output) in output.chunks_mut(TILE * columns).enumerate() {
+                    let input = &input[start + tile * TILE..];
+                    let whole = if output.len() == TILE * columns {
+                        columns - columns % TILE
+                    } else {
+                        0
+                    };
+                    for column in (0..whole).step_by(TILE) {
+                        let mut square = [[input[0]; TILE]; TILE];
+                        for (index, line) in square.iter_mut().enumerate() {
+                            line.copy_from_slice(&input[(column + index) * right..][..TILE]);
+                        }
+                        for (row, output) in output.chunks_exact_mut(columns).enumerate() {
+                            let output = output[column..column + TILE].iter_mut();
+                            output.zip(&square).for_each(|(to, line)| *to = line[row]);
+                        }
+                    }
+                    for (row, output) in output.chunks_exact_mut(columns).enumerate() {
+                        for (column, to) in output.iter_mut().enumerate().skip(whole) {
+                            *to = input[row + column * right];
+                        }
+                    }
+                }
+            }
+        },
+    );
+    Ok(output)
 }
 
 /// Apply `function` to each pair of broadcast operand elements, in output order.
@@ -1637,13 +1746,21 @@ fn concat_values<T: Element>(
         .map(|(storage, block)| storage.cpu_values::<T>().map(|values| (values, *block)))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| TensorError("Concatenated storages must share a dtype".into()))?;
-    let mut data = reserve(len)?;
-    for round in 0..outer {
-        for &(values, block) in &parts {
-            data.extend_from_slice(&values[round * block..(round + 1) * block]);
-        }
-    }
-    Ok(data)
+    collect_rows(
+        (len, len / outer.max(1)),
+        no_output(),
+        CHEAP,
+        |first, data, _| {
+            for round in first.. {
+                if data.len() == 0 {
+                    break;
+                }
+                for &(values, block) in &parts {
+                    data.extend(values[round * block..(round + 1) * block].iter().copied());
+                }
+            }
+        },
+    )
 }
 
 impl Storage {
@@ -1749,6 +1866,17 @@ impl Storage {
         strides: &[usize],
     ) -> Result<Self, TensorError> {
         Ok(keep_dtype!(self, input => {
+            if let [.., rows, columns] = *shape
+                && let [.., 1, right] = *strides
+                && rows >= TILE
+                && right > 1
+                && shape.iter().product::<usize>() > 0
+            {
+                return Ok(Self::from_host(
+                    gather_flipped(&input[start..], shape, strides, (rows, columns, right))?,
+                    Device::Cpu,
+                ));
+            }
             collect_runs(shape, [strides], |output, [offset], [step], len| {
                 let from = start + offset;
                 match step {
@@ -2082,50 +2210,85 @@ impl Storage {
             inner: usize,
             log: bool,
         ) -> Result<Vec<T>, TensorError> {
-            let mut output = reserve_zeroed(input.len())?;
-            let block = len * inner;
-            if block == 0 {
-                return Ok(output);
+            if input.is_empty() {
+                return Ok(Vec::new());
             }
+            if inner > 1 {
+                return along_rows(input, len, inner, log);
+            }
+            let mut output = reserve_zeroed(input.len())?;
             for_rows(
-                (&mut output, block),
+                (&mut output, len),
                 no_output(),
                 COSTLY,
                 |first, output, _| {
-                    let input = &input[first * block..];
-                    let mut exps = Vec::new();
-                    for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
-                        if inner == 1 {
-                            // The usual case, without steps so that it vectorizes.
-                            let max = extremum(input, true);
-                            let exps = output.iter_mut().zip(input);
-                            exps.for_each(move |(y, &x)| *y = x.sub(max).exp());
-                            let sum = pairwise_sum(output);
-                            if log {
-                                let sum = sum.ln();
-                                let output = output.iter_mut().zip(input);
-                                output.for_each(move |(y, &x)| *y = x.sub(max).sub(sum));
-                            } else {
-                                output.iter_mut().for_each(move |y| *y = y.div(sum));
-                            }
-                            continue;
+                    let rows = input[first * len..].chunks_exact(len);
+                    for (output, input) in output.chunks_exact_mut(len).zip(rows) {
+                        let max = extremum(input, true);
+                        let exps = output.iter_mut().zip(input);
+                        exps.for_each(move |(y, &x)| *y = x.sub(max).exp());
+                        let sum = pairwise_sum(output);
+                        if log {
+                            let sum = sum.ln();
+                            let output = output.iter_mut().zip(input);
+                            output.for_each(move |(y, &x)| *y = x.sub(max).sub(sum));
+                        } else {
+                            output.iter_mut().for_each(move |y| *y = y.div(sum));
                         }
-                        for start in 0..inner {
-                            let group = || input[start..].iter().step_by(inner).copied();
-                            // Subtracting the largest element keeps `exp` from overflowing.
-                            let max = group().fold(input[start], T::maximum);
-                            exps.clear();
-                            exps.extend(group().map(|x| x.sub(max).exp()));
-                            let sum = pairwise_sum(&exps);
-                            let output = output[start..].iter_mut().step_by(inner);
-                            if log {
-                                let sum = sum.ln();
-                                output
-                                    .zip(group())
-                                    .for_each(|(y, x)| *y = x.sub(max).sub(sum));
-                            } else {
-                                output.zip(&exps).for_each(|(y, exp)| *y = exp.div(sum));
-                            }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        /// The same for groups whose elements are `inner` apart. It reads whole rows of `inner`
+        /// elements, one for each group.
+        fn along_rows<T: Arith>(
+            input: &[T],
+            len: usize,
+            inner: usize,
+            log: bool,
+        ) -> Result<Vec<T>, TensorError> {
+            let blocks = input.len() / (len * inner);
+            let mut bases = reserve(blocks * inner)?;
+            for block in 0..blocks {
+                bases.extend((0..inner).map(|column| block * len * inner + column));
+            }
+            let mut offsets = reserve(len)?;
+            offsets.extend((0..len).map(|index| index * inner));
+            let size = (input.len(), inner);
+            // Subtracting the largest element keeps `exp` from overflowing.
+            let max = gather_reduce(input, ReduceOp::Amax, &bases, &offsets)?;
+            let mut output = collect_rows(size, no_output(), COSTLY, |first, output, _| {
+                let input = input[first * inner..]
+                    .chunks_exact(inner)
+                    .take(output.len() / inner);
+                for (row, input) in (first..).zip(input) {
+                    let max = &max[row / len * inner..][..inner];
+                    output.extend(input.iter().zip(max).map(|(&x, &max)| x.sub(max).exp()));
+                }
+            })?;
+            let mut sums = gather_reduce(&output, ReduceOp::Sum, &bases, &offsets)?;
+            if log {
+                sums.iter_mut().for_each(|sum| *sum = sum.ln());
+            }
+            for_rows(
+                (&mut output, inner),
+                no_output(),
+                CHEAP,
+                |first, output, _| {
+                    let input = input[first * inner..].chunks_exact(inner);
+                    let rows = output.chunks_exact_mut(inner).zip(input);
+                    for (row, (output, input)) in (first..).zip(rows) {
+                        let group = row / len * inner;
+                        let sums = &sums[group..group + inner];
+                        if log {
+                            let max = &max[group..group + inner];
+                            let others = input.iter().zip(max).zip(sums);
+                            let output = output.iter_mut().zip(others);
+                            output.for_each(|(y, ((&x, &max), &sum))| *y = x.sub(max).sub(sum));
+                        } else {
+                            let output = output.iter_mut().zip(sums);
+                            output.for_each(|(y, &sum)| *y = y.div(sum));
                         }
                     }
                 },
@@ -2221,6 +2384,11 @@ impl Storage {
                 Change::Towards(weight) => {
                     let rest = t(1.0 - weight);
                     let new = move |x: T, end: T, _| end.sub(end.sub(x).mul(rest));
+                    each(x, others, CHEAP, new);
+                }
+                Change::Scaled { keep, rate } => {
+                    let [keep, rate] = [keep, rate].map(t);
+                    let new = move |x: T, a: T, _| x.mul(keep).add(a.mul(rate));
                     each(x, others, CHEAP, new);
                 }
                 Change::AverageSquare(beta) => {

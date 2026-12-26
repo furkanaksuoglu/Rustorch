@@ -31,7 +31,8 @@ def results(dtype):
     norm, conv = rustorch.nn.LayerNorm(700, dtype=dtype), rustorch.nn.Conv2d(3, 8, 3, stride=2, padding=1, dtype=dtype)
     outputs = [
         x + y, x * 2.0, 1.0 - x, x + y[0], x * y[:, :1], x.transpose(0, 1) + 1.0, x[1:, ::3] * y[:-1, ::3], x.exp(), x.tanh(), x.sigmoid(), x.relu(),
-        x.softmax(-1), x.softmax(0), x.log_softmax(-1), rustorch.where(x < y, x, y), functional.gelu(x), norm(x), x.maximum(y),
+        x.softmax(-1), x.softmax(0), x.log_softmax(-1), x.log_softmax(0), images.softmax(1), x.clamp(-1.0, 1.0), x.clamp(y, y + 1.0), (x * x).log(), images.permute(0, 1, 3, 2) * 2.0,
+        rustorch.cat([x, y], 1), rustorch.where(x < y, x, y), functional.gelu(x), norm(x), x.maximum(y),
         x @ y.transpose(0, 1), conv(images), functional.max_pool2d(images, 3, 2, 1), functional.max_pool2d(images, 2, 1),
     ]
     collected = [numbers(output) for output in outputs]

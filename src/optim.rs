@@ -144,21 +144,29 @@ fn sgd_update(
         change = change.add(&parameter.mul_scalar(options.weight_decay)?)?;
     }
     if options.momentum != 0.0 {
-        let next = match momentum.as_ref() {
+        let momentum = match momentum {
+            Some(momentum) => {
+                let change_momentum = Change::Scaled {
+                    keep: options.momentum,
+                    rate: 1.0 - options.dampening,
+                };
+                momentum.change(&change, &change, change_momentum)?;
+                momentum
+            }
             // Later changes to the gradient must not reach the momentum.
-            None => change.snapshot()?,
-            Some(previous) => previous
-                .mul_scalar(options.momentum)?
-                .add(&change.mul_scalar(1.0 - options.dampening)?)?,
+            None => momentum.insert(change.snapshot()?),
         };
         change = if options.nesterov {
-            change.add(&next.mul_scalar(options.momentum)?)?
+            change.add(&momentum.mul_scalar(options.momentum)?)?
         } else {
-            next.alias()
+            momentum.alias()
         };
-        *momentum = Some(next);
     }
-    parameter.overwrite(parameter.sub(&change.mul_scalar(options.lr)?)?)
+    let step = Change::Scaled {
+        keep: 1.0,
+        rate: -options.lr,
+    };
+    parameter.change(&change, &change, step)
 }
 
 /// The settings of `Adam`, with PyTorch's names and defaults.

@@ -1,7 +1,7 @@
 //! Neural network layers.
 
 use crate::autograd::{self, Rule};
-use crate::backend::Storage;
+use crate::backend::{Storage, reserve};
 use crate::{DType, Tensor, TensorError, layout};
 use std::sync::{Arc, Mutex};
 
@@ -41,15 +41,18 @@ pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError>
     {
         return Err(TensorError("index out of range in self".into()));
     }
-    let rows: Vec<usize> = positions
-        .iter()
-        .map(|&position| position as usize)
-        .collect();
+    let mut rows = reserve(positions.len())?;
+    rows.extend(positions.iter().map(|&position| position as usize));
     let mut shape = input.shape.clone();
     shape.push(width);
     let (_, strides) = layout(&shape)?;
+    weight.validate()?;
+    let steps = [weight.strides[0], weight.strides[1]];
+    let storage = weight.storage.read();
     Tensor {
-        storage: weight.dense()?.take_rows(&rows, width)?.into(),
+        storage: storage
+            .take_rows(weight.offset, steps, &rows, width)?
+            .into(),
         offset: 0,
         node: None,
         shape,

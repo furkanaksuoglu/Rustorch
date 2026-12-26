@@ -725,7 +725,7 @@ fn sum_in_halves<T: Arith>(left: &[T], right: &[T], sum: &impl Fn(&[T], &[T]) ->
 
 /// Add the rows of `input` that start at `offsets` to `sums`, which must be zeros, in the order
 /// of `pairwise_sum`.
-fn sum_rows<T: Arith>(input: &[T], offsets: &[usize], sums: &mut [T]) {
+fn sum_rows<T: Arith>(input: &[T], offsets: &[usize], sums: &mut [T]) -> Result<(), TensorError> {
     let add = |sums: &mut [T], row: &[T]| {
         for (sum, &value) in sums.iter_mut().zip(row) {
             *sum = sum.add(value);
@@ -737,11 +737,12 @@ fn sum_rows<T: Arith>(input: &[T], offsets: &[usize], sums: &mut [T]) {
         }
     } else {
         let (first, second) = offsets.split_at(offsets.len() / 2);
-        sum_rows(input, first, sums);
-        let mut others = vec![T::ZERO; sums.len()];
-        sum_rows(input, second, &mut others);
+        sum_rows(input, first, sums)?;
+        let mut others = reserve_zeroed(sums.len())?;
+        sum_rows(input, second, &mut others)?;
         add(sums, &others);
     }
+    Ok(())
 }
 
 fn gather_reduce<T: Arith>(
@@ -771,7 +772,7 @@ fn gather_reduce<T: Arith>(
     if width > 1 && sums && !offsets.is_empty() {
         output.resize(bases.len(), T::ZERO);
         for (sums, bases) in output.chunks_mut(width).zip(bases.chunks(width)) {
-            sum_rows(&input[bases[0]..], offsets, sums);
+            sum_rows(&input[bases[0]..], offsets, sums)?;
             if let ReduceOp::Mean = operation {
                 sums.iter_mut()
                     .for_each(|sum| *sum = sum.div_len(offsets.len()));
@@ -1882,12 +1883,24 @@ impl Storage {
         }))
     }
 
-    /// The rows of `width` elements at the given positions.
-    pub fn take_rows(&self, rows: &[usize], width: usize) -> Result<Self, TensorError> {
+    /// The given `rows` of `width` elements, of a matrix that begins at `start`.
+    pub fn take_rows(
+        &self,
+        start: usize,
+        strides: [usize; 2],
+        rows: &[usize],
+        width: usize,
+    ) -> Result<Self, TensorError> {
         Ok(keep_dtype!(self, input => {
             let mut output = reserve(rows.len() * width)?;
-            for &row in rows {
-                output.extend_from_slice(&input[row * width..(row + 1) * width]);
+            // An empty matrix may begin past the end of its storage.
+            for &row in rows.iter().filter(|_| width > 0) {
+                let start = start + row * strides[0];
+                if strides[1] == 1 {
+                    output.extend_from_slice(&input[start..start + width]);
+                } else {
+                    output.extend((0..width).map(|column| input[start + column * strides[1]]));
+                }
             }
             output
         }))

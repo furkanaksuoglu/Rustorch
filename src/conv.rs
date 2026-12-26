@@ -2,7 +2,7 @@
 
 use crate::autograd::Rule;
 use crate::backend::Windows;
-use crate::nn::{linear, random_parameters};
+use crate::nn::random_parameters;
 use crate::{DType, Tensor, TensorError, layout};
 
 /// Slide the filters `weight`, of shape (out channels, in channels, height, width), over images
@@ -104,22 +104,21 @@ pub fn conv2d(
         output,
     };
     // A convolution is a linear layer that sees one patch of the image at a time.
-    let result = linear(
-        &patches(input, windows)?,
-        &weight.reshape(&[filters as isize, -1])?,
-        bias,
-    )?
-    .transpose(1, 2)?;
+    let weight = weight.reshape(&[
+        filters as isize,
+        (channels * kernel[0] * kernel[1]) as isize,
+    ])?;
+    let mut result = weight.matmul(&patches(input, windows)?)?;
+    if let Some(bias) = bias {
+        result = result.plus(&bias.unsqueeze(1)?)?;
+    }
     let mut shape = vec![filters as isize, output[0] as isize, output[1] as isize];
     shape.splice(0..0, batch.map(|batch| batch as isize));
-    let mut result = result.reshape(&shape)?.contiguous()?;
-    // Dimensions of size 1 kept the strides from before the transpose.
-    result.strides = layout(&result.shape)?.1;
-    Ok(result)
+    result.reshape(&shape)
 }
 
-/// The elements under the filter at each of its positions: a tensor of shape (batch, positions,
-/// elements of a filter).
+/// The elements under the filter at each of its positions: a tensor of shape (batch, elements of
+/// a filter, positions).
 fn patches(input: &Tensor, windows: Windows) -> Result<Tensor, TensorError> {
     let ([channels, ..], kernel, output) = (windows.image, windows.kernel, windows.output);
     // Checks that none of the products below overflows, even if there are no elements.
@@ -133,8 +132,8 @@ fn patches(input: &Tensor, windows: Windows) -> Result<Tensor, TensorError> {
     ])?;
     let shape = vec![
         windows.batch,
-        output[0] * output[1],
         channels * kernel[0] * kernel[1],
+        output[0] * output[1],
     ];
     Tensor {
         storage: input.dense()?.take_windows(&windows)?.into(),

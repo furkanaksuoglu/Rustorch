@@ -197,6 +197,18 @@ pub(crate) fn saved(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError>
     Ok(Mutex::new(Some([save(left, right)?, save(right, left)?])))
 }
 
+/// Like `saved`, for a matrix product, which reads flipped matrices without a copy.
+pub(crate) fn saved_matrices(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError> {
+    let save = |tensor: &Tensor, other: &Tensor| {
+        let snapshot = || match tensor.flipped()? {
+            Some(flipped) => flipped.snapshot()?.transpose(-1, -2),
+            None => tensor.snapshot(),
+        };
+        other.requires_grad().then(snapshot).transpose()
+    };
+    Ok(Mutex::new(Some([save(left, right)?, save(right, left)?])))
+}
+
 /// Save the operands of `left / right`: the divisor is always needed.
 pub(crate) fn saved_quotient(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError> {
     let left = right.requires_grad().then(|| left.snapshot()).transpose()?;

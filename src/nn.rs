@@ -13,7 +13,7 @@ pub fn linear(
 ) -> Result<Tensor, TensorError> {
     let output = input.matmul(&weight.t()?)?;
     match bias {
-        Some(bias) => output.add(bias),
+        Some(bias) => output.plus(bias),
         None => Ok(output),
     }
 }

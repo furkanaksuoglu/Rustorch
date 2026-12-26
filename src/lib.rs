@@ -2216,10 +2216,27 @@ impl Tensor {
                 let strides = broadcast_strides(own, &strides, batch.len());
                 axis_offsets(&batch.iter().copied().zip(strides).collect::<Vec<_>>())
             };
-            let (left, right) = (starts(self, left_batch)?, starts(other, right_batch)?);
-            let mut starts = reserve(left.len())?;
-            starts.extend(left.into_iter().zip(right));
-            self.dense()?.matmul(&*other.dense()?, (m, k, n), &starts)?
+            // Counts the rows of all matrices, which may act as one below.
+            let sizes = (len / n, k, n);
+            let read = |tensor: &Self| match tensor.flipped()? {
+                Some(flipped) if backend::reads_flipped(tensor.dtype(), sizes) => {
+                    Ok((flipped.dense()?, true))
+                }
+                _ => Ok((tensor.dense()?, false)),
+            };
+            let ((left, left_flipped), (right, right_flipped)) = (read(self)?, read(other)?);
+            let (mut starts_of_both, mut rows) = (reserve(1)?, m);
+            if right_batch.is_empty() && !left_flipped {
+                // All matrices on the left act as a single tall one.
+                rows = len / n;
+                starts_of_both.push((0, 0));
+            } else {
+                let (left, right) = (starts(self, left_batch)?, starts(other, right_batch)?);
+                starts_of_both = reserve(left.len())?;
+                starts_of_both.extend(left.into_iter().zip(right));
+            }
+            let flipped = [left_flipped, right_flipped];
+            left.matmul(&right, (rows, k, n), &starts_of_both, flipped)?
         };
         Self {
             storage: storage.into(),
@@ -2229,8 +2246,36 @@ impl Tensor {
             strides,
         }
         .recorded(&[self, other], |_| {
-            Ok(Rule::Matmul(autograd::saved(self, other)?))
+            Ok(Rule::Matmul(autograd::saved_matrices(self, other)?))
         })
+    }
+
+    /// The values with the last two dimensions swapped, if only that makes them contiguous.
+    fn flipped(&self) -> Result<Option<Self>, TensorError> {
+        if self.ndim() < 2 || self.is_contiguous() {
+            return Ok(None);
+        }
+        let flipped = self.detach().transpose(-1, -2)?;
+        Ok(flipped.is_contiguous().then_some(flipped))
+    }
+
+    /// `self + other`, reusing the memory of `self`: a new result that nothing else refers to and
+    /// whose operation did not save it.
+    fn plus(self, other: &Self) -> Result<Self, TensorError> {
+        let fits =
+            broadcast_shape(&self.shape, &other.shape).is_ok_and(|shape| shape == self.shape);
+        if !fits || self.dtype() != other.dtype() || !self.is_contiguous() {
+            return self.add(other);
+        }
+        let strides = other.broadcast_strides(self.ndim())?;
+        let values = other.dense()?;
+        self.storage
+            .write(|storage| storage.add_in_place(&values, &self.shape, &strides))?;
+        Self {
+            node: None,
+            ..self.alias()
+        }
+        .recorded(&[&self, other], |_| Ok(Rule::Add))
     }
 
     fn matmul_rank_error(&self, other: &Self) -> TensorError {

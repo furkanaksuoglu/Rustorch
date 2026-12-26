@@ -903,6 +903,7 @@ mod accelerate {
     );
     const ROW_MAJOR: c_int = 101;
     const NOT_TRANSPOSED: c_int = 111;
+    const TRANSPOSED: c_int = 112;
 
     #[link(name = "Accelerate", kind = "framework")]
     unsafe extern "C" {
@@ -948,6 +949,7 @@ mod accelerate {
         right: &Storage,
         (m, k, n): (usize, usize, usize),
         starts: &[(usize, usize)],
+        flipped: [bool; 2],
     ) -> Result<Option<Storage>, TensorError> {
         let (Ok(rows), Ok(inner), Ok(columns)) = (m.try_into(), k.try_into(), n.try_into()) else {
             return Ok(None);
@@ -955,10 +957,26 @@ mod accelerate {
         let sizes = (rows, inner, columns);
         let data = match (left, right) {
             (Storage::Cpu(CpuData::Float32(left)), Storage::Cpu(CpuData::Float32(right))) => {
-                CpuData::Float32(products(cblas_sgemm, 1.0, left, right, sizes, starts)?)
+                CpuData::Float32(products(
+                    cblas_sgemm,
+                    1.0,
+                    left,
+                    right,
+                    sizes,
+                    starts,
+                    flipped,
+                )?)
             }
             (Storage::Cpu(CpuData::Float64(left)), Storage::Cpu(CpuData::Float64(right))) => {
-                CpuData::Float64(products(cblas_dgemm, 1.0, left, right, sizes, starts)?)
+                CpuData::Float64(products(
+                    cblas_dgemm,
+                    1.0,
+                    left,
+                    right,
+                    sizes,
+                    starts,
+                    flipped,
+                )?)
             }
             _ => return Ok(None),
         };
@@ -972,7 +990,12 @@ mod accelerate {
         right: &[T],
         (m, k, n): (c_int, c_int, c_int),
         starts: &[(usize, usize)],
+        flipped: [bool; 2],
     ) -> Result<Vec<T>, TensorError> {
+        let order = flipped.map(|flipped| if flipped { TRANSPOSED } else { NOT_TRANSPOSED });
+        // How far apart the stored rows are: a flipped matrix is stored as k x m or n x k.
+        let left_row = if flipped[0] { m } else { k };
+        let right_row = if flipped[1] { k } else { n };
         let [left_len, right_len, len] =
             [(m, k), (k, n), (m, n)].map(|(a, b)| a as usize * b as usize);
         let mut output = reserve_zeroed::<T>(starts.len() * len)?;
@@ -981,21 +1004,21 @@ mod accelerate {
             let right = &right[right_start..right_start + right_len];
             // Adding to the +0.0 of the output (beta = 1) keeps a sum from becoming -0.0.
             // SAFETY: `gemm` has the C signature of CBLAS. The slices hold exactly the m x k,
-            // k x n and m x n row-major elements that it reads or writes, and the output is
+            // k x n and m x n elements that it reads or writes, in either order, and the output is
             // borrowed mutably, so it does not overlap the inputs. No size is 0.
             unsafe {
                 gemm(
                     ROW_MAJOR,
-                    NOT_TRANSPOSED,
-                    NOT_TRANSPOSED,
+                    order[0],
+                    order[1],
                     m,
                     n,
                     k,
                     one,
                     left.as_ptr(),
-                    k,
+                    left_row,
                     right.as_ptr(),
-                    n,
+                    right_row,
                     one,
                     matrix.as_mut_ptr(),
                     n,
@@ -1004,6 +1027,13 @@ mod accelerate {
         }
         Ok(output)
     }
+}
+
+/// Whether `Storage::matmul` can read matrices of these sizes that are stored column by column.
+pub(crate) fn reads_flipped(dtype: DType, (m, k, n): (usize, usize, usize)) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(dtype, DType::Float32 | DType::Float64)
+        && [m, k, n].iter().all(|&size| size <= i32::MAX as usize)
 }
 
 /// The positions of a filter that slides over images of the shape (channels, height, width).
@@ -1020,35 +1050,32 @@ pub(crate) struct Windows {
 }
 
 impl Windows {
-    /// Call `visit(image offset, patch offset, len)` for each part of a filter row that lies on
-    /// the image. Patches are stored one after the other, each as (channels, height, width).
-    fn for_each_row(&self, mut visit: impl FnMut(usize, usize, usize)) {
-        let [channels, height, width] = self.image;
-        if channels == 0 {
-            return;
-        }
+    /// Call `visit(pixel, patch offset, len, step)` for each row of positions at which one
+    /// element of the filter lies on the image: it sees `len` pixels that are `step` apart.
+    /// Patches are stored as a matrix for each image, with a row for each element of the filter
+    /// (channels, height, width) and a column for each position.
+    fn for_each_row(&self, mut visit: impl FnMut(usize, usize, usize, usize)) {
+        let ([channels, height, width], step) = (self.image, self.stride[1]);
         let mut patch = 0;
-        for image in 0..self.batch {
-            for top in (0..self.output[0]).map(|index| index * self.stride[0]) {
-                for left in (0..self.output[1]).map(|index| index * self.stride[1]) {
-                    // Counted from the edge of the padding, as `top` and `left` are.
-                    let start = left.max(self.padding[1]);
-                    let end = (left + self.kernel[1]).min(self.padding[1] + width);
-                    for channel in 0..channels {
-                        let channel = (image * channels + channel) * height * width;
-                        for row in top..top + self.kernel[0] {
-                            let on_image =
-                                (self.padding[0]..self.padding[0] + height).contains(&row);
-                            if on_image && start < end {
-                                let row = channel + (row - self.padding[0]) * width;
-                                visit(
-                                    row + start - self.padding[1],
-                                    patch + start - left,
-                                    end - start,
-                                );
-                            }
-                            patch += self.kernel[1];
+        for channel in 0..self.batch * channels {
+            let channel = channel * height * width;
+            for kernel_row in 0..self.kernel[0] {
+                for kernel_column in 0..self.kernel[1] {
+                    // The positions at which this element is right of the left padding, and left
+                    // of the right padding.
+                    let first = self.padding[1].saturating_sub(kernel_column).div_ceil(step);
+                    let end = (self.padding[1] + width).saturating_sub(kernel_column);
+                    let end = end.div_ceil(step).min(self.output[1]);
+                    for top in 0..self.output[0] {
+                        // Counted from the edge of the padding.
+                        let row = top * self.stride[0] + kernel_row;
+                        let on_image = (self.padding[0]..self.padding[0] + height).contains(&row);
+                        if on_image && first < end {
+                            let row = channel + (row - self.padding[0]) * width;
+                            let column = first * step + kernel_column - self.padding[1];
+                            visit(row + column, patch + first, end - first, step);
                         }
+                        patch += self.output[1];
                     }
                 }
             }
@@ -1570,6 +1597,39 @@ impl Storage {
         Ok(())
     }
 
+    /// Add `other`, broadcast with `strides`, to this contiguous storage of the given `shape`.
+    pub fn add_in_place(
+        &mut self,
+        other: &Self,
+        shape: &[usize],
+        strides: &[usize],
+    ) -> Result<(), TensorError> {
+        fn add<T: Arith>(output: &mut [T], other: &[T], shape: &[usize], strides: [&[usize]; 2]) {
+            for_each_run(shape, strides, |[to, from], steps, len| {
+                let output = &mut output[to..to + len];
+                if steps[1] == 1 {
+                    let pairs = output.iter_mut().zip(&other[from..from + len]);
+                    pairs.for_each(|(sum, &value)| *sum = sum.add(value));
+                } else {
+                    // Only the last dimension of a broadcast operand can stand still.
+                    let value = other[from];
+                    output.iter_mut().for_each(move |sum| *sum = sum.add(value));
+                }
+            });
+        }
+        let (_, own) = crate::layout(shape)?;
+        let strides = [&own[..], strides];
+        let (Self::Cpu(output), Self::Cpu(other)) = (self, other);
+        match (output, other) {
+            (CpuData::Bool(o), CpuData::Bool(v)) => add(o, v, shape, strides),
+            (CpuData::Int64(o), CpuData::Int64(v)) => add(o, v, shape, strides),
+            (CpuData::Float32(o), CpuData::Float32(v)) => add(o, v, shape, strides),
+            (CpuData::Float64(o), CpuData::Float64(v)) => add(o, v, shape, strides),
+            _ => return Err(TensorError("Added values must share a dtype".into())),
+        }
+        Ok(())
+    }
+
     /// The patches of the images at all positions of `windows`, with zeros for the padding.
     pub fn take_windows(&self, windows: &Windows) -> Result<Self, TensorError> {
         let [channels, ..] = windows.image;
@@ -1577,8 +1637,14 @@ impl Storage {
         let len = windows.batch * channels * sizes.iter().product::<usize>();
         Ok(keep_dtype!(self, input => {
             let mut patches = reserve_zeroed(len)?;
-            windows.for_each_row(|from, to, len| {
-                patches[to..to + len].copy_from_slice(&input[from..from + len]);
+            windows.for_each_row(|from, to, len, step| {
+                let patches = &mut patches[to..to + len];
+                if step == 1 {
+                    patches.copy_from_slice(&input[from..from + len]);
+                } else {
+                    let pixels = input[from..].iter().step_by(step);
+                    patches.iter_mut().zip(pixels).for_each(|(to, &pixel)| *to = pixel);
+                }
             });
             patches
         }))
@@ -1589,9 +1655,13 @@ impl Storage {
         let len = windows.batch * windows.image.iter().product::<usize>();
         Ok(keep_dtype!(self, patches => {
             let mut images = reserve_zeroed(len)?;
-            windows.for_each_row(|to, from, len| {
-                for (sum, &value) in images[to..to + len].iter_mut().zip(&patches[from..from + len]) {
-                    *sum = Arith::add(*sum, value);
+            windows.for_each_row(|to, from, len, step| {
+                let patches = &patches[from..from + len];
+                let add = |(sum, &value): (&mut _, &_)| *sum = Arith::add(*sum, value);
+                if step == 1 {
+                    images[to..to + len].iter_mut().zip(patches).for_each(add);
+                } else {
+                    images[to..].iter_mut().step_by(step).zip(patches).for_each(add);
                 }
             });
             images
@@ -1986,10 +2056,16 @@ impl Storage {
         other: &Self,
         sizes: (usize, usize, usize),
         starts: &[(usize, usize)],
+        flipped: [bool; 2],
     ) -> Result<Self, TensorError> {
         #[cfg(target_os = "macos")]
-        if let Some(result) = accelerate::matmul(self, other, sizes, starts)? {
+        if let Some(result) = accelerate::matmul(self, other, sizes, starts, flipped)? {
             return Ok(result);
+        }
+        if flipped != [false; 2] {
+            return Err(TensorError(
+                "internal error: this product cannot be flipped".into(),
+            ));
         }
         same_dtype!(self, other, (left, right) => matmul_values(left, right, sizes, starts)?)
     }

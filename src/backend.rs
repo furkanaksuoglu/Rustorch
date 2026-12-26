@@ -677,6 +677,16 @@ fn gather_reduce<T: Arith>(
     offsets: &[usize],
 ) -> Result<Vec<T>, TensorError> {
     let mut output = reserve(bases.len())?;
+    // The offsets increase from 0, so this means that they have no gaps.
+    if offsets
+        .last()
+        .is_some_and(|&last| last + 1 == offsets.len())
+    {
+        for &base in bases {
+            output.push(operation.apply(&input[base..base + offsets.len()])?);
+        }
+        return Ok(output);
+    }
     let mut slice = reserve(offsets.len())?;
     for &base in bases {
         slice.clear();
@@ -726,7 +736,6 @@ macro_rules! keep_dtype {
 
 pub(super) struct BroadcastLayout<'a> {
     pub shape: &'a [usize],
-    pub strides: &'a [usize],
     pub left_strides: &'a [usize],
     pub right_strides: &'a [usize],
     pub len: usize,
@@ -825,13 +834,70 @@ fn contiguous_values<T: Arith>(left: &[T], right: &[T], operation: BinaryOp) -> 
     }
 }
 
+// As in `contiguous_values`, each frequent operation gets its own vectorizable loop.
 fn broadcast_values<T: Arith>(
     left: &[T],
     right: &[T],
     operation: BinaryOp,
     layout: &BroadcastLayout<'_>,
 ) -> Result<Vec<T>, TensorError> {
-    broadcast_map(left, right, layout, |x, y| operation.apply(x, y))
+    match operation {
+        BinaryOp::Add => broadcast_map(left, right, layout, T::add),
+        BinaryOp::Sub => broadcast_map(left, right, layout, T::sub),
+        BinaryOp::Mul => broadcast_map(left, right, layout, T::mul),
+        BinaryOp::Div => broadcast_map(left, right, layout, T::div),
+        _ => broadcast_map(left, right, layout, |x, y| operation.apply(x, y)),
+    }
+}
+
+/// Visit the elements of `shape` in row-major order, as runs in which each of the `N` operands
+/// moves by a constant step: `visit(offsets, steps, len)`. Dimensions that every operand walks
+/// without a jump are joined, so equal shapes and plain numbers take a single run.
+fn for_each_run<const N: usize>(
+    shape: &[usize],
+    strides: [&[usize]; N],
+    mut visit: impl FnMut([usize; N], [usize; N], usize),
+) {
+    if shape.contains(&0) {
+        return;
+    }
+    let mut axes: Vec<(usize, [usize; N])> = Vec::with_capacity(shape.len());
+    for (axis, &size) in shape.iter().enumerate().filter(|&(_, &size)| size != 1) {
+        let steps = strides.map(|strides| strides[axis]);
+        match axes.last_mut() {
+            Some((outer_size, outer)) if *outer == steps.map(|step| step * size) => {
+                *outer_size *= size;
+                *outer = steps;
+            }
+            _ => axes.push((size, steps)),
+        }
+    }
+    let (len, steps) = axes.pop().unwrap_or((1, [0; N]));
+    let mut position = vec![0; axes.len()];
+    let mut offsets = [0; N];
+    loop {
+        visit(offsets, steps, len);
+        // Move to the next position of the outer dimensions, like an odometer.
+        let mut axis = axes.len();
+        loop {
+            if axis == 0 {
+                return;
+            }
+            axis -= 1;
+            let (size, strides) = axes[axis];
+            position[axis] += 1;
+            if position[axis] < size {
+                for (offset, stride) in offsets.iter_mut().zip(strides) {
+                    *offset += stride;
+                }
+                break;
+            }
+            position[axis] = 0;
+            for (offset, stride) in offsets.iter_mut().zip(strides) {
+                *offset -= stride * (size - 1);
+            }
+        }
+    }
 }
 
 /// Apply `function` to each pair of broadcast operand elements, in output order.
@@ -842,16 +908,24 @@ fn broadcast_map<T: Copy, U>(
     function: impl Fn(T, T) -> U,
 ) -> Result<Vec<U>, TensorError> {
     let mut data = reserve(layout.len)?;
-    for flat_index in 0..layout.len {
-        let mut left_offset = 0;
-        let mut right_offset = 0;
-        for (axis, &stride) in layout.strides.iter().enumerate() {
-            let coordinate = flat_index / stride % layout.shape[axis];
-            left_offset += coordinate * layout.left_strides[axis];
-            right_offset += coordinate * layout.right_strides[axis];
+    let strides = [layout.left_strides, layout.right_strides];
+    for_each_run(layout.shape, strides, |[l, r], steps, len| match steps {
+        [1, 1] => data.extend(
+            left[l..l + len]
+                .iter()
+                .zip(&right[r..r + len])
+                .map(|(&x, &y)| function(x, y)),
+        ),
+        [1, 0] => {
+            let y = right[r];
+            data.extend(left[l..l + len].iter().map(|&x| function(x, y)));
         }
-        data.push(function(left[left_offset], right[right_offset]));
-    }
+        [0, 1] => {
+            let x = left[l];
+            data.extend(right[r..r + len].iter().map(|&y| function(x, y)));
+        }
+        [a, b] => data.extend((0..len).map(|i| function(left[l + i * a], right[r + i * b]))),
+    });
     Ok(data)
 }
 
@@ -862,21 +936,19 @@ fn where_values<T: Copy>(
     shape: &[usize],
     strides: &[Vec<usize>; 3],
 ) -> Result<Vec<T>, TensorError> {
-    let len = shape.iter().product();
-    let mut data = reserve(len)?;
-    for flat_index in 0..len {
-        let mut remaining = flat_index;
-        let mut offsets = [0; 3];
-        for (axis, &size) in shape.iter().enumerate().rev() {
-            let coordinate = remaining % size;
-            remaining /= size;
-            for (offset, strides) in offsets.iter_mut().zip(strides) {
-                *offset += coordinate * strides[axis];
+    let mut data = reserve(shape.iter().product())?;
+    let strides = strides.each_ref().map(Vec::as_slice);
+    for_each_run(shape, strides, |[c, i, o], [by_c, by_i, by_o], len| {
+        data.extend((0..len).map(|index| {
+            // Reading both values first avoids a branch, which random masks make slow.
+            let (yes, no) = (input[i + index * by_i], other[o + index * by_o]);
+            if condition[c + index * by_c] {
+                yes
+            } else {
+                no
             }
-        }
-        let [c, i, o] = offsets;
-        data.push(if condition[c] { input[i] } else { other[o] });
-    }
+        }));
+    });
     Ok(data)
 }
 
@@ -1310,6 +1382,41 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_visit_every_element_in_order() {
+        type Case<'a> = (&'a [usize], [&'a [usize]; 2], usize);
+        // (shape, strides of two operands, expected number of runs)
+        let cases: [Case<'_>; 8] = [
+            (&[], [&[], &[]], 1),
+            (&[2, 3, 4], [&[12, 4, 1], &[12, 4, 1]], 1),
+            (&[2, 3, 4], [&[12, 4, 1], &[0, 0, 0]], 1),
+            (&[2, 3, 4], [&[12, 4, 1], &[0, 4, 1]], 2),
+            (&[2, 3, 4], [&[12, 4, 1], &[3, 1, 0]], 6),
+            (&[2, 3, 4], [&[4, 0, 1], &[0, 1, 0]], 6),
+            (&[3, 1, 4], [&[1, 0, 0], &[0, 0, 1]], 3),
+            (&[2, 0, 4], [&[4, 4, 1], &[0, 0, 0]], 0),
+        ];
+        for (shape, strides, expected_runs) in cases {
+            let mut expected = Vec::new();
+            for flat in 0..shape.iter().product() {
+                let (mut rest, mut offsets) = (flat, [0; 2]);
+                for (axis, &size) in shape.iter().enumerate().rev() {
+                    offsets[0] += rest % size * strides[0][axis];
+                    offsets[1] += rest % size * strides[1][axis];
+                    rest /= size;
+                }
+                expected.push(offsets);
+            }
+            let (mut visited, mut runs) = (Vec::new(), 0);
+            for_each_run(shape, strides, |[a, b], [by_a, by_b], len| {
+                runs += 1;
+                visited.extend((0..len).map(|i| [a + i * by_a, b + i * by_b]));
+            });
+            assert_eq!(visited, expected, "{shape:?} {strides:?}");
+            assert_eq!(runs, expected_runs, "{shape:?} {strides:?}");
+        }
+    }
 
     #[test]
     fn zeroed_storage_is_initialized_and_checked() {

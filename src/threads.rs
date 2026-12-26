@@ -20,7 +20,12 @@ static THREADS: AtomicUsize = AtomicUsize::new(0);
 pub fn get_num_threads() -> usize {
     match THREADS.load(Ordering::Relaxed) {
         0 => {
-            let threads = fast_cores();
+            // The variable that PyTorch reads too, often set for programs with many processes.
+            let chosen = std::env::var("OMP_NUM_THREADS").ok();
+            let chosen = chosen.and_then(|threads| threads.trim().parse().ok());
+            let threads = chosen
+                .filter(|&threads| threads > 0)
+                .unwrap_or_else(fast_cores);
             // Keep a number that another thread has set in the meantime.
             let set = THREADS.compare_exchange(0, threads, Ordering::Relaxed, Ordering::Relaxed);
             set.map_or_else(|chosen| chosen, |_| threads)
@@ -135,7 +140,7 @@ static TEAM: Team = Team {
 const SPINS: usize = 5_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // No code that can panic runs while a lock is held.
+    // Nothing is left half changed when a thread panics.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -231,12 +236,12 @@ fn run(parts: usize, task: &(dyn Fn(usize) + Sync)) {
 
 /// The number of parts for `len` elements, if fewer than `grain` are not worth a thread.
 fn parts_of(len: usize, grain: usize) -> usize {
-    let useful = len / grain.max(1);
+    let (useful, threads) = (len / grain.max(1), get_num_threads());
     // Two for each thread, so that a slow core does not hold up the others.
-    if useful < 2 {
+    if useful < 2 || threads == 1 {
         1
     } else {
-        useful.min(get_num_threads().saturating_mul(2))
+        useful.min(threads.saturating_mul(2))
     }
 }
 
@@ -357,7 +362,8 @@ fn rows<A: Send, B: Send>(
         })
         .collect();
     run(parts, &|part| {
-        if let Some((first, second)) = lock(&pieces[part]).take() {
+        let piece = lock(&pieces[part]).take();
+        if let Some((first, second)) = piece {
             write(part, first, second);
         }
     });
@@ -404,6 +410,41 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_process_does_not_wait_for_the_team() {
+        use std::ffi::{c_int, c_uint};
+        unsafe extern "C" {
+            fn fork() -> c_int;
+            fn alarm(seconds: c_uint) -> c_uint;
+            fn _exit(status: c_int) -> !;
+            fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
+        }
+        set_num_threads(4).unwrap();
+        let sum = || {
+            collect(100, 1, |range| range)
+                .unwrap()
+                .iter()
+                .sum::<usize>()
+        };
+        assert_eq!(sum(), 4950); // Now this process has a team.
+        let jobs = lock(&TEAM.jobs);
+        // SAFETY: the child only calculates and ends without returning to the test. The alarm
+        // ends it if it waits for the lock, of which its copy stays locked.
+        let child = unsafe { fork() };
+        if child == 0 {
+            unsafe {
+                alarm(10);
+                _exit((sum() != 4950).into());
+            }
+        }
+        drop(jobs);
+        let mut status = -1;
+        // SAFETY: `status` is a valid place for the result.
+        assert_eq!(unsafe { waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
     }
 
     #[test]

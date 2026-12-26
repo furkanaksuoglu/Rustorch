@@ -27,7 +27,7 @@ def results(dtype):
     rustorch.manual_seed(1)
     functional = rustorch.nn.functional
     x, y = (rustorch.randn(300, 700, dtype=dtype).requires_grad_(True) for _ in range(2))
-    images = rustorch.randn(5, 3, 41, 43, dtype=dtype).requires_grad_(True)
+    images = rustorch.randn(5, 3, 81, 83, dtype=dtype).requires_grad_(True)
     norm, conv = rustorch.nn.LayerNorm(700, dtype=dtype), rustorch.nn.Conv2d(3, 8, 3, stride=2, padding=1, dtype=dtype)
     outputs = [
         x + y, x * 2.0, 1.0 - x, x + y[0], x * y[:, :1], x.transpose(0, 1) + 1.0, x[1:, ::3] * y[:-1, ::3], x.exp(), x.tanh(), x.sigmoid(), x.relu(),
@@ -49,7 +49,8 @@ def test_results_do_not_depend_on_the_number_of_threads(dtype):
     for threads in (2, 3, 4, 7):
         rustorch.set_num_threads(threads)
         for index, (result, single) in enumerate(zip(results(dtype), expected, strict=True)):
-            assert result == single, (threads, index)
+            same = result == single  # Outside the assert, because pytest would compare megabytes for its message.
+            assert same, (threads, index)
 
 
 def test_setting_the_number_of_threads():
@@ -69,6 +70,7 @@ def test_setting_the_number_of_threads():
 
 
 def test_several_python_threads():
+    # They take turns, because Rustorch keeps the GIL. A test in src/threads.rs has callers at the same time.
     rustorch.set_num_threads(4)
     expected, found = results("float32")[:4], []
     x = rustorch.ones(500, 500)
@@ -76,14 +78,21 @@ def test_several_python_threads():
     def work():
         found.extend(numbers(x + x) == numbers(x * 2.0) for _ in range(50))
 
-    threads = [threading.Thread(target=work) for _ in range(4)]
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(4)]
     [thread.start() for thread in threads]
-    [thread.join() for thread in threads]
-    assert found == [True] * 200 and results("float32")[:4] == expected
+    [thread.join(60) for thread in threads]
+    same = results("float32")[:4] == expected
+    assert found == [True] * 200 and same
+
+
+def test_the_environment_can_choose_the_number_of_threads():
+    code = "import rustorch, torch; assert (rustorch.get_num_threads(), torch.get_num_threads()) == (2, 2)"
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60, env={**os.environ, "OMP_NUM_THREADS": "2"})
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 def test_a_forked_process_can_still_calculate():
+    # A test in src/threads.rs holds a lock during the fork.
     # In a process of its own, because the threads of pytest and PyTorch do not survive a fork.
     code = """
 import os, rustorch

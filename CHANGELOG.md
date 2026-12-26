@@ -2,7 +2,7 @@
 
 ## Unreleased — Threads
 
-- Large operations now share their work between several threads. `rustorch.set_num_threads(n)` and `rustorch.get_num_threads()` work as in PyTorch. The default is the number of cores; on Apple's chips, only the fast ones count.
+- Large operations now share their work between several threads. `rustorch.set_num_threads(n)` and `rustorch.get_num_threads()` work as in PyTorch. The default is the number of cores; on Apple's chips, only the fast ones count. The environment variable `OMP_NUM_THREADS` changes the default, as in PyTorch.
 - Results are the same, bit for bit, for any number of threads. A process made by `fork` uses one thread.
 - On a Mac with an M4 chip, a training step of a small CNN takes 2.7 ms with 4 threads instead of 3.6 ms with one, and a step of a small GPT 3.9 ms instead of 5.0 ms.
 - Not shared yet: sums and other reductions, random numbers, and selecting rows with an index tensor. On macOS, Accelerate decides itself how to calculate float matrix products.

@@ -881,11 +881,17 @@ fn matmul_values<T: Arith>(
     (m, k, n): (usize, usize, usize),
     starts: &[(usize, usize)],
 ) -> Result<Vec<T>, TensorError> {
-    fn product<T: Arith>(matrix: &mut [T], left: &[T], right: &[T], k: usize, n: usize) {
+    /// Some rows of a product whose left matrix has `all_rows`.
+    fn product<T: Arith>(
+        matrix: &mut [T],
+        left: &[T],
+        right: &[T],
+        (all_rows, k, n): (usize, usize, usize),
+    ) {
         let m = matrix.len() / n;
         let mut panel: Vec<TileRow<T>> = Vec::new();
         // Integer sums may be reordered, so the compiler vectorizes a single column by itself.
-        let in_tiles = m >= ROWS_TO_PACK
+        let in_tiles = all_rows >= ROWS_TO_PACK
             && (n > 1 || T::DTYPE != DType::Int64)
             && panel.try_reserve_exact(k).is_ok();
         if !in_tiles {
@@ -924,7 +930,7 @@ fn matmul_values<T: Arith>(
     // Accumulating from +0.0 matches PyTorch's sign for zero results.
     let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
     // The threads share the matrices, or the rows of a single one.
-    let rows = if starts.len() > 1 { m } else { ROWS };
+    let rows = if starts.len() > 1 { m } else { ROWS_TO_PACK };
     let grain = (PRODUCTS / k.max(1)).max(1);
     for_rows(
         (&mut output, rows * n),
@@ -935,7 +941,12 @@ fn matmul_values<T: Arith>(
             let starts = &starts[first_row / m..];
             for (matrix, &(left_start, right_start)) in output.chunks_mut(m * n).zip(starts) {
                 let left = &left[left_start + first_row % m * k..][..matrix.len() / n * k];
-                product(matrix, left, &right[right_start..right_start + k * n], k, n);
+                product(
+                    matrix,
+                    left,
+                    &right[right_start..right_start + k * n],
+                    (m, k, n),
+                );
             }
         },
     );

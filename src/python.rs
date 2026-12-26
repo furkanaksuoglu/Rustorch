@@ -1780,6 +1780,8 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     functional.add_function(wrap_pyfunction!(nn::py_linear, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_conv2d, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_max_pool2d, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_avg_pool2d, &functional)?)?;
+    functional.add_function(wrap_pyfunction!(nn::py_adaptive_avg_pool2d, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_embedding, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_gelu, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_dropout, &functional)?)?;
@@ -1790,6 +1792,10 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     nn.add_class::<nn::PyLinear>()?;
     nn.add_class::<nn::PyConv2d>()?;
     nn.add_class::<nn::MaxPool2d>()?;
+    nn.add_class::<nn::AvgPool2d>()?;
+    nn.add_class::<nn::AdaptiveAvgPool2d>()?;
+    nn.add_class::<nn::BatchNorm1d>()?;
+    nn.add_class::<nn::BatchNorm2d>()?;
     nn.add_class::<nn::Flatten>()?;
     nn.add_class::<nn::PyEmbedding>()?;
     nn.add_class::<nn::PyLayerNorm>()?;

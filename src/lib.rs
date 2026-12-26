@@ -34,9 +34,11 @@ use backend::{
     BinaryOp, BroadcastLayout, Change, ReduceOp, SharedStorage, Storage, UnaryOp, reserve,
 };
 pub use backend::{Comparison, DType, Device, Element};
-pub use conv::{Conv2d, conv2d, max_pool2d};
+pub use conv::{Conv2d, adaptive_avg_pool2d, avg_pool2d, conv2d, max_pool2d};
 pub use losses::Reduction;
-pub use nn::{Embedding, LayerNorm, Linear, embedding, layer_norm, linear};
+pub use nn::{
+    Embedding, LayerNorm, Linear, RunningStatistics, batch_norm, embedding, layer_norm, linear,
+};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};

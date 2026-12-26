@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — BatchNorm and average pooling
+
+- Add `rustorch.nn.BatchNorm1d`, `BatchNorm2d`, `AvgPool2d` and `AdaptiveAvgPool2d`, and `avg_pool2d` and `adaptive_avg_pool2d` in `rustorch.nn.functional`, with gradients. ResNets train like in PyTorch.
+- Add `Module.register_buffer`, `buffers` and `named_buffers`: tensors that belong to `state_dict` but are not trained.
+- Not supported yet: `ceil_mode` and `divisor_override` of `AvgPool2d`, integer images, `register_buffer(persistent=False)`, `functional.batch_norm`, and `BatchNorm` of a batch without elements. `count_include_pad` must be given by name.
+
 ## Unreleased — MNIST example
 
 - `examples/cnn.py` trains a small CNN on pictures of handwritten digits.

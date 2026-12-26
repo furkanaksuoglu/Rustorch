@@ -1,6 +1,7 @@
 # Rustorch
 
-A Rust-native deep learning framework targeting PyTorch's observable behavior across native CPU, Metal/MPS, CUDA and ROCm backends.
+A deep learning library written in Rust, used from Python like PyTorch. It is an early version: it runs on the CPU
+only and covers a part of PyTorch, and that part is tested against PyTorch 2.9.1.
 
 ## Getting started
 
@@ -43,8 +44,7 @@ model.load_state_dict(load_file("classifier.safetensors"))
 ```
 
 [examples/classifier.py](examples/classifier.py) also measures the accuracy on new points. Rustorch
-is in early development and runs on the CPU only; the [changelog](CHANGELOG.md) lists what is
-missing and what differs from PyTorch.
+runs on the CPU only; [below](#what-works-and-what-is-missing) is what is missing.
 
 ### Train a small GPT
 
@@ -81,28 +81,18 @@ python examples/cnn.py
 
 It gets 98.1% of the new pictures right. The first run downloads the pictures (11 MB) to the folder `mnist`.
 
-<!-- RUSTORCH-DASHBOARD:START -->
-## Local engineering dashboard
+## What works and what is missing
 
-- Latest local cycle: **PASS** (stage5-independent-ci-and-guarded-publication).
-- Tests: 177 Python (99 exact PyTorch comparisons; 15 new Stage 5 tests), 8 Rust + 1 doctest.
-- Local baseline: `e6cffc0649f4443fe06c5b5cc787af05f2ead0b00b0555ec1ee72f9e6eeb70cadd`.
-- Latest matched zeros [256, 256]: 1583 ns → 1458 ns (-7.9%).
-- Distinct confirmed published upgrades: 0.
-Reference PyTorch 2.9.1.
-Discovered public/candidate symbol denominator: 307,321; mapped: 24; fully verified: 0.
-Documented/explicit public symbols: 9,276; fully verified: 0.
-- cpu: 17 scoped partial records; 0 verified; 0 reference-blocked.
-- cuda: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
-- mps: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
-- rocm: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
-- Open performance review cases: 0.
-- Retained historical zeros allocation alert: +69.0% in benchmark and regression history.
-- [Latest daily development report](logs/daily_reports/2026-12-21_generated_ca47b85268eb.md)
-- [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
-<!-- RUSTORCH-DASHBOARD:END -->
+| | Works | Missing |
+|---|---|---|
+| Layers | `Linear`, `Conv2d`, `BatchNorm1d`, `BatchNorm2d`, `LayerNorm`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `Embedding`, `Dropout`, `Flatten`, `Sequential`, `ModuleList`, `ReLU`, `GELU`, `Sigmoid`, `Tanh`, `Softmax`, `LogSoftmax`, your own `Module` classes | `ConvTranspose2d`, `Conv1d`, recurrent layers, `groups` and `dilation` of `Conv2d` |
+| Training | gradients, `SGD`, `Adam`, `AdamW`, `cross_entropy`, `mse_loss` | learning rate schedules, `DataLoader`, layers for losses such as `CrossEntropyLoss` |
+| Tensors | `bool`, `int64`, `float32`, `float64`; arithmetic, comparisons, indexing, reductions, `matmul`, `cat`, `stack`, random numbers equal to PyTorch's | other dtypes, and many names such as `tensor`, `size`, `max` and `pow` |
+| Files | `safetensors`, also with weights from PyTorch | `.pt` files, `torchvision` models |
+| Devices | CPU, with several threads | GPU |
 
-The production implementation currently covers dense CPU tensors: bool/int64/float32/float64 creation and dtype conversion, broadcasting elementwise arithmetic with PyTorch type promotion (add, sub, mul, div, maximum, minimum, neg, abs, square), including Python number operands; comparisons and bitwise operations; `where`, `masked_fill`, `clamp`, `exp`, `log` and `sqrt`; `arange`, `tril` and `triu`; the activations `relu`, `gelu`, `sigmoid`, `tanh`, `softmax` and `log_softmax`; seeded random numbers with `manual_seed`, `rand`, `randn`, `randint` and `multinomial`, matching PyTorch's (on some systems not for `multinomial`); models with `nn.Module`, `nn.Parameter`, `nn.Linear`, `nn.Conv2d`, `nn.MaxPool2d`, `nn.Flatten`, `nn.Embedding`, `nn.LayerNorm`, `nn.Dropout`, `nn.ModuleList`, `nn.Sequential` and the activation layers `ReLU`, `GELU`, `Sigmoid`, `Tanh`, `Softmax` and `LogSoftmax`, and their weights with `state_dict` and `load_state_dict`; saving and loading `safetensors` files; the losses `cross_entropy` and `mse_loss` in `rustorch.nn.functional`; the `SGD`, `Adam` and `AdamW` optimizers in `rustorch.optim`; `cat` and `stack`; reductions over all or selected dimensions with keepdim (sum, mean, prod, amax, amin; argmax and argmin except for bool), matmul with broadcast batches, and reshape/view/flatten/squeeze/unsqueeze/transpose/permute (views that share memory, as in PyTorch), and indexing and indexed assignment with slices, lists, index tensors and bool masks (`t[1:, ..., None]`, `t[t > 0] = 0`, `t[:, [0, 2]]`; integers and slices return views, lists, index tensors and masks return copies), all for every dtype. Reverse-mode autograd (`requires_grad`, `backward`, `no_grad`) covers add, sub, mul, div, neg, matmul, sum, mean, abs, square, exp, log, sqrt, erf, where, masked_fill, tril, triu, clamp, maximum, minimum, prod, amax, amin, cat, stack, views and indexing; assignment and in-place operators raise on tensors that require gradients. Full API, overload, device and autograd parity remain in development.
+Dtypes are strings. A missing function raises an `AttributeError`. The [changelog](CHANGELOG.md) lists smaller
+differences from PyTorch.
 
 ## Local development
 
@@ -145,11 +135,8 @@ cargo test --locked --release
 
 For binding-enabled Rust verification, use `--features python` and set `PYO3_PYTHON` to the absolute path of the virtual environment's Python interpreter. Native Rust builds without Python or libtorch.
 
-The Stage 4 scheduler supports portable CLI operation, with optional macOS
-launchd and documented Linux/Windows service setup. See the [controller manual](scripts/autonomous/README.md) and [Stage 4 report](logs/daily_reports/2026-12-21_stage4-bb9727ab9e3e.md).
-Stage 5 adds exact-commit independent CI and two-phase guarded publication,
-with [bounded engineering reports](logs/publications/README.md) and a local [Stage 5 engineering report](logs/daily_reports/2026-12-21_stage5-d0586b650b97.md). The production
-daemon is inactive and remote publication remains disabled pending review.
+The [controller manual](scripts/autonomous/README.md) describes the scheduler for local engineering tasks, which is
+not active.
 
 [Architecture](ARCHITECTURE.md) · [Roadmap](PLAN.md) · [Parity matrix](PARITY_MATRIX.md) · [Stage 2 inventory](parity/torch-2.9.1-stage2/README.md) · [Progress](PROGRESS.md) · [Changelog](CHANGELOG.md) · [Evidence index](logs/README.md)
 
@@ -167,3 +154,29 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in Rustorch by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
+
+<details>
+<summary>Engineering dashboard (generated)</summary>
+
+<!-- RUSTORCH-DASHBOARD:START -->
+## Local engineering dashboard
+
+- Latest local cycle: **PASS** (stage5-independent-ci-and-guarded-publication).
+- Tests: 177 Python (99 exact PyTorch comparisons; 15 new Stage 5 tests), 8 Rust + 1 doctest.
+- Local baseline: `e6cffc0649f4443fe06c5b5cc787af05f2ead0b00b0555ec1ee72f9e6eeb70cadd`.
+- Latest matched zeros [256, 256]: 1583 ns → 1458 ns (-7.9%).
+- Distinct confirmed published upgrades: 0.
+Reference PyTorch 2.9.1.
+Discovered public/candidate symbol denominator: 307,321; mapped: 24; fully verified: 0.
+Documented/explicit public symbols: 9,276; fully verified: 0.
+- cpu: 17 scoped partial records; 0 verified; 0 reference-blocked.
+- cuda: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
+- mps: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
+- rocm: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
+- Open performance review cases: 0.
+- Retained historical zeros allocation alert: +69.0% in benchmark and regression history.
+- [Latest daily development report](logs/daily_reports/2026-12-21_generated_ca47b85268eb.md)
+- [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
+<!-- RUSTORCH-DASHBOARD:END -->
+
+</details>

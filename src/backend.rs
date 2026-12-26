@@ -1465,6 +1465,21 @@ pub(crate) struct Windows {
     pub output: [usize; 2],
 }
 
+/// One row or column of the result of an average pooling: it averages the rows or columns
+/// `from..to` of the image and divides by `size`.
+pub(crate) struct Region {
+    pub from: usize,
+    pub to: usize,
+    pub size: usize,
+}
+
+/// The regions of an average pooling of images of the size `image`.
+pub(crate) struct Regions {
+    pub image: [usize; 2],
+    pub rows: Vec<Region>,
+    pub columns: Vec<Region>,
+}
+
 impl Windows {
     /// The same positions on `batch` images.
     fn images(&self, batch: usize) -> Self {
@@ -2708,45 +2723,124 @@ impl Storage {
         same_dtype!(self, result, (gradient, result) => compute(gradient, result, len, log)?)
     }
 
+    /// The average of each region of each image.
+    pub fn average_regions(&self, regions: &Regions) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(input: &[T], regions: &Regions) -> Result<Vec<T>, TensorError> {
+            let Regions { rows, columns, .. } = regions;
+            let (image, width) = (regions.image[0] * regions.image[1], regions.image[1]);
+            let size = rows.len() * columns.len();
+            let mut output = reserve_zeroed(input.len() / image * size)?;
+            let grain = (CHEAP * size / image).max(1);
+            for_rows(
+                (&mut output, size),
+                no_output(),
+                grain,
+                |first, output, _| {
+                    let images = input[first * image..].chunks_exact(image);
+                    for (output, image) in output.chunks_exact_mut(size).zip(images) {
+                        for (output, row) in output.chunks_exact_mut(columns.len()).zip(rows) {
+                            // Adding whole rows reads the memory in order.
+                            for line in image.chunks_exact(width).take(row.to).skip(row.from) {
+                                for (sum, column) in output.iter_mut().zip(columns) {
+                                    *sum = Arith::add(*sum, sum_of(&line[column.from..column.to]));
+                                }
+                            }
+                            for (sum, column) in output.iter_mut().zip(columns) {
+                                *sum = sum.div_len(row.size * column.size);
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        /// `pairwise_sum`, which is slower for the few numbers of the usual windows.
+        fn sum_of<T: Arith>(values: &[T]) -> T {
+            match values {
+                [a, b] => a.add(*b),
+                [a, b, c] => a.add(*b).add(*c),
+                _ => pairwise_sum(values),
+            }
+        }
+        Ok(keep_dtype!(self, input => compute(input, regions)?))
+    }
+
+    /// The gradient of the input of `average_regions` from the gradient of its result, `self`.
+    pub fn average_regions_gradient(&self, regions: &Regions) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(gradient: &[T], regions: &Regions) -> Result<Vec<T>, TensorError> {
+            let Regions { rows, columns, .. } = regions;
+            let (image, width) = (regions.image[0] * regions.image[1], regions.image[1]);
+            let size = rows.len() * columns.len();
+            let mut output = reserve_zeroed(gradient.len() / size * image)?;
+            for_rows(
+                (&mut output, image),
+                no_output(),
+                CHEAP,
+                |first, output, _| {
+                    let gradients = gradient[first * size..].chunks_exact(size);
+                    for (image, gradient) in output.chunks_exact_mut(image).zip(gradients) {
+                        for (gradient, row) in gradient.chunks_exact(columns.len()).zip(rows) {
+                            let lines = image.chunks_exact_mut(width).take(row.to).skip(row.from);
+                            for line in lines {
+                                for (gradient, column) in gradient.iter().zip(columns) {
+                                    let share = gradient.div_len(row.size * column.size);
+                                    let line = line[column.from..column.to].iter_mut();
+                                    line.for_each(|sum| *sum = Arith::add(*sum, share));
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        Ok(keep_dtype!(self, gradient => compute(gradient, regions)?))
+    }
+
     /// Scale each row of `len` elements to mean 0 and variance 1, adding `eps` to the variance.
-    /// Also returns what each row was multiplied by.
-    pub fn normalize_rows(&self, len: usize, eps: f64) -> Result<(Self, Self), TensorError> {
+    /// Also returns what each row was multiplied by, its mean and its variance.
+    pub fn normalize_rows(&self, len: usize, eps: f64) -> Result<(Self, [Self; 3]), TensorError> {
         fn compute<T: Arith>(
             input: &[T],
             len: usize,
             eps: T,
-        ) -> Result<(Vec<T>, Vec<T>), TensorError> {
-            let mut scales = reserve_zeroed(input.len() / len)?;
-            let (size, second) = ((input.len(), len), (&mut scales[..], 1));
-            let output = collect_rows(size, second, COSTLY, |first, output, scales| {
-                for (row, to) in input[first * len..].chunks_exact(len).zip(scales) {
+        ) -> Result<(Vec<T>, [Vec<T>; 3]), TensorError> {
+            // The three numbers of each row.
+            let mut all = reserve_zeroed(input.len() / len * 3)?;
+            let (size, second) = ((input.len(), len), (&mut all[..], 3));
+            let output = collect_rows(size, second, COSTLY, |first, output, all| {
+                let rows = input[first * len..].chunks_exact(len);
+                for (row, to) in rows.zip(all.as_chunks_mut::<3>().0) {
                     let mean = pairwise_sum(row).div_len(len);
                     let output = output.extend(row.iter().map(move |&x| x.sub(mean)));
                     // Twice, because the first mean is rounded: equal numbers must become exactly 0.
-                    let mean = pairwise_sum(output).div_len(len);
-                    output.iter_mut().for_each(move |x| *x = x.sub(mean));
+                    let rest = pairwise_sum(output).div_len(len);
+                    output.iter_mut().for_each(move |x| *x = x.sub(rest));
                     let variance = pairwise_sum_by(output, output, T::mul).div_len(len);
                     let scale = T::ONE.div(variance.add(eps).sqrt());
                     output.iter_mut().for_each(move |x| *x = x.mul(scale));
-                    *to = scale;
+                    *to = [scale, mean.add(rest), variance];
                 }
             })?;
-            Ok((output, scales))
+            let column = |index: usize| all.iter().skip(index).step_by(3).copied().collect();
+            Ok((output, [0, 1, 2].map(column)))
         }
         let Self::Cpu(input) = self;
-        let (output, scales) = match input {
-            _ if len == 0 || self.len() == 0 => (input.clone(), input.clone()),
+        let (output, all) = match input {
+            _ if len == 0 || self.len() == 0 => {
+                (input.clone(), std::array::from_fn(|_| input.clone()))
+            }
             CpuData::Float32(input) => {
-                let (output, scales) = compute(input, len, eps as f32)?;
-                (CpuData::Float32(output), CpuData::Float32(scales))
+                let (output, all) = compute(input, len, eps as f32)?;
+                (CpuData::Float32(output), all.map(CpuData::Float32))
             }
             CpuData::Float64(input) => {
-                let (output, scales) = compute(input, len, eps)?;
-                (CpuData::Float64(output), CpuData::Float64(scales))
+                let (output, all) = compute(input, len, eps)?;
+                (CpuData::Float64(output), all.map(CpuData::Float64))
             }
             _ => return Err(TensorError("layer_norm needs a float dtype".into())),
         };
-        Ok((Self::Cpu(output), Self::Cpu(scales)))
+        Ok((Self::Cpu(output), all.map(Self::Cpu)))
     }
 
     /// The gradient of the input of `normalize_rows` from the gradient of its output, `self`.

@@ -1,7 +1,7 @@
 //! Two-dimensional convolution and pooling.
 
 use crate::autograd::Rule;
-use crate::backend::Windows;
+use crate::backend::{Region, Regions, Windows, reserve};
 use crate::nn::random_parameters;
 use crate::{DType, Tensor, TensorError, layout};
 
@@ -187,6 +187,117 @@ pub fn max_pool2d(
         strides,
     }
     .recorded(&[input], |_| Ok(Rule::elements(offsets)))
+}
+
+/// The average of the numbers under a window of the size `kernel` at each of its positions, for
+/// images of shape (batch, channels, height, width) or (channels, height, width). Every channel
+/// is on its own. `padding` is the empty space around the image, at most half of the window. Its
+/// zeros count for the average, unless `count_include_pad` is false.
+pub fn avg_pool2d(
+    input: &Tensor,
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+    count_include_pad: bool,
+) -> Result<Tensor, TensorError> {
+    let error = |message: String| Err(TensorError(message));
+    if stride.contains(&0) {
+        return error("stride should not be zero".into());
+    }
+    if kernel.contains(&0) {
+        return error(format!(
+            "kernel size should be greater than zero, but got {kernel:?}"
+        ));
+    }
+    if (0..2).any(|axis| padding[axis] > kernel[axis] / 2) {
+        return error(format!(
+            "pad should be at most half of effective kernel size, but got pad={padding:?} and \
+             kernel_size={kernel:?}"
+        ));
+    }
+    let image = image_size("avg_pool2d", input)?;
+    let output = positions(image, kernel, stride, padding)?;
+    let regions = |axis: usize| {
+        (0..output[axis]).map(move |position| {
+            let start = position * stride[axis];
+            let from = start.saturating_sub(padding[axis]);
+            let to = (start + kernel[axis] - padding[axis]).min(image[axis]);
+            let size = if count_include_pad {
+                kernel[axis]
+            } else {
+                to - from
+            };
+            Region { from, to, size }
+        })
+    };
+    average(input, image, regions(0).collect(), regions(1).collect())
+}
+
+/// Averages that cut each image into `output` rows and columns of almost equal size. None keeps
+/// the size of the image.
+pub fn adaptive_avg_pool2d(
+    input: &Tensor,
+    output: [Option<usize>; 2],
+) -> Result<Tensor, TensorError> {
+    let image = image_size("adaptive_avg_pool2d", input)?;
+    let regions = |axis: usize| {
+        let (size, count) = (image[axis], output[axis].unwrap_or(image[axis]));
+        // Checks that the products below do not overflow.
+        layout(&[size, count])?;
+        let mut regions = reserve(count)?;
+        regions.extend((0..count).map(|index| {
+            let (from, to) = (index * size / count, ((index + 1) * size).div_ceil(count));
+            Region {
+                from,
+                to,
+                size: to - from,
+            }
+        }));
+        Ok(regions)
+    };
+    average(input, image, regions(0)?, regions(1)?)
+}
+
+/// The height and the width of the images in `input`.
+fn image_size(name: &str, input: &Tensor) -> Result<[usize; 2], TensorError> {
+    input.require_float(name)?;
+    match input.shape[..] {
+        // Only the batch may be empty.
+        [_, channels, height, width] | [channels, height, width]
+            if channels > 0 && height > 0 && width > 0 =>
+        {
+            Ok([height, width])
+        }
+        _ => Err(TensorError(format!(
+            "{name}: Expected 3D or 4D (batch mode) tensor with optional 0 dim batch size for \
+             input, but got:{:?}",
+            input.shape
+        ))),
+    }
+}
+
+fn average(
+    input: &Tensor,
+    image: [usize; 2],
+    rows: Vec<Region>,
+    columns: Vec<Region>,
+) -> Result<Tensor, TensorError> {
+    let outer = &input.shape[..input.ndim() - 2];
+    let shape = [outer, &[rows.len(), columns.len()]].concat();
+    let (_, strides) = layout(&shape)?;
+    let regions = Regions {
+        image,
+        rows,
+        columns,
+    };
+    Tensor {
+        storage: input.dense()?.average_regions(&regions)?.into(),
+        offset: 0,
+        node: None,
+        shape,
+        strides,
+    }
+    .recorded(&[input], |_| Ok(Rule::Averages(regions)))
 }
 
 /// The elements under the filter at each of its positions: a tensor of shape (batch, elements of

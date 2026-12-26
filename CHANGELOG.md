@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — MNIST example
+
+- `examples/cnn.py` trains a small CNN on pictures of handwritten digits.
+
 ## Unreleased — Threads
 
 - Large operations now share their work between several threads. `rustorch.set_num_threads(n)` and `rustorch.get_num_threads()` work as in PyTorch. The default is the number of cores; on Apple's chips, only the fast ones count. The environment variable `OMP_NUM_THREADS` changes the default, as in PyTorch.

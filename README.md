@@ -70,6 +70,17 @@ Wound a gain
 The first run downloads the text (1 MB) to `shakespeare.txt`. Use `--text my_text.txt` to learn from
 your own text, and `--load gpt.safetensors --seed 1` to write something else without training again.
 
+### Train an image model
+
+[examples/cnn.py](examples/cnn.py) trains a small CNN with 12,810 weights on MNIST, 60,000 pictures of
+handwritten digits, and then tests it on 10,000 new ones. This takes about 5 seconds on a recent Mac:
+
+```sh
+python examples/cnn.py
+```
+
+It gets 98.1% of the new pictures right. The first run downloads the pictures (11 MB) to the folder `mnist`.
+
 <!-- RUSTORCH-DASHBOARD:START -->
 ## Local engineering dashboard
 

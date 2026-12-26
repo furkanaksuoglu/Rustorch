@@ -13,3 +13,4 @@ gpu-evidence/
 parity-ci.jsonl
 pytest-ci.xml
 *.safetensors
+/shakespeare.txt

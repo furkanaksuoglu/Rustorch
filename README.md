@@ -46,6 +46,30 @@ model.load_state_dict(load_file("classifier.safetensors"))
 is in early development and runs on the CPU only; the [changelog](CHANGELOG.md) lists what is
 missing and what differs from PyTorch.
 
+### Train a small GPT
+
+[examples/gpt.py](examples/gpt.py) trains a GPT with 161,537 weights on Shakespeare, letter by letter,
+and lets it write. This takes about 3 minutes on a recent Mac:
+
+```sh
+python examples/gpt.py
+```
+
+It has learned English-looking words, names in capitals and the layout of a play from nothing but the text:
+
+```text
+SARWICK:
+He whence the his rage't hath peother sorn grough the prrile nighter'd
+Wind the numb allight havends.
+
+DUMPEY:
+I will not speak it your herefore youndery
+Wound a gain
+```
+
+The first run downloads the text (1 MB) to `shakespeare.txt`. Use `--text my_text.txt` to learn from
+your own text, and `--load gpt.safetensors --seed 1` to write something else without training again.
+
 <!-- RUSTORCH-DASHBOARD:START -->
 ## Local engineering dashboard
 

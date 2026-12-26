@@ -1,4 +1,4 @@
-use rustorch::{manual_seed, DType, Tensor};
+use rustorch::{DType, Tensor, manual_seed};
 
 // One test, because all threads share the generator.
 #[test]

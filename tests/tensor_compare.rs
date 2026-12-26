@@ -73,18 +73,24 @@ fn bitwise_is_logical_for_bool_and_bitwise_for_int64() {
 
 #[test]
 fn truth_value_needs_exactly_one_element() {
-    assert!(Tensor::new(vec![3.0], vec![1])
-        .unwrap()
-        .is_truthy()
-        .unwrap());
-    assert!(!Tensor::new(vec![-0.0], vec![])
-        .unwrap()
-        .is_truthy()
-        .unwrap());
-    assert!(Tensor::new(vec![f32::NAN], vec![1])
-        .unwrap()
-        .is_truthy()
-        .unwrap());
+    assert!(
+        Tensor::new(vec![3.0], vec![1])
+            .unwrap()
+            .is_truthy()
+            .unwrap()
+    );
+    assert!(
+        !Tensor::new(vec![-0.0], vec![])
+            .unwrap()
+            .is_truthy()
+            .unwrap()
+    );
+    assert!(
+        Tensor::new(vec![f32::NAN], vec![1])
+            .unwrap()
+            .is_truthy()
+            .unwrap()
+    );
     assert!(Tensor::zeros(vec![2]).unwrap().is_truthy().is_err());
     assert!(Tensor::zeros(vec![0]).unwrap().is_truthy().is_err());
 }

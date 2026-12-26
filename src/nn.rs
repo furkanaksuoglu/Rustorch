@@ -1,6 +1,8 @@
 //! Neural network layers.
 
-use crate::{DType, Tensor, TensorError, TensorIndex};
+use crate::autograd::{self, Rule};
+use crate::backend::{Storage, reserve};
+use crate::{DType, Tensor, TensorError, layout};
 
 /// `input @ weight.t() + bias`, for an input of shape (..., in).
 pub fn linear(
@@ -10,7 +12,7 @@ pub fn linear(
 ) -> Result<Tensor, TensorError> {
     let output = input.matmul(&weight.t()?)?;
     match bias {
-        Some(bias) => output.add(bias),
+        Some(bias) => output.plus(bias),
         None => Ok(output),
     }
 }
@@ -38,13 +40,9 @@ pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError>
     {
         return Err(TensorError("index out of range in self".into()));
     }
-    let found = weight.index(&[TensorIndex::Tensor(input)])?;
-    // A zero-dimensional index gives a view of the weights.
-    Ok(if input.ndim() == 0 {
-        found.clone()
-    } else {
-        found
-    })
+    let mut rows = reserve(positions.len())?;
+    rows.extend(positions.iter().map(|&position| position as usize));
+    weight.take_rows(rows, &input.shape)
 }
 
 /// A learned vector for each of the positions 0, 1, ..., like `torch.nn.Embedding`.
@@ -114,20 +112,30 @@ pub fn layer_norm(
             input.shape
         )));
     }
-    // shortcut: up to ten steps with a new tensor each; write one kernel if this must be fast.
-    let dims: Vec<isize> = (1..=normalized_shape.len() as isize)
-        .map(|dim| -dim)
-        .collect();
-    let center = |tensor: &Tensor| tensor.sub(&tensor.mean_dims(&dims, true)?);
-    // Twice, because the first mean is rounded: equal numbers must become exactly 0.
-    let centered = center(&center(input)?)?;
-    let variance = centered.square()?.mean_dims(&dims, true)?;
-    let mut output = centered.div(&variance.add_scalar(eps)?.sqrt()?)?;
+    let len = normalized_shape.iter().product();
+    let (output, scales) = input.dense()?.normalize_rows(len, eps)?;
+    let new = |storage: Storage, shape: Vec<usize>| -> Result<Tensor, TensorError> {
+        Ok(Tensor {
+            storage: storage.into(),
+            offset: 0,
+            node: None,
+            strides: layout(&shape)?.1,
+            shape,
+        })
+    };
+    let rows = scales.len();
+    let mut output = new(output, input.shape.clone())?.recorded(&[input], |output| {
+        let scales = new(scales, vec![rows])?;
+        Ok(Rule::Normalize(
+            len,
+            autograd::save_with_result(output, &scales)?,
+        ))
+    })?;
     if let Some(weight) = weight {
         output = output.mul(weight)?;
     }
     if let Some(bias) = bias {
-        output = output.add(bias)?;
+        output = output.plus(bias)?;
     }
     Ok(output)
 }

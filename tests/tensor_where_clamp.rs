@@ -13,10 +13,12 @@ fn where_promotes_and_broadcasts() {
     assert_eq!(chosen.cpu_data().unwrap(), &[1.0, 2.0, 3.0, 0.5, 0.5, 0.5]);
 
     let not_bool = Tensor::from_vec(vec![1i64, 0], vec![2]).unwrap();
-    assert!(Tensor::where_cond(&not_bool, &ints, &ints)
-        .unwrap_err()
-        .to_string()
-        .contains("dtype Long"));
+    assert!(
+        Tensor::where_cond(&not_bool, &ints, &ints)
+            .unwrap_err()
+            .to_string()
+            .contains("dtype Long")
+    );
 
     // An empty result must not allocate anything for its large leading dimension.
     let empty = Tensor::new(Vec::new(), vec![1 << 40, 0]).unwrap();
@@ -62,10 +64,12 @@ fn clamp_follows_torch_nan_and_tie_rules() {
     let flags = Tensor::from_vec(vec![true, false], vec![2]).unwrap();
     assert!(flags.clamp_scalar(Some(Scalar::Bool(true)), None).is_err());
     assert!(flags.clamp(Some(&flags), Some(&flags)).is_err());
-    assert!(Tensor::new(vec![1.0], vec![1])
-        .unwrap()
-        .clamp_scalar(Some(Scalar::Float(1e300)), None)
-        .is_err());
+    assert!(
+        Tensor::new(vec![1.0], vec![1])
+            .unwrap()
+            .clamp_scalar(Some(Scalar::Float(1e300)), None)
+            .is_err()
+    );
 }
 
 #[test]

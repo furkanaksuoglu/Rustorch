@@ -78,16 +78,18 @@ fn bool_arithmetic_is_logical_with_torch_errors() {
     assert_eq!(squared.dtype(), DType::Int64);
     assert_eq!(squared.cpu_values::<i64>().unwrap(), &[1, 1, 0, 0]);
 
-    assert!(left
-        .sub(&right)
-        .unwrap_err()
-        .to_string()
-        .contains("with two bool tensors"));
-    assert!(left
-        .sub(&ints(vec![1], vec![1]))
-        .unwrap_err()
-        .to_string()
-        .contains("with a bool tensor"));
+    assert!(
+        left.sub(&right)
+            .unwrap_err()
+            .to_string()
+            .contains("with two bool tensors")
+    );
+    assert!(
+        left.sub(&ints(vec![1], vec![1]))
+            .unwrap_err()
+            .to_string()
+            .contains("with a bool tensor")
+    );
     assert!(left.neg().unwrap_err().to_string().starts_with("Negation"));
     assert!(left.abs().unwrap_err().to_string().contains("'Bool'"));
 }

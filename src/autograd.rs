@@ -4,11 +4,10 @@
 //! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
-use crate::backend::{UnaryOp, Windows};
-use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex};
+use crate::backend::{Storage, UnaryOp, Windows};
+use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::f64::consts::FRAC_2_SQRT_PI;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -65,6 +64,10 @@ pub(crate) enum Rule {
         log: bool,
         result: Saved,
     },
+    /// `layer_norm` over rows of this length, saving the result and the scale of each row.
+    Normalize(usize, Saved),
+    /// `take_rows`: the row of the input that each row of the result comes from.
+    Rows(Mutex<Option<Arc<Vec<usize>>>>),
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
     Mean(Vec<usize>),
@@ -102,6 +105,10 @@ pub(crate) struct Selection {
 impl Rule {
     pub(crate) fn select(masks: Vec<Option<Tensor>>, ties: Option<Tensor>) -> Self {
         Self::Select(Mutex::new(Some(Selection { masks, ties })))
+    }
+
+    pub(crate) fn rows(rows: Vec<usize>) -> Self {
+        Self::Rows(Mutex::new(Some(Arc::new(rows))))
     }
 
     pub(crate) fn elements(offsets: Vec<usize>) -> Self {
@@ -190,6 +197,18 @@ pub(crate) fn reject_write(target: &Tensor, value: &Tensor) -> Result<(), Tensor
 pub(crate) fn saved(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError> {
     let save = |tensor: &Tensor, other: &Tensor| {
         other.requires_grad().then(|| tensor.snapshot()).transpose()
+    };
+    Ok(Mutex::new(Some([save(left, right)?, save(right, left)?])))
+}
+
+/// Like `saved`, for a matrix product, which reads flipped matrices without a copy.
+pub(crate) fn saved_matrices(left: &Tensor, right: &Tensor) -> Result<Saved, TensorError> {
+    let save = |tensor: &Tensor, other: &Tensor| {
+        let snapshot = || match tensor.flipped()? {
+            Some(flipped) => flipped.snapshot()?.transpose(-1, -2),
+            None => tensor.snapshot(),
+        };
+        other.requires_grad().then(snapshot).transpose()
     };
     Ok(Mutex::new(Some([save(left, right)?, save(right, left)?])))
 }
@@ -297,51 +316,49 @@ pub(crate) fn clamp_rule(
     Ok(Rule::select(masks, None))
 }
 
-/// -1, 0 or 1 for each element; 0 for NaN, as PyTorch uses for `abs`.
-fn sign(tensor: &Tensor) -> Result<Tensor, TensorError> {
-    let is = |comparison| tensor.compare_scalar(0.0, comparison)?.to(tensor.dtype());
-    is(Comparison::Gt)?.sub(&is(Comparison::Lt)?)
+/// The sum of two gradients of one shape and dtype, in the memory of the first if possible.
+fn add_up(earlier: Tensor, gradient: &Tensor) -> Result<Tensor, TensorError> {
+    let total = earlier.snapshot()?;
+    drop(earlier);
+    if total.storage.is_unshared() {
+        total.plus(gradient)
+    } else {
+        total.add(gradient)
+    }
 }
 
-fn one_minus(tensor: &Tensor) -> Result<Tensor, TensorError> {
-    Tensor::ones_dtype(vec![], tensor.dtype())?.sub(tensor)
-}
-
-/// The gradient of a unary operation from the value it saved, with PyTorch's formulas.
-fn unary_gradient(
-    operation: UnaryOp,
+/// A tensor like `gradient`, computed by `kernel` from its values and those of `saved`.
+fn combine(
     gradient: &Tensor,
     saved: &Tensor,
+    kernel: impl Fn(&Storage, &Storage) -> Result<Storage, TensorError>,
 ) -> Result<Tensor, TensorError> {
-    match operation {
-        UnaryOp::Abs => gradient.mul(&sign(saved)?),
-        UnaryOp::Square => gradient.mul(&saved.mul_scalar(2.0)?),
-        UnaryOp::Exp => gradient.mul(saved),
-        UnaryOp::Log => gradient.div(saved),
-        UnaryOp::Sqrt => gradient.div(&saved.mul_scalar(2.0)?),
-        // Selecting instead of multiplying by 0 keeps an infinite gradient from giving NaN.
-        UnaryOp::Relu => Tensor::where_cond(
-            &saved.compare_scalar(0.0, Comparison::Le)?,
-            &Tensor::zeros_dtype(vec![], gradient.dtype())?,
-            gradient,
-        ),
-        UnaryOp::Sigmoid => gradient.mul(&one_minus(saved)?)?.mul(saved),
-        UnaryOp::Tanh => gradient.mul(&one_minus(&saved.mul(saved)?)?),
-        UnaryOp::Erf => saved
-            .square()?
-            .neg()?
-            .exp()?
-            .mul_scalar(FRAC_2_SQRT_PI)?
-            .mul(gradient),
-        UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
-            "internal error: this operation saves no value".into(),
-        )),
+    // Only a caller that changed the public `shape` of a result can get this error.
+    if gradient.shape != saved.shape {
+        return Err(TensorError(format!(
+            "a gradient of shape {:?} does not fit a result of shape {:?}",
+            gradient.shape, saved.shape
+        )));
     }
+    let storage = kernel(&*gradient.dense()?, &*saved.dense()?)?;
+    Ok(Tensor {
+        storage: storage.into(),
+        ..gradient.snapshot()?
+    })
 }
 
 /// Repeat a reduction's `gradient`, first given the shape `kept`, over the `input`.
 fn expand(gradient: &Tensor, kept: &[usize], input: &Edge) -> Result<Tensor, TensorError> {
-    Tensor::ones_dtype(input.shape.clone(), input.dtype)?.mul(&with_shape(gradient, kept)?)
+    let gradient = with_shape(gradient, kept)?;
+    let strides = gradient.broadcast_strides(input.shape.len())?;
+    let values = gradient.storage_as(input.dtype)?;
+    Ok(Tensor {
+        storage: values.gather_view(0, &input.shape, &strides)?.into(),
+        offset: 0,
+        node: None,
+        shape: input.shape.clone(),
+        strides: layout(&input.shape)?.1,
+    })
 }
 
 /// Sum the dimensions that broadcasting added, giving a gradient of the input's `shape`.
@@ -505,6 +522,25 @@ impl Node {
                 result.assign(&IndexTarget::View(part), &gradient)?;
                 vec![Some(result)]
             }
+            Rule::Normalize(len, saved) => {
+                let [output, scales] = take(saved)?;
+                let scales = one(scales)?.dense()?;
+                vec![Some(combine(
+                    &gradient,
+                    &one(output)?,
+                    |gradient, output| gradient.normalize_rows_gradient(output, &scales, *len),
+                )?)]
+            }
+            Rule::Rows(rows) => {
+                let rows = take_saved(rows, retain_graph, Arc::clone)?;
+                let input = &self.inputs[0];
+                let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                let values = gradient.dense()?;
+                result.storage = values
+                    .add_rows(&rows, input.shape[1..].iter().product(), result.numel())?
+                    .into();
+                vec![Some(result)]
+            }
             Rule::Windows(windows) => {
                 let input = &self.inputs[0];
                 let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
@@ -573,12 +609,21 @@ impl Node {
             Rule::Neg => vec![Some(gradient.neg()?)],
             Rule::Unary(operation, saved) => {
                 let [value, _] = take(saved)?;
-                vec![Some(unary_gradient(*operation, &gradient, &one(value)?)?)]
+                vec![Some(combine(
+                    &gradient,
+                    &one(value)?,
+                    |gradient, saved| gradient.unary_gradient(saved, *operation),
+                )?)]
             }
             Rule::Softmax { dim, log, result } => {
                 let [result, _] = take(result)?;
                 let result = one(result)?;
-                vec![Some(if *log {
+                vec![Some(if *dim + 1 == result.ndim() as isize {
+                    let len = result.shape.last().copied().unwrap_or(1);
+                    combine(&gradient, &result, |gradient, result| {
+                        gradient.softmax_gradient(result, len, *log)
+                    })?
+                } else if *log {
                     let sum = gradient.sum_dims(&[*dim], true)?;
                     gradient.sub(&result.exp()?.mul(&sum)?)?
                 } else {
@@ -732,14 +777,14 @@ impl Tensor {
                     "Mismatch in shape: grad_output[0] has a shape of {:?} and output[0] has a \
                      shape of {:?}.",
                     gradient.shape, self.shape
-                )))
+                )));
             }
             Some(gradient) => gradient.detach(),
             None if self.numel() == 1 => Self::ones_dtype(self.shape.clone(), self.dtype())?,
             None => {
                 return Err(TensorError(
                     "grad can be implicitly created only for scalar outputs".into(),
-                ))
+                ));
             }
         };
         no_grad(|| {
@@ -757,7 +802,7 @@ impl Tensor {
                     };
                     let gradient = sum_to(gradient, &edge.shape)?.to(edge.dtype)?;
                     let total = match pending.remove(&input.order) {
-                        Some((_, earlier)) => earlier.add(&gradient)?,
+                        Some((_, earlier)) => add_up(earlier, &gradient)?,
                         None => gradient,
                     };
                     pending.insert(input.order, (Arc::clone(input), total));
@@ -779,7 +824,11 @@ impl Tensor {
                         return Err(TensorError(format!(
                             "a gradient of shape {:?} cannot be added to one of shape {:?}",
                             gradient.shape, earlier.shape
-                        )))
+                        )));
+                    }
+                    // Added in place below, where nothing can fail any more.
+                    Some(earlier) if earlier.owns_all(gradient.dtype()) => {
+                        gradient.easy_to_add()?
                     }
                     Some(earlier) => earlier.add(gradient)?,
                     None => gradient.snapshot()?,
@@ -789,6 +838,9 @@ impl Tensor {
             for (mut collected, total) in updates {
                 match &*collected {
                     // Write into the tensor that `grad` returned before, as PyTorch does.
+                    Some(earlier) if earlier.owns_all(total.dtype()) => {
+                        earlier.add_in_place(&total)?;
+                    }
                     Some(earlier) => earlier.overwrite(total)?,
                     None => *collected = Some(total),
                 }

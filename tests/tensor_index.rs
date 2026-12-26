@@ -80,8 +80,10 @@ fn indexing_errors_match_torch() {
         error(x.index(&[TensorIndex::Ellipsis, TensorIndex::Ellipsis])).contains("single ellipsis")
     );
     let scalar = Tensor::new(vec![5.0], vec![]).unwrap();
-    assert!(error(scalar.index(&[TensorIndex::Select(0)]))
-        .starts_with("invalid index of a 0-dim tensor"));
+    assert!(
+        error(scalar.index(&[TensorIndex::Select(0)]))
+            .starts_with("invalid index of a 0-dim tensor")
+    );
     assert_eq!(
         scalar.index(&[TensorIndex::NewAxis]).unwrap().shape,
         vec![1]

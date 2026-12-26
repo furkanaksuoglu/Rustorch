@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — Threads
+
+- Large operations now share their work between several threads. `rustorch.set_num_threads(n)` and `rustorch.get_num_threads()` work as in PyTorch. The default is the number of cores; on Apple's chips, only the fast ones count. The environment variable `OMP_NUM_THREADS` changes the default, as in PyTorch.
+- Results are the same, bit for bit, for any number of threads. A process made by `fork` uses one thread.
+- On a Mac with an M4 chip, a training step of a small CNN takes 2.3 ms with 4 threads instead of 3.6 ms with one, and a step of a small GPT 3.5 ms instead of 4.7 ms.
+- `Adam` and `AdamW` change their numbers in place: a step for a million numbers is 3 times faster with one thread and 7 times with four. `amax`, `amin` and `prod` over the first dimensions are 2 to 17 times faster with one thread if the other dimensions have many elements.
+- `clamp`, `prod`, `amax`, `amin`, `tril`, `triu`, `sum` over many short rows, float32 `log`, `SGD`, copies of transposed matrices, and `softmax` over other dimensions than the last are several times faster with one thread too. Their results can differ from earlier versions in the last digits.
+- An operation never uses more than 256 threads. Random numbers and the gradient of `embedding` use one. On macOS, Accelerate decides itself how to calculate float matrix products.
+
+## Unreleased — Pooling
+
+- Add `rustorch.nn.MaxPool2d(kernel_size, stride=None, padding=0)`, `rustorch.nn.functional.max_pool2d` and `rustorch.nn.Flatten(start_dim=1, end_dim=-1)`, with gradients. Equal numbers, NaN and infinities behave as in PyTorch.
+- Not supported yet: `dilation`, `ceil_mode` and `return_indices`.
+
+## Unreleased — Faster basic operations
+
+- `relu`, `sum`, `mean`, `amax`, `amin`, `where`, `masked_fill`, comparisons, slices, `cat` and copies of transposed tensors are several times faster, most of them now about as fast as PyTorch on one CPU thread of a Mac. The last digit of a long sum can change.
+- `exp`, `tanh`, `sigmoid`, `gelu`, `softmax`, `log_softmax`, `cross_entropy`, `layer_norm` and `embedding` are up to 11 times faster. Their results can differ from earlier versions in the last digits.
+- `conv2d`, `linear`, products with transposed matrices on macOS and their gradients are 1.5 to 3.5 times faster; `dropout` is about 4 times faster, and selecting rows with an index tensor about 6 times. Gradients are added up in place.
+- Rustorch uses the 2024 edition of Rust. Building it needs Rust 1.88 or newer.
+
+## Unreleased — Accelerate on macOS
+
+- On a Mac, `matmul`, `@`, `nn.Linear` and `nn.Conv2d` use Accelerate, the math library that is part of macOS and that PyTorch uses too. A product of two 512×512 float32 matrices is about 27 times faster. The last digits of float results can change. Other systems and int64 products are not affected.
+
 ## Unreleased — Convolution
 
 - Add `rustorch.nn.Conv2d(in_channels, out_channels, kernel_size, stride=1, padding=0)` and `rustorch.nn.functional.conv2d`, with gradients. `kernel_size`, `stride` and `padding` are an int or a pair for the height and the width. The starting weights are PyTorch's for the same `manual_seed`. In Rust, use `conv2d` and `Conv2d`.

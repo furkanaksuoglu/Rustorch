@@ -42,11 +42,13 @@ fn matmul_zero_sizes() {
         .matmul(&Tensor::zeros(vec![0, 3]).unwrap())
         .unwrap();
     assert_eq!(output.shape, vec![2, 3]);
-    assert!(output
-        .cpu_data()
-        .unwrap()
-        .iter()
-        .all(|value| value.to_bits() == 0));
+    assert!(
+        output
+            .cpu_data()
+            .unwrap()
+            .iter()
+            .all(|value| value.to_bits() == 0)
+    );
 
     let output = Tensor::ones(vec![2, 3])
         .unwrap()

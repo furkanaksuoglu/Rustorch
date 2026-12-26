@@ -42,8 +42,10 @@ fn errors_match_torch_messages() {
     assert!(message(Tensor::cat(&[], 0)).contains("non-empty list"));
     assert!(message(Tensor::stack(&[], 0)).contains("non-empty TensorList"));
     assert!(message(Tensor::cat(&[&flat, &scalar], 0)).contains("(at position 1)"));
-    assert!(message(Tensor::cat(&[&skipped, &wide, &tall], 0))
-        .contains("Expected size 3 but got size 4 for tensor number 2 in the list."));
+    assert!(
+        message(Tensor::cat(&[&skipped, &wide, &tall], 0))
+            .contains("Expected size 3 but got size 4 for tensor number 2 in the list.")
+    );
     assert!(message(Tensor::cat(&[&wide, &flat], 0)).contains("got 2 and 1"));
     assert!(message(Tensor::cat(&[&wide], 2)).contains("range of [-2, 1], but got 2"));
     assert!(message(Tensor::stack(&[&wide], 3)).contains("range of [-3, 2], but got 3"));

@@ -15,6 +15,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 mod autograd;
@@ -25,16 +26,22 @@ mod nn;
 mod optim;
 mod random;
 mod safetensors;
-pub use autograd::no_grad;
+mod threads;
+mod vecmath;
 use autograd::Rule;
-use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
+pub use autograd::no_grad;
+use backend::{
+    BinaryOp, BroadcastLayout, Change, ReduceOp, SharedStorage, Storage, UnaryOp, reserve,
+};
 pub use backend::{Comparison, DType, Device, Element};
-pub use conv::{conv2d, Conv2d};
+pub use conv::{Conv2d, conv2d, max_pool2d};
 pub use losses::Reduction;
-pub use nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear};
+pub use nn::{Embedding, LayerNorm, Linear, embedding, layer_norm, linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
+use threads::{collect_rows, no_output};
+pub use threads::{get_num_threads, set_num_threads};
 
 #[cfg(feature = "python")]
 mod python;
@@ -707,22 +714,10 @@ impl Tensor {
             let start = if len == 0 { 0 } else { self.offset };
             return Ok(Arc::new(storage.slice(start, len)?));
         }
-        // shortcut: strided tensors are copied through an offset table before any math; add
-        // strided kernels if math on transposed or stepped tensors must be fast.
-        Ok(Arc::new(storage.gather(&self.offsets()?)?))
-    }
-
-    /// The storage position of every element in row-major order.
-    fn offsets(&self) -> Result<Vec<usize>, TensorError> {
-        let axes: Vec<_> = self
-            .shape
-            .iter()
-            .copied()
-            .zip(self.strides.iter().copied())
-            .collect();
-        let mut offsets = axis_offsets(&axes)?;
-        offsets.iter_mut().for_each(|offset| *offset += self.offset);
-        Ok(offsets)
+        // shortcut: strided tensors are copied before any math; add strided kernels if math on
+        // transposed or stepped tensors must be fast.
+        let copy = storage.gather_view(self.offset, &self.shape, &self.strides)?;
+        Ok(Arc::new(copy))
     }
 
     /// `dense()` converted to `dtype`.
@@ -762,6 +757,21 @@ impl Tensor {
         }
     }
 
+    /// Change every element for a step of an optimizer, in place if possible.
+    fn change(&self, first: &Self, second: &Self, change: Change) -> Result<(), TensorError> {
+        let (first, second) = (first.dense()?, second.dense()?);
+        if self.owns_all(self.dtype()) {
+            return self
+                .storage
+                .write(|storage| storage.change(&first, &second, change));
+        }
+        let result = self.snapshot()?;
+        result
+            .storage
+            .write(|storage| storage.change(&first, &second, change))?;
+        self.assign(&IndexTarget::View(self.alias()), &result)
+    }
+
     /// Overwrite every element, visibly to all tensors that share the storage.
     /// `result` must be a new tensor of the same shape and dtype.
     fn overwrite(&self, result: Self) -> Result<(), TensorError> {
@@ -779,20 +789,20 @@ impl Tensor {
         let input = match (operation, self.dtype()) {
             (UnaryOp::Neg, DType::Bool) => {
                 return Err(TensorError(format!(
-                "Negation, the `-` operator, on a bool tensor is not supported. {BOOL_MASK_HINT}"
-            )))
+                    "Negation, the `-` operator, on a bool tensor is not supported. {BOOL_MASK_HINT}"
+                )));
             }
             (UnaryOp::Abs, DType::Bool) => {
-                return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()))
+                return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()));
             }
             (UnaryOp::BitNot, dtype @ (DType::Float32 | DType::Float64)) => {
                 return Err(TensorError(format!(
                     "\"bitwise_not_cpu\" not implemented for '{}'",
                     torch_type_name(dtype)
-                )))
+                )));
             }
             (UnaryOp::Relu, DType::Bool) => {
-                return Err(TensorError("Boolean inputs not supported for relu".into()))
+                return Err(TensorError("Boolean inputs not supported for relu".into()));
             }
             // torch.square computes pow(x, 2), which promotes bool to int64.
             (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
@@ -1005,16 +1015,27 @@ impl Tensor {
     /// The lower triangle of each matrix in the last two dimensions, and zeros above the
     /// `diagonal` (0 is the main one, 1 the one above it), like `torch.tril`.
     pub fn tril(&self, diagonal: isize) -> Result<Self, TensorError> {
-        self.triangle("tril", |above| above <= diagonal)
+        self.triangle("tril", |row, columns| {
+            0..row
+                .saturating_add(diagonal)
+                .saturating_add(1)
+                .clamp(0, columns)
+        })
     }
 
     /// The upper triangle, and zeros below the `diagonal`, like `torch.triu`.
     pub fn triu(&self, diagonal: isize) -> Result<Self, TensorError> {
-        self.triangle("triu", |above| above >= diagonal)
+        self.triangle("triu", |row, columns| {
+            row.saturating_add(diagonal).clamp(0, columns)..columns
+        })
     }
 
-    /// Keep the elements for which `keep` accepts how far they are above the main diagonal.
-    fn triangle(&self, name: &str, keep: impl Fn(isize) -> bool) -> Result<Self, TensorError> {
+    /// Keep the elements in the columns `keep(row, number of columns)` of each row.
+    fn triangle(
+        &self,
+        name: &str,
+        keep: impl Fn(isize, isize) -> Range<isize> + Sync,
+    ) -> Result<Self, TensorError> {
         self.validate()?;
         let [.., rows, columns] = self.shape[..] else {
             return Err(TensorError(format!(
@@ -1022,17 +1043,36 @@ impl Tensor {
             )));
         };
         // Without elements, the sizes of a matrix may be huge.
-        let (rows, columns) = if self.numel() == 0 {
-            (1, 1)
-        } else {
-            (rows, columns)
+        let (rows, columns) = match self.numel() {
+            0 => (1, 1),
+            _ => (rows, columns),
         };
-        let mut kept = reserve(rows * columns)?;
-        for row in 0..rows as isize {
-            kept.extend((0..columns as isize).map(|column| keep(column - row)));
+        let range = |row: usize| {
+            let Range { start, end } = keep((row % rows) as isize, columns as isize);
+            start as usize..end as usize
+        };
+        let mask = || {
+            let size = (rows * columns, columns);
+            let kept = collect_rows(size, no_output(), 32_768, |first, kept, _| {
+                for row in first..first + kept.len() / columns {
+                    let range = range(row);
+                    kept.extend((0..columns).map(|column| range.contains(&column)));
+                }
+            })?;
+            Self::from_vec(kept, vec![rows, columns])
+        };
+        // Copying such short rows one by one takes longer than selecting every element.
+        if columns < 64 {
+            return Self::where_cond(&mask()?, self, &Self::zeros_dtype(vec![], self.dtype())?);
         }
-        let mask = Self::from_vec(kept, vec![rows, columns])?;
-        Self::where_cond(&mask, self, &Self::zeros_dtype(vec![], self.dtype())?)
+        Self {
+            storage: self.dense()?.keep_columns(columns, range)?.into(),
+            offset: 0,
+            node: None,
+            shape: self.shape.clone(),
+            strides: layout(&self.shape)?.1,
+        }
+        .recorded(&[self], |_| Ok(Rule::select(vec![Some(mask()?)], None)))
     }
 
     /// Join tensors along the existing dimension `dim`, promoting them to one dtype.
@@ -1185,7 +1225,7 @@ impl Tensor {
             (None, None) => {
                 return Err(TensorError(
                     "torch.clamp: At least one of 'min' or 'max' must not be None".into(),
-                ))
+                ));
             }
             (Some(_), None) => "clamp_min_scalar_cpu",
             (None, Some(_)) => "clamp_max_scalar_cpu",
@@ -1209,6 +1249,16 @@ impl Tensor {
                 // With both bounds given, PyTorch fills the result with NaN if either is NaN
                 // (a single NaN bound is ignored). A NaN tensor bound propagates everywhere.
                 return result.binary(&bound(Scalar::Float(f64::NAN))?, BinaryOp::ClampMin);
+            }
+            if let (Some(min), Some(max)) = (min, max) {
+                let (min, max) = (bound(min)?.dense()?, bound(max)?.dense()?);
+                return Ok(Self {
+                    storage: result.dense()?.clamp(&min, &max)?.into(),
+                    offset: 0,
+                    node: None,
+                    shape: self.shape.clone(),
+                    strides: layout(&self.shape)?.1,
+                });
             }
             if let Some(min) = min {
                 result = result.binary(&bound(min)?, BinaryOp::ClampMinScalar)?;
@@ -1272,17 +1322,17 @@ impl Tensor {
     ) -> Result<Self, TensorError> {
         self.validate()?;
         let reduced = self.reduction_dims(dims)?;
-        if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty()) {
-            if let Some(dim) = reduced.iter().find(|&&dim| self.shape[dim] == 0) {
-                let name = if matches!(operation, ReduceOp::Amax) {
-                    "amax"
-                } else {
-                    "amin"
-                };
-                return Err(TensorError(format!(
-                    "{name}(): Expected reduction dim {dim} to have non-zero size."
-                )));
-            }
+        if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty())
+            && let Some(dim) = reduced.iter().find(|&&dim| self.shape[dim] == 0)
+        {
+            let name = if matches!(operation, ReduceOp::Amax) {
+                "amax"
+            } else {
+                "amin"
+            };
+            return Err(TensorError(format!(
+                "{name}(): Expected reduction dim {dim} to have non-zero size."
+            )));
         }
         let input = match (operation, self.dtype()) {
             (ReduceOp::Mean, dtype @ (DType::Bool | DType::Int64)) => {
@@ -1290,7 +1340,7 @@ impl Tensor {
                     "mean(): could not infer output dtype. Input dtype must be either a \
                      floating point or complex dtype. Got: {}",
                     torch_type_name(dtype)
-                )))
+                )));
             }
             // PyTorch accumulates bool sums and products in int64.
             (ReduceOp::Sum | ReduceOp::Prod, DType::Bool) => self.storage_as(DType::Int64)?,
@@ -1448,7 +1498,7 @@ impl Tensor {
             None if self.numel() == 0 => {
                 return Err(TensorError(format!(
                     "{name}(): Expected reduction dim to be specified for input.numel() == 0."
-                )))
+                )));
             }
             None => (
                 self.numel(),
@@ -1536,7 +1586,7 @@ impl Tensor {
                 return Err(TensorError(format!(
                     "cannot reshape tensor of 0 elements into shape {shape:?} because the \
                      unspecified dimension size -1 can be any value and is ambiguous"
-                )))
+                )));
             }
             Some(index) => {
                 if known == 0 || !numel.is_multiple_of(known) {
@@ -1661,6 +1711,11 @@ impl Tensor {
     /// Integers, slices, `None` and `...` return a view that shares the data; index tensors,
     /// masks and bools return a copy.
     pub fn index(&self, indices: &[TensorIndex<'_>]) -> Result<Self, TensorError> {
+        if let [TensorIndex::Tensor(positions)] = indices
+            && let Some(rows) = self.whole_rows(positions)?
+        {
+            return self.take_rows(rows, &positions.shape);
+        }
         let result = match self.resolve_index(indices)? {
             IndexTarget::View(view) => view,
             IndexTarget::Elements { offsets, shape, .. } => Self {
@@ -1773,26 +1828,27 @@ impl Tensor {
                      the destination and {} for the source.",
                     torch_type_name(dtype),
                     torch_type_name(value.dtype())
-                )))
+                )));
             }
             _ => value.storage_as(dtype)?,
         };
-        // Offsets for the dimensions the value has; they repeat over the ones before.
-        let strides = broadcast_strides(shape, &layout(shape)?.1, shape.len());
-        let axes: Vec<_> = target_shape[covered..]
-            .iter()
-            .copied()
-            .zip(strides)
-            .collect();
-        let positions;
+        let strides = broadcast_strides(shape, &layout(shape)?.1, target_shape.len());
         let positions = match target {
             IndexTarget::View(view) => {
-                positions = view.offsets()?;
-                &positions
+                return self.storage.write(|output| {
+                    output.scatter_view(view.offset, &view.shape, &view.strides, &storage, &strides)
+                });
             }
             IndexTarget::Elements { offsets, .. } => offsets,
         };
         if !positions.is_empty() {
+            // Offsets for the dimensions the value has; they repeat over the ones before.
+            let axes: Vec<_> = target_shape
+                .iter()
+                .copied()
+                .zip(strides)
+                .skip(covered)
+                .collect();
             let offsets = axis_offsets(&axes)?;
             self.storage
                 .write(|output| output.scatter(positions, &storage, &offsets))?;
@@ -1838,7 +1894,7 @@ impl Tensor {
                             return Err(TensorError(
                                 "tensors used as indices must be long, int, byte or bool tensors"
                                     .into(),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1876,12 +1932,12 @@ impl Tensor {
                         "invalid index of a 0-dim tensor. Use `tensor.item()` in Python or \
                          `tensor.item<T>()` in C++ to convert a 0-dim tensor to a number"
                             .into(),
-                    ))
+                    ));
                 }
                 Some(_) => {
                     return Err(TensorError(
                         "slice() cannot be applied to a 0-dim tensor.".into(),
-                    ))
+                    ));
                 }
                 None => {}
             }
@@ -2226,10 +2282,27 @@ impl Tensor {
                 let strides = broadcast_strides(own, &strides, batch.len());
                 axis_offsets(&batch.iter().copied().zip(strides).collect::<Vec<_>>())
             };
-            let (left, right) = (starts(self, left_batch)?, starts(other, right_batch)?);
-            let mut starts = reserve(left.len())?;
-            starts.extend(left.into_iter().zip(right));
-            self.dense()?.matmul(&*other.dense()?, (m, k, n), &starts)?
+            // Counts the rows of all matrices, which may act as one below.
+            let sizes = (len / n, k, n);
+            let read = |tensor: &Self| match tensor.flipped()? {
+                Some(flipped) if backend::reads_flipped(tensor.dtype(), sizes) => {
+                    Ok((flipped.dense()?, true))
+                }
+                _ => Ok((tensor.dense()?, false)),
+            };
+            let ((left, left_flipped), (right, right_flipped)) = (read(self)?, read(other)?);
+            let (mut starts_of_both, mut rows) = (reserve(1)?, m);
+            if right_batch.is_empty() && !left_flipped {
+                // All matrices on the left act as a single tall one.
+                rows = len / n;
+                starts_of_both.push((0, 0));
+            } else {
+                let (left, right) = (starts(self, left_batch)?, starts(other, right_batch)?);
+                starts_of_both = reserve(left.len())?;
+                starts_of_both.extend(left.into_iter().zip(right));
+            }
+            let flipped = [left_flipped, right_flipped];
+            left.matmul(&right, (rows, k, n), &starts_of_both, flipped)?
         };
         Self {
             storage: storage.into(),
@@ -2239,8 +2312,109 @@ impl Tensor {
             strides,
         }
         .recorded(&[self, other], |_| {
-            Ok(Rule::Matmul(autograd::saved(self, other)?))
+            Ok(Rule::Matmul(autograd::saved_matrices(self, other)?))
         })
+    }
+
+    /// Whether this tensor is all of its storage, in order, and has the given dtype.
+    fn owns_all(&self, dtype: DType) -> bool {
+        self.dtype() == dtype && self.is_contiguous() && self.numel() == self.storage.len()
+    }
+
+    /// The rows that an int64 tensor selects from the first dimension, if `take_rows` can copy
+    /// them. None in unusual cases and for positions out of range: `resolve_index` handles those.
+    fn whole_rows(&self, positions: &Self) -> Result<Option<Vec<usize>>, TensorError> {
+        self.validate()?;
+        positions.validate()?;
+        if positions.dtype() != DType::Int64
+            || positions.ndim() == 0
+            || self.ndim() == 0
+            || self.numel() == 0
+            || !self.is_contiguous()
+        {
+            return Ok(None);
+        }
+        let positions = positions.dense()?;
+        let positions = positions.cpu_values::<i64>().unwrap_or_default();
+        let size = self.shape[0] as i64;
+        let mut rows = reserve(positions.len())?;
+        rows.extend(
+            positions
+                .iter()
+                .map(|&row| if row < 0 { row + size } else { row } as usize),
+        );
+        let in_range = rows.iter().all(|&row| row < self.shape[0]);
+        Ok(in_range.then_some(rows))
+    }
+
+    /// The given `rows`, which must be in range: positions in the first dimension. They replace
+    /// it by dimensions of the shape `selected`. For matrices and contiguous tensors.
+    fn take_rows(&self, rows: Vec<usize>, selected: &[usize]) -> Result<Self, TensorError> {
+        self.validate()?;
+        let shape = [selected, &self.shape[1..]].concat();
+        let (_, strides) = layout(&shape)?;
+        let width = self.shape[1..].iter().product();
+        let steps = match self.strides[..] {
+            [row, column] => [row, column],
+            _ => [width, 1],
+        };
+        let storage = self.storage.read();
+        Self {
+            storage: storage.take_rows(self.offset, steps, &rows, width)?.into(),
+            offset: 0,
+            node: None,
+            shape,
+            strides,
+        }
+        .recorded(&[self], |_| Ok(Rule::rows(rows)))
+    }
+
+    /// The values with the last two dimensions swapped, if only that makes them contiguous.
+    fn flipped(&self) -> Result<Option<Self>, TensorError> {
+        if self.ndim() < 2 || self.is_contiguous() {
+            return Ok(None);
+        }
+        let flipped = self.detach().transpose(-1, -2)?;
+        Ok(flipped.is_contiguous().then_some(flipped))
+    }
+
+    /// `self + other`, reusing the memory of `self`: a new result that nothing else refers to and
+    /// whose operation did not save it.
+    fn plus(self, other: &Self) -> Result<Self, TensorError> {
+        let fits =
+            broadcast_shape(&self.shape, &other.shape).is_ok_and(|shape| shape == self.shape);
+        if !fits || !self.owns_all(other.dtype()) {
+            return self.add(other);
+        }
+        self.add_in_place(&other.easy_to_add()?)?;
+        Self {
+            node: None,
+            ..self.alias()
+        }
+        .recorded(&[&self, other], |_| Ok(Rule::Add))
+    }
+
+    /// The current values, which later writes do not change. Copied only if adding them would
+    /// jump through memory, as for flipped tensors.
+    fn easy_to_add(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        match self.strides.last() {
+            Some(&step) if step > 1 => self.snapshot(),
+            _ => Ok(Self {
+                storage: self.storage.read().into(),
+                ..self.detach()
+            }),
+        }
+    }
+
+    /// Add `other`, which must broadcast to the shape of `self` and have its dtype, to `self`,
+    /// which must be contiguous and all of its storage.
+    fn add_in_place(&self, other: &Self) -> Result<(), TensorError> {
+        other.validate()?;
+        let strides = broadcast_strides(&other.shape, &other.strides, self.ndim());
+        let values = other.storage.read();
+        self.storage
+            .write(|storage| storage.add_in_place((&values, other.offset), &self.shape, &strides))
     }
 
     fn matmul_rank_error(&self, other: &Self) -> TensorError {
@@ -2305,7 +2479,7 @@ impl Tensor {
                 _ => {
                     return Err(TensorError(
                         "internal error: this operation has no derivative rule".into(),
-                    ))
+                    ));
                 }
             })
         })
@@ -2332,7 +2506,7 @@ impl Tensor {
             });
         }
         let shape = broadcast_shape(&self.shape, &other.shape)?;
-        let (len, strides) = layout(&shape)?;
+        let (_, strides) = layout(&shape)?;
         let left_strides = self.broadcast_strides(shape.len())?;
         let right_strides = other.broadcast_strides(shape.len())?;
         let storage = kernel(
@@ -2342,7 +2516,6 @@ impl Tensor {
                 shape: &shape,
                 left_strides: &left_strides,
                 right_strides: &right_strides,
-                len,
             }),
         )?;
         Ok(Self {
@@ -2564,9 +2737,9 @@ mod tests {
     fn test_elementwise_ops() {
         let a = vec![1.0, 2.0, 3.0];
         let b = vec![4.0, 5.0, 6.0];
-        assert_eq!(ew_add(&a, &b), vec![5.0, 7.0, 9.0]);
-        assert_eq!(ew_sub(&b, &a), vec![3.0, 3.0, 3.0]);
-        assert_eq!(ew_mul(&a, &b), vec![4.0, 10.0, 18.0]);
+        assert_eq!(ew_add(&a, &b).unwrap(), vec![5.0, 7.0, 9.0]);
+        assert_eq!(ew_sub(&b, &a).unwrap(), vec![3.0, 3.0, 3.0]);
+        assert_eq!(ew_mul(&a, &b).unwrap(), vec![4.0, 10.0, 18.0]);
     }
 
     #[test]

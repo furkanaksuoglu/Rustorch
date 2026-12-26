@@ -72,11 +72,13 @@ fn matmul_for_every_dtype() {
     );
 
     let flags = |shape: Vec<usize>| Tensor::zeros_dtype(shape, DType::Bool).unwrap();
-    assert!(flags(vec![2])
-        .matmul(&flags(vec![2]))
-        .unwrap_err()
-        .to_string()
-        .contains("\"dot\""));
+    assert!(
+        flags(vec![2])
+            .matmul(&flags(vec![2]))
+            .unwrap_err()
+            .to_string()
+            .contains("\"dot\"")
+    );
     assert!(flags(vec![1, 1]).matmul(&flags(vec![1, 1])).is_err());
     // An empty inner dimension gives all-false, as in PyTorch.
     let empty = flags(vec![2, 0]).matmul(&flags(vec![0, 3])).unwrap();

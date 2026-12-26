@@ -9,7 +9,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFloat, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple};
-use pyo3::{ffi, PyTraverseError, PyVisit};
+use pyo3::{PyTraverseError, PyVisit, ffi};
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -126,11 +126,11 @@ impl Module {
         let mut found = Vec::new();
         for (prefix, module) in Self::tree(slf)? {
             for (key, value) in Self::members(&module) {
-                if let Ok(parameter) = value.cast::<Parameter>() {
-                    if seen.insert(parameter.as_ptr()) {
-                        let name = join(&prefix, &key.extract::<String>()?);
-                        found.push((name, parameter.clone()));
-                    }
+                if let Ok(parameter) = value.cast::<Parameter>()
+                    && seen.insert(parameter.as_ptr())
+                {
+                    let name = join(&prefix, &key.extract::<String>()?);
+                    found.push((name, parameter.clone()));
                 }
             }
         }
@@ -658,6 +658,96 @@ impl PyConv2d {
     }
 }
 
+/// `kernel_size`, `stride` and `padding` as they were given, like PyTorch.
+#[pyclass(name = "MaxPool2d", module = "rustorch.nn", extends = Module)]
+pub(super) struct MaxPool2d {
+    #[pyo3(get)]
+    kernel_size: Py<PyAny>,
+    #[pyo3(get)]
+    stride: Py<PyAny>,
+    #[pyo3(get)]
+    padding: Py<PyAny>,
+}
+
+#[pymethods]
+impl MaxPool2d {
+    #[new]
+    #[pyo3(signature = (kernel_size, stride = None, padding = None))]
+    fn new(
+        kernel_size: &Bound<'_, PyAny>,
+        stride: Option<&Bound<'_, PyAny>>,
+        padding: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let py = kernel_size.py();
+        let layer = Self {
+            kernel_size: kernel_size.clone().unbind(),
+            stride: stride.unwrap_or(kernel_size).clone().unbind(),
+            padding: match padding {
+                Some(padding) => padding.clone().unbind(),
+                None => 0i64.into_pyobject(py)?.into_any().unbind(),
+            },
+        };
+        Ok(PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(layer))
+    }
+
+    fn forward(&self, py: Python<'_>, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+        let [kernel_size, stride, padding] =
+            [&self.kernel_size, &self.stride, &self.padding].map(|value| value.bind(py));
+        py_max_pool2d(input, kernel_size, Some(stride), Some(padding))
+    }
+
+    fn extra_repr(&self) -> String {
+        format!(
+            "kernel_size={}, stride={}, padding={}, dilation=1, ceil_mode=False",
+            self.kernel_size, self.stride, self.padding
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "max_pool2d", signature = (input, kernel_size, stride = None, padding = None))]
+pub(super) fn py_max_pool2d(
+    input: PyRef<'_, Tensor>,
+    kernel_size: &Bound<'_, PyAny>,
+    stride: Option<&Bound<'_, PyAny>>,
+    padding: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Tensor> {
+    let kernel = size_pair("kernel_size", Some(kernel_size), 0)?;
+    let stride = match stride {
+        Some(stride) => size_pair("stride", Some(stride), 0)?,
+        None => kernel,
+    };
+    let padding = size_pair("padding", padding, 0)?;
+    Ok(crate::max_pool2d(&input, kernel, stride, padding)?)
+}
+
+/// Joins the dimensions from `start_dim` to `end_dim` into one.
+#[pyclass(name = "Flatten", module = "rustorch.nn", extends = Module)]
+pub(super) struct Flatten {
+    #[pyo3(get)]
+    start_dim: isize,
+    #[pyo3(get)]
+    end_dim: isize,
+}
+
+#[pymethods]
+impl Flatten {
+    #[new]
+    #[pyo3(signature = (start_dim = 1, end_dim = -1))]
+    fn new(py: Python<'_>, start_dim: isize, end_dim: isize) -> PyClassInitializer<Self> {
+        let layer = Self { start_dim, end_dim };
+        PyClassInitializer::from(Module::with_members(PyDict::new(py))).add_subclass(layer)
+    }
+
+    fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+        Ok(input.flatten(self.start_dim, self.end_dim)?)
+    }
+
+    fn extra_repr(&self) -> String {
+        format!("start_dim={}, end_dim={}", self.start_dim, self.end_dim)
+    }
+}
+
 /// An int for both the height and the width, or a sequence with one or two ints.
 fn size_pair(name: &str, value: Option<&Bound<'_, PyAny>>, default: usize) -> PyResult<[usize; 2]> {
     let Some(value) = value else {
@@ -672,7 +762,7 @@ fn size_pair(name: &str, value: Option<&Bound<'_, PyAny>>, default: usize) -> Py
             return Err(PyValueError::new_err(format!(
                 "expected {name} to be a single integer value or a list of 2 values, but got \
                  {name}={sizes:?}"
-            )))
+            )));
         }
     };
     if pair[0] < 0 || pair[1] < 0 {
@@ -1131,11 +1221,7 @@ impl Gelu {
 
     #[getter]
     fn approximate(&self) -> &'static str {
-        if self.tanh {
-            "tanh"
-        } else {
-            "none"
-        }
+        if self.tanh { "tanh" } else { "none" }
     }
 
     fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {

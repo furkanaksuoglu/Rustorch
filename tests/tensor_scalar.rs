@@ -51,14 +51,17 @@ fn reflected_and_zero_dimensional_operands() {
 fn bool_scalars_keep_bool_subtraction_errors() {
     let ints = Tensor::from_vec(vec![1i64], vec![1]).unwrap();
     let flags = Tensor::from_vec(vec![true], vec![1]).unwrap();
-    assert!(ints
-        .sub_scalar(true)
-        .unwrap_err()
-        .to_string()
-        .contains("with a bool tensor"));
-    assert!(flags
-        .rsub_scalar(true)
-        .unwrap_err()
-        .to_string()
-        .contains("with two bool tensors"));
+    assert!(
+        ints.sub_scalar(true)
+            .unwrap_err()
+            .to_string()
+            .contains("with a bool tensor")
+    );
+    assert!(
+        flags
+            .rsub_scalar(true)
+            .unwrap_err()
+            .to_string()
+            .contains("with two bool tensors")
+    );
 }

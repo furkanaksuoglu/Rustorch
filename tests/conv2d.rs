@@ -1,4 +1,4 @@
-use rustorch::{conv2d, Conv2d, DType, Tensor};
+use rustorch::{Conv2d, DType, Tensor, conv2d, max_pool2d};
 
 fn numbers(shape: Vec<usize>, start: usize) -> Tensor {
     let data: Vec<f64> = (0..shape.iter().product())
@@ -96,4 +96,26 @@ fn the_layer_trains() {
     // Every one of the 2 x 4 x 4 positions adds the bias once.
     let bias = bias.grad().unwrap().cpu_values::<f64>().unwrap();
     assert_eq!(bias, [32.0; 3]);
+}
+
+#[test]
+fn pooling_with_wrong_or_extreme_sizes() {
+    let image = numbers(vec![1, 4, 4], 0);
+    let pool = |kernel, stride, padding| max_pool2d(&image, kernel, stride, padding);
+    const HUGE: usize = usize::MAX;
+    assert!(pool([2, 0], [1, 1], [0, 0]).is_err());
+    assert!(pool([2, 2], [1, 0], [0, 0]).is_err());
+    assert!(pool([2, 2], [1, 1], [0, 2]).is_err());
+    assert!(pool([HUGE, 1], [1, 1], [0, 0]).is_err());
+    assert!(pool([HUGE, 1], [1, 1], [HUGE / 2, 0]).is_err());
+    assert_eq!(pool([2, 2], [HUGE, HUGE], [1, 1]).unwrap().shape, [1, 1, 1]);
+    // Half of a window of 2^31 x 2 may be padding, but its elements cannot be counted.
+    assert!(pool([1 << 31, 2], [1, 1], [1 << 30, 0]).is_err());
+    // Only the elements that touch the image cost time.
+    assert_eq!(
+        pool([20_001, 20_001], [1, 1], [10_000, 10_000])
+            .unwrap()
+            .shape,
+        [1, 4, 4]
+    );
 }

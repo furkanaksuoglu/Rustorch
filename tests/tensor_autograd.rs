@@ -1,6 +1,6 @@
 use rustorch::{
-    no_grad, Adam, AdamOptions, DType, Linear, Optimizer, Reduction, Sgd, SgdOptions, Tensor,
-    TensorIndex,
+    Adam, AdamOptions, DType, Linear, Optimizer, Reduction, Sgd, SgdOptions, Tensor, TensorIndex,
+    no_grad,
 };
 
 fn leaf(values: &[f32], shape: &[usize]) -> Tensor {
@@ -67,10 +67,12 @@ fn clones_and_conversions_are_differentiable() {
     let double = copy.to(DType::Float64).unwrap();
     double.mul(&double).unwrap().backward().unwrap();
     assert_eq!(grad(&x), [6.0]);
-    assert!(Tensor::zeros_dtype(vec![1], DType::Int64)
-        .unwrap()
-        .set_requires_grad(true)
-        .is_err());
+    assert!(
+        Tensor::zeros_dtype(vec![1], DType::Int64)
+            .unwrap()
+            .set_requires_grad(true)
+            .is_err()
+    );
 }
 
 #[test]

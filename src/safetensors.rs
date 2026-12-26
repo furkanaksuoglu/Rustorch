@@ -2,7 +2,7 @@
 //! header with each tensor's dtype, shape and position, then the little-endian data.
 
 use crate::backend::reserve;
-use crate::{layout, DType, Element, Tensor, TensorError};
+use crate::{DType, Element, Tensor, TensorError, layout};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -282,7 +282,7 @@ impl Parser<'_> {
                 _ => {
                     return Err(failed(TensorError(format!(
                         "tensor \"{name}\" has the unsupported dtype {dtype}"
-                    ))))
+                    ))));
                 }
             };
             let &[start, stop] = range.as_slice() else {

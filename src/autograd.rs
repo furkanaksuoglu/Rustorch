@@ -66,7 +66,7 @@ pub(crate) enum Rule {
     },
     /// `layer_norm` over rows of this length, saving the result and the scale of each row.
     Normalize(usize, Saved),
-    /// `embedding`: the row of the weights that each row of the result comes from.
+    /// `take_rows`: the row of the input that each row of the result comes from.
     Rows(Mutex<Option<Arc<Vec<usize>>>>),
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
@@ -105,6 +105,10 @@ pub(crate) struct Selection {
 impl Rule {
     pub(crate) fn select(masks: Vec<Option<Tensor>>, ties: Option<Tensor>) -> Self {
         Self::Select(Mutex::new(Some(Selection { masks, ties })))
+    }
+
+    pub(crate) fn rows(rows: Vec<usize>) -> Self {
+        Self::Rows(Mutex::new(Some(Arc::new(rows))))
     }
 
     pub(crate) fn elements(offsets: Vec<usize>) -> Self {
@@ -310,6 +314,17 @@ pub(crate) fn clamp_rule(
         }));
     }
     Ok(Rule::select(masks, None))
+}
+
+/// The sum of two gradients of one shape and dtype, in the memory of the first if possible.
+fn add_up(earlier: Tensor, gradient: &Tensor) -> Result<Tensor, TensorError> {
+    let total = earlier.snapshot()?;
+    drop(earlier);
+    if total.storage.is_unshared() {
+        total.plus(gradient)
+    } else {
+        total.add(gradient)
+    }
 }
 
 /// A tensor like `gradient`, computed by `kernel` from its values and those of `saved`.
@@ -522,7 +537,7 @@ impl Node {
                 let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
                 let values = gradient.dense()?;
                 result.storage = values
-                    .add_rows(&rows, input.shape[1], result.numel())?
+                    .add_rows(&rows, input.shape[1..].iter().product(), result.numel())?
                     .into();
                 vec![Some(result)]
             }
@@ -787,7 +802,7 @@ impl Tensor {
                     };
                     let gradient = sum_to(gradient, &edge.shape)?.to(edge.dtype)?;
                     let total = match pending.remove(&input.order) {
-                        Some((_, earlier)) => earlier.add(&gradient)?,
+                        Some((_, earlier)) => add_up(earlier, &gradient)?,
                         None => gradient,
                     };
                     pending.insert(input.order, (Arc::clone(input), total));
@@ -811,6 +826,10 @@ impl Tensor {
                             gradient.shape, earlier.shape
                         )));
                     }
+                    // Added in place below, where nothing can fail any more.
+                    Some(earlier) if earlier.owns_all(gradient.dtype()) => {
+                        gradient.easy_to_add()?
+                    }
                     Some(earlier) => earlier.add(gradient)?,
                     None => gradient.snapshot()?,
                 };
@@ -819,6 +838,9 @@ impl Tensor {
             for (mut collected, total) in updates {
                 match &*collected {
                     // Write into the tensor that `grad` returned before, as PyTorch does.
+                    Some(earlier) if earlier.owns_all(total.dtype()) => {
+                        earlier.add_in_place(&total)?;
+                    }
                     Some(earlier) => earlier.overwrite(total)?,
                     None => *collected = Some(total),
                 }

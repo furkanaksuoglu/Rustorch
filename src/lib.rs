@@ -1650,6 +1650,11 @@ impl Tensor {
     /// Integers, slices, `None` and `...` return a view that shares the data; index tensors,
     /// masks and bools return a copy.
     pub fn index(&self, indices: &[TensorIndex<'_>]) -> Result<Self, TensorError> {
+        if let [TensorIndex::Tensor(positions)] = indices
+            && let Some(rows) = self.whole_rows(positions)?
+        {
+            return self.take_rows(rows, &positions.shape);
+        }
         let result = match self.resolve_index(indices)? {
             IndexTarget::View(view) => view,
             IndexTarget::Elements { offsets, shape, .. } => Self {
@@ -2250,6 +2255,59 @@ impl Tensor {
         })
     }
 
+    /// Whether this tensor is all of its storage, in order, and has the given dtype.
+    fn owns_all(&self, dtype: DType) -> bool {
+        self.dtype() == dtype && self.is_contiguous() && self.numel() == self.storage.len()
+    }
+
+    /// The rows that an int64 tensor selects from the first dimension, if `take_rows` can copy
+    /// them. None in unusual cases and for positions out of range: `resolve_index` handles those.
+    fn whole_rows(&self, positions: &Self) -> Result<Option<Vec<usize>>, TensorError> {
+        self.validate()?;
+        positions.validate()?;
+        if positions.dtype() != DType::Int64
+            || positions.ndim() == 0
+            || self.ndim() == 0
+            || self.numel() == 0
+            || !self.is_contiguous()
+        {
+            return Ok(None);
+        }
+        let positions = positions.dense()?;
+        let positions = positions.cpu_values::<i64>().unwrap_or_default();
+        let size = self.shape[0] as i64;
+        let mut rows = reserve(positions.len())?;
+        rows.extend(
+            positions
+                .iter()
+                .map(|&row| if row < 0 { row + size } else { row } as usize),
+        );
+        let in_range = rows.iter().all(|&row| row < self.shape[0]);
+        Ok(in_range.then_some(rows))
+    }
+
+    /// The given `rows`, which must be in range: positions in the first dimension. They replace
+    /// it by dimensions of the shape `selected`. For matrices and contiguous tensors.
+    fn take_rows(&self, rows: Vec<usize>, selected: &[usize]) -> Result<Self, TensorError> {
+        self.validate()?;
+        let shape = [selected, &self.shape[1..]].concat();
+        let (_, strides) = layout(&shape)?;
+        let width = self.shape[1..].iter().product();
+        let steps = match self.strides[..] {
+            [row, column] => [row, column],
+            _ => [width, 1],
+        };
+        let storage = self.storage.read();
+        Self {
+            storage: storage.take_rows(self.offset, steps, &rows, width)?.into(),
+            offset: 0,
+            node: None,
+            shape,
+            strides,
+        }
+        .recorded(&[self], |_| Ok(Rule::rows(rows)))
+    }
+
     /// The values with the last two dimensions swapped, if only that makes them contiguous.
     fn flipped(&self) -> Result<Option<Self>, TensorError> {
         if self.ndim() < 2 || self.is_contiguous() {
@@ -2264,18 +2322,34 @@ impl Tensor {
     fn plus(self, other: &Self) -> Result<Self, TensorError> {
         let fits =
             broadcast_shape(&self.shape, &other.shape).is_ok_and(|shape| shape == self.shape);
-        if !fits || self.dtype() != other.dtype() || !self.is_contiguous() {
+        if !fits || !self.owns_all(other.dtype()) {
             return self.add(other);
         }
-        let strides = other.broadcast_strides(self.ndim())?;
-        let values = other.dense()?;
-        self.storage
-            .write(|storage| storage.add_in_place(&values, &self.shape, &strides))?;
+        self.add_in_place(&other.easy_to_add()?)?;
         Self {
             node: None,
             ..self.alias()
         }
         .recorded(&[&self, other], |_| Ok(Rule::Add))
+    }
+
+    /// The values, copied only if adding them would jump through memory, as for flipped tensors.
+    fn easy_to_add(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        match self.strides.last() {
+            Some(&step) if step > 1 => self.snapshot(),
+            _ => Ok(self.detach()),
+        }
+    }
+
+    /// Add `other`, which must broadcast to the shape of `self` and have its dtype, to `self`,
+    /// which must be contiguous and all of its storage.
+    fn add_in_place(&self, other: &Self) -> Result<(), TensorError> {
+        other.validate()?;
+        let strides = broadcast_strides(&other.shape, &other.strides, self.ndim());
+        let values = other.storage.read();
+        self.storage
+            .write(|storage| storage.add_in_place((&values, other.offset), &self.shape, &strides))
     }
 
     fn matmul_rank_error(&self, other: &Self) -> TensorError {

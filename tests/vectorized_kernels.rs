@@ -1,7 +1,7 @@
 //! The kernels that handle many numbers at once, at sizes that reach every loop in them, against
 //! plain loops over the same numbers.
 
-use rustorch::{Comparison, DType, Tensor, TensorIndex, embedding, layer_norm};
+use rustorch::{Comparison, DType, Tensor, TensorIndex, embedding, layer_norm, manual_seed};
 
 const SIZES: [usize; 9] = [1, 8, 31, 32, 33, 100, 512, 513, 1500];
 
@@ -167,4 +167,94 @@ fn embedding_of_views_and_repeated_rows() {
     assert_close(&found, &expected);
     found.sum().unwrap().backward().unwrap();
     assert_close(&table.grad().unwrap(), &[1.0, 0.0, 2.0].repeat(4));
+}
+
+#[test]
+fn indexing_whole_rows() {
+    let values = numbers(24);
+    let x = leaf(&values, &[4, 3, 2]);
+    let rows = Tensor::from_vec(vec![-1i64, 0, 3, -4], vec![2, 2]).unwrap();
+    let found = x.index(&[TensorIndex::Tensor(&rows)]).unwrap();
+    assert_eq!(found.shape, [2, 2, 3, 2]);
+    let row = |row: usize| &values[row * 6..(row + 1) * 6];
+    assert_close(&found, &[row(3), row(0), row(3), row(0)].concat());
+    found.sum().unwrap().backward().unwrap();
+    let expected = [[2.0; 6], [0.0; 6], [0.0; 6], [2.0; 6]].concat();
+    assert_close(&x.grad().unwrap(), &expected);
+    for outside in [4i64, -5] {
+        let rows = Tensor::from_vec(vec![outside], vec![1]).unwrap();
+        assert!(x.index(&[TensorIndex::Tensor(&rows)]).is_err());
+    }
+}
+
+#[test]
+fn gradients_that_add_up_in_place() {
+    let x = leaf(&numbers(12), &[3, 4]);
+    let weights = tensor(&numbers(12), &[4, 3]);
+    for round in 1..=3 {
+        // One gradient is flipped, one repeats a number, and one is passed in by the caller.
+        x.t()
+            .unwrap()
+            .mul(&weights)
+            .unwrap()
+            .sum()
+            .unwrap()
+            .backward()
+            .unwrap();
+        x.sum().unwrap().backward().unwrap();
+        x.add_scalar(1.0)
+            .unwrap()
+            .backward_with(Some(&weights.reshape(&[3, 4]).unwrap()), false)
+            .unwrap();
+        let values = numbers(12);
+        let once = |i: usize| values[i % 4 * 3 + i / 4] + 1.0 + values[i];
+        let expected: Vec<f64> = (0..12).map(|i| round as f64 * once(i)).collect();
+        assert_close(&x.grad().unwrap(), &expected);
+        // The caller's own tensor must not change.
+        assert_close(&weights, &values);
+    }
+}
+
+#[test]
+fn products_of_flipped_matrices() {
+    let (m, k, n) = (5, 7, 3);
+    let (a, b) = (numbers(m * k), numbers(k * n + 5)[5..].to_vec());
+    let turn = |x: &[f64], rows: usize, columns: usize| -> Vec<f64> {
+        (0..rows * columns)
+            .map(|i| x[i % rows * columns + i / rows])
+            .collect()
+    };
+    let cell = |i: usize| (0..k).map(|j| a[i / n * k + j] * b[j * n + i % n]).sum();
+    let expected: Vec<f64> = (0..m * n).map(cell).collect();
+    let (left, right) = (tensor(&a, &[m, k]), tensor(&b, &[k, n]));
+    let left_flipped = tensor(&turn(&a, m, k), &[k, m]).t().unwrap();
+    let right_flipped = tensor(&turn(&b, k, n), &[n, k]).t().unwrap();
+    for left in [&left, &left_flipped] {
+        for right in [&right, &right_flipped] {
+            assert_close(&left.matmul(right).unwrap(), &expected);
+        }
+    }
+}
+
+#[test]
+fn dropout_uses_the_same_random_numbers_as_rand() {
+    // 1300 float64 numbers need more than four rounds of the generator. An odd number of
+    // float32 numbers first makes one pair begin in one round and end in the next.
+    for skipped in [0, 1, 623] {
+        let skip = || {
+            manual_seed(7);
+            Tensor::rand(vec![skipped], DType::Float32).unwrap();
+        };
+        skip();
+        let uniform = Tensor::rand(vec![1300], DType::Float64).unwrap();
+        skip();
+        let ones = Tensor::ones_dtype(vec![1300], DType::Float64).unwrap();
+        let kept = ones.dropout(0.2, true).unwrap();
+        let uniform = uniform.cpu_values::<f64>().unwrap();
+        let expected: Vec<f64> = uniform
+            .iter()
+            .map(|&u| if u < 0.8 { 1.25 } else { 0.0 })
+            .collect();
+        assert_close(&kept, &expected);
+    }
 }

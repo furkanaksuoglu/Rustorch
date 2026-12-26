@@ -14,6 +14,8 @@ struct Generator {
     /// The numbers made from `state`, of which `next` is the first one not used yet.
     ready: [u32; N],
     next: usize,
+    /// Only used by `pairs`.
+    split_pair: [u32; 2],
     /// `normal` makes two samples at a time and keeps the second for the next call.
     spare_normal: Option<f64>,
 }
@@ -32,6 +34,7 @@ impl Generator {
             state,
             ready: [0; N],
             next: N,
+            split_pair: [0; 2],
             spare_normal: None,
         }
     }
@@ -42,6 +45,25 @@ impl Generator {
         }
         self.next += 1;
         self.ready[self.next - 1]
+    }
+
+    /// The next 1 to `len` pairs of numbers.
+    fn pairs(&mut self, len: usize) -> &[[u32; 2]] {
+        if self.next == N {
+            self.refill();
+        } else if self.next == N - 1 {
+            // This pair starts with the last number of one round and ends with the next round.
+            let first = self.next_u32();
+            self.refill();
+            self.next = 1;
+            self.split_pair = [first, self.ready[0]];
+            return std::slice::from_ref(&self.split_pair);
+        }
+        let start = self.next;
+        let pairs = self.ready[start..].as_chunks::<2>().0;
+        let pairs = &pairs[..pairs.len().min(len)];
+        self.next += 2 * pairs.len();
+        pairs
     }
 
     /// Calculate the next N numbers. The loops have no branches and no wrap-around, so that the
@@ -327,6 +349,24 @@ impl Tensor {
         Self::from_vec(chosen, shape)
     }
 
+    /// A tensor of this shape that is `zero` with probability `p` and `factor` otherwise.
+    fn mask<T: Element>(&self, p: f64, [zero, factor]: [T; 2]) -> Result<Self, TensorError> {
+        let len = self.numel();
+        let mut mask = reserve(len)?;
+        with_generator(|generator| {
+            while mask.len() < len {
+                let pairs = generator.pairs(len - mask.len());
+                // The same as comparing `uniform_f64` with 1 - p, but in whole numbers.
+                let limit = ((1.0 - p) * (1u64 << 53) as f64).ceil() as u64;
+                mask.extend(pairs.iter().map(|&[high, low]| {
+                    let bits = (u64::from(high) << 32 | u64::from(low)) & ((1 << 53) - 1);
+                    if bits < limit { factor } else { zero }
+                }));
+            }
+        });
+        Self::from_vec(mask, self.shape.clone())
+    }
+
     /// While `training`, replace each element by 0 with probability `p` and divide the others by
     /// `1 - p`, like `torch.nn.functional.dropout`. Otherwise, or if `p` is 0, this is the same
     /// tensor again.
@@ -340,23 +380,10 @@ impl Tensor {
         if p == 1.0 {
             return self.mul_scalar(0.0);
         }
-        fn mask<T: Element>(
-            shape: &[usize],
-            p: f64,
-            [zero, factor]: [T; 2],
-        ) -> Result<Tensor, TensorError> {
-            let len = shape.iter().product();
-            let mut mask = reserve(len)?;
-            with_generator(|generator| {
-                let mut keep = || generator.uniform_f64() < 1.0 - p;
-                mask.extend((0..len).map(|_| [zero, factor][usize::from(keep())]));
-            });
-            Tensor::from_vec(mask, shape.to_vec())
-        }
         let factor = 1.0 / (1.0 - p);
         let mask = match self.dtype() {
-            DType::Float32 => mask(&self.shape, p, [0.0, factor as f32])?,
-            _ => mask(&self.shape, p, [0.0, factor])?,
+            DType::Float32 => self.mask(p, [0.0, factor as f32])?,
+            _ => self.mask(p, [0.0, factor])?,
         };
         self.mul(&mask)
     }

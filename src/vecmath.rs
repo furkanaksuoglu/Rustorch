@@ -105,6 +105,49 @@ pub fn erf(x: f32) -> f32 {
     (-single::exp_m1(-size * p)).copysign(x)
 }
 
+/// The largest or smallest number; NaN if there is one. None on CPUs without one instruction for
+/// this, and for fewer than 4 numbers.
+#[cfg(target_arch = "aarch64")]
+pub fn extremum(values: &[f32], largest: bool) -> Option<f32> {
+    use std::arch::aarch64::{
+        float32x4_t, vld1q_f32, vmaxq_f32, vmaxvq_f32, vminq_f32, vminvq_f32,
+    };
+    #[inline(always)]
+    fn reduce(
+        values: &[f32],
+        better: impl Fn(float32x4_t, float32x4_t) -> float32x4_t,
+    ) -> Option<float32x4_t> {
+        // SAFETY: the reference is valid for reading these 4 numbers.
+        let load = |four: &[f32; 4]| unsafe { vld1q_f32(four.as_ptr()) };
+        // The last four may overlap the ones before, which does no harm here.
+        let (first, last) = (load(values.first_chunk()?), load(values.last_chunk()?));
+        let mut best = [first; 4];
+        let (blocks, rest) = values.as_chunks::<4>().0.as_chunks::<4>();
+        for block in blocks {
+            for (best, four) in best.iter_mut().zip(block) {
+                *best = better(*best, load(four));
+            }
+        }
+        let rest = rest
+            .iter()
+            .fold(last, |best, four| better(best, load(four)));
+        Some(best.into_iter().fold(rest, better))
+    }
+    // SAFETY: the standard library for aarch64 needs a CPU with these instructions (NEON) anyway.
+    Some(unsafe {
+        if largest {
+            vmaxvq_f32(reduce(values, |a, b| vmaxq_f32(a, b))?)
+        } else {
+            vminvq_f32(reduce(values, |a, b| vminq_f32(a, b))?)
+        }
+    })
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn extremum(_: &[f32], _largest: bool) -> Option<f32> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,7 +3,6 @@
 use crate::autograd::{self, Rule};
 use crate::backend::{Storage, reserve};
 use crate::{DType, Tensor, TensorError, layout};
-use std::sync::{Arc, Mutex};
 
 /// `input @ weight.t() + bias`, for an input of shape (..., in).
 pub fn linear(
@@ -21,7 +20,7 @@ pub fn linear(
 /// The rows of `weight` at the int64 positions in `input`, always as a copy. The result has the
 /// shape of `input` followed by the length of a row.
 pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError> {
-    let &[rows, width] = &weight.shape[..] else {
+    let &[rows, _] = &weight.shape[..] else {
         return Err(TensorError("'weight' must be 2-D".into()));
     };
     if input.dtype() != DType::Int64 {
@@ -43,24 +42,7 @@ pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError>
     }
     let mut rows = reserve(positions.len())?;
     rows.extend(positions.iter().map(|&position| position as usize));
-    let mut shape = input.shape.clone();
-    shape.push(width);
-    let (_, strides) = layout(&shape)?;
-    weight.validate()?;
-    let steps = [weight.strides[0], weight.strides[1]];
-    let storage = weight.storage.read();
-    Tensor {
-        storage: storage
-            .take_rows(weight.offset, steps, &rows, width)?
-            .into(),
-        offset: 0,
-        node: None,
-        shape,
-        strides,
-    }
-    .recorded(&[weight], |_| {
-        Ok(Rule::Rows(Mutex::new(Some(Arc::new(rows)))))
-    })
+    weight.take_rows(rows, &input.shape)
 }
 
 /// A learned vector for each of the positions 0, 1, ..., like `torch.nn.Embedding`.

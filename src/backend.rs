@@ -243,6 +243,11 @@ impl SharedStorage {
         *self.data.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(storage);
     }
 
+    /// Whether a write can change the data in place, because no snapshot uses it.
+    pub fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.data.read().unwrap_or_else(PoisonError::into_inner)) == 1
+    }
+
     /// Whether writes to one are visible through the other.
     pub fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.data, &other.data)
@@ -395,6 +400,10 @@ pub(super) trait Arith: Element + PartialOrd {
     fn sqrt(self) -> Self;
     fn tanh(self) -> Self;
     fn erf(self) -> Self;
+    /// The largest or smallest number, with a faster method that only some types and CPUs have.
+    fn vector_extremum(_: &[Self], _largest: bool) -> Option<Self> {
+        None
+    }
 }
 
 /// Bool arithmetic is logical: `+` and maximum are OR, `*` and minimum are AND.
@@ -524,7 +533,7 @@ unsafe extern "C" {
 }
 
 macro_rules! float_arith {
-    ($($type:ty, $math:ident, $erf:expr);*) => {$(
+    ($($type:ty, $math:ident, $erf:expr, $extremum:expr);*) => {$(
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -605,12 +614,18 @@ macro_rules! float_arith {
             fn erf(self) -> Self {
                 $erf(self)
             }
+            fn vector_extremum(values: &[Self], largest: bool) -> Option<Self> {
+                $extremum(values, largest)
+            }
         }
     )*};
 }
 
 // SAFETY: this C function takes and returns plain numbers.
-float_arith!(f32, single, vecmath::erf; f64, double, |x| unsafe { erf(x) });
+float_arith!(
+    f32, single, vecmath::erf, vecmath::extremum;
+    f64, double, |x| unsafe { erf(x) }, |_, _| None
+);
 
 /// Whole-tensor reductions producing one value of the input dtype.
 #[derive(Clone, Copy, Debug)]
@@ -637,11 +652,7 @@ impl ReduceOp {
                         "{name}(): Expected reduction dim to be specified for input.numel() == 0."
                     )));
                 }
-                if largest {
-                    extremum(values, |x, best| x > best, T::maximum)
-                } else {
-                    extremum(values, |x, best| x < best, T::minimum)
-                }
+                extremum(values, largest)
             }
         })
     }
@@ -651,9 +662,19 @@ impl ReduceOp {
 /// instructions. It must be known at compile time; 32 was the fastest for long inputs.
 const SIDE_BY_SIDE: usize = 32;
 
-/// The largest or smallest of `values`, which must not be empty. `exact` also handles NaN and
-/// the sign of zero; it is only needed if one of them could be the result.
-fn extremum<T: Arith>(values: &[T], better: impl Fn(T, T) -> bool, exact: impl Fn(T, T) -> T) -> T {
+/// The largest or smallest of `values`, which must not be empty.
+fn extremum<T: Arith>(values: &[T], largest: bool) -> T {
+    match T::vector_extremum(values, largest) {
+        // The sign of zero needs the exact method.
+        Some(result) if result != T::ZERO => result,
+        _ if largest => best_of(values, |x, best| x > best, T::maximum),
+        _ => best_of(values, |x, best| x < best, T::minimum),
+    }
+}
+
+/// The best of `values`. `exact` also handles NaN and the sign of zero; it is only needed if one
+/// of them could be the result.
+fn best_of<T: Arith>(values: &[T], better: impl Fn(T, T) -> bool, exact: impl Fn(T, T) -> T) -> T {
     // Fewer than for sums, because most rows are short and the last step joins these.
     const LEN: usize = SIDE_BY_SIDE / 2;
     let exactly = || values[1..].iter().fold(values[0], |a, &b| exact(a, b));
@@ -1238,10 +1259,15 @@ fn for_each_run<const N: usize>(
         }
     }
     let (len, steps) = axes.pop().unwrap_or((1, [0; N]));
+    // A plain loop over the runs of the next dimension is faster than the odometer below.
+    let (runs, run_steps) = axes.pop().unwrap_or((1, [0; N]));
     let mut position = vec![0; axes.len()];
     let mut offsets = [0; N];
     loop {
-        visit(offsets, steps, len);
+        for run in 0..runs {
+            let offsets = std::array::from_fn(|i| offsets[i] + run * run_steps[i]);
+            visit(offsets, steps, len);
+        }
         // Move to the next position of the outer dimensions, like an odometer.
         let mut axis = axes.len();
         loop {
@@ -1304,9 +1330,8 @@ fn where_values<T: Copy>(
     let mut data = reserve(shape.iter().product())?;
     let strides = strides.each_ref().map(Vec::as_slice);
     for_each_run(shape, strides, |[c, i, o], [by_c, by_i, by_o], len| {
-        // Choosing between two values that are read already avoids a branch, which random masks
-        // make slow.
-        let choose = |condition: bool, yes: T, no: T| if condition { yes } else { no };
+        // Without a branch, which random masks make slow.
+        let choose = std::hint::select_unpredictable::<T>;
         if (by_c, by_i.max(by_o)) != (1, 1) {
             data.extend((0..len).map(|index| {
                 let (yes, no) = (input[i + index * by_i], other[o + index * by_o]);
@@ -1329,7 +1354,7 @@ fn where_values<T: Copy>(
                 data.extend(
                     condition
                         .zip(&inputs[..len])
-                        .map(|(&c, &yes)| choose(c, yes, no)),
+                        .map(move |(&c, &yes)| choose(c, yes, no)),
                 );
             }
             _ => {
@@ -1337,7 +1362,7 @@ fn where_values<T: Copy>(
                 data.extend(
                     condition
                         .zip(&others[..len])
-                        .map(|(&c, &no)| choose(c, yes, no)),
+                        .map(move |(&c, &no)| choose(c, yes, no)),
                 );
             }
         }
@@ -1601,23 +1626,36 @@ impl Storage {
         Ok(())
     }
 
-    /// Add `other`, broadcast with `strides`, to this contiguous storage of the given `shape`.
+    /// Add the elements of `other` that begin at `start` and are `strides` apart, 0 to repeat
+    /// them, to this contiguous storage of the given `shape`.
     pub fn add_in_place(
         &mut self,
-        other: &Self,
+        (other, start): (&Self, usize),
         shape: &[usize],
         strides: &[usize],
     ) -> Result<(), TensorError> {
-        fn add<T: Arith>(output: &mut [T], other: &[T], shape: &[usize], strides: [&[usize]; 2]) {
+        fn add<T: Arith>(
+            output: &mut [T],
+            (other, start): (&[T], usize),
+            shape: &[usize],
+            strides: [&[usize]; 2],
+        ) {
             for_each_run(shape, strides, |[to, from], steps, len| {
                 let output = &mut output[to..to + len];
-                if steps[1] == 1 {
-                    let pairs = output.iter_mut().zip(&other[from..from + len]);
-                    pairs.for_each(|(sum, &value)| *sum = sum.add(value));
-                } else {
-                    // Only the last dimension of a broadcast operand can stand still.
-                    let value = other[from];
-                    output.iter_mut().for_each(move |sum| *sum = sum.add(value));
+                let from = start + from;
+                match steps[1] {
+                    0 => {
+                        let value = other[from];
+                        output.iter_mut().for_each(move |sum| *sum = sum.add(value));
+                    }
+                    1 => {
+                        let pairs = output.iter_mut().zip(&other[from..from + len]);
+                        pairs.for_each(|(sum, &value)| *sum = sum.add(value));
+                    }
+                    step => {
+                        let pairs = output.iter_mut().zip(other[from..].iter().step_by(step));
+                        pairs.for_each(|(sum, &value)| *sum = sum.add(value));
+                    }
                 }
             });
         }
@@ -1625,10 +1663,10 @@ impl Storage {
         let strides = [&own[..], strides];
         let (Self::Cpu(output), Self::Cpu(other)) = (self, other);
         match (output, other) {
-            (CpuData::Bool(o), CpuData::Bool(v)) => add(o, v, shape, strides),
-            (CpuData::Int64(o), CpuData::Int64(v)) => add(o, v, shape, strides),
-            (CpuData::Float32(o), CpuData::Float32(v)) => add(o, v, shape, strides),
-            (CpuData::Float64(o), CpuData::Float64(v)) => add(o, v, shape, strides),
+            (CpuData::Bool(o), CpuData::Bool(v)) => add(o, (v, start), shape, strides),
+            (CpuData::Int64(o), CpuData::Int64(v)) => add(o, (v, start), shape, strides),
+            (CpuData::Float32(o), CpuData::Float32(v)) => add(o, (v, start), shape, strides),
+            (CpuData::Float64(o), CpuData::Float64(v)) => add(o, (v, start), shape, strides),
             _ => return Err(TensorError("Added values must share a dtype".into())),
         }
         Ok(())
@@ -1750,7 +1788,7 @@ impl Storage {
             for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
                 if inner == 1 {
                     // The usual case, without steps so that it vectorizes.
-                    let max = extremum(input, |x, best| x > best, T::maximum);
+                    let max = extremum(input, true);
                     let exps = output.iter_mut().zip(input);
                     exps.for_each(move |(y, &x)| *y = x.sub(max).exp());
                     let sum = pairwise_sum(output);

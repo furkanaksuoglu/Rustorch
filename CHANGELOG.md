@@ -3,7 +3,7 @@
 ## Unreleased — Faster basic operations
 
 - `relu`, `sum`, `mean`, `amax`, `amin`, `where`, `masked_fill`, comparisons, slices, `cat` and copies of transposed tensors are several times faster, most of them now about as fast as PyTorch on one CPU thread of a Mac. The last digit of a long sum can change.
-- Building Rustorch needs Rust 1.88 or newer.
+- Rustorch uses the 2024 edition of Rust. Building it needs Rust 1.88 or newer.
 
 ## Unreleased — Accelerate on macOS
 

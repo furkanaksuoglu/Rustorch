@@ -3,7 +3,7 @@
 use crate::autograd::Rule;
 use crate::backend::Windows;
 use crate::nn::{linear, random_parameters};
-use crate::{layout, DType, Tensor, TensorError};
+use crate::{DType, Tensor, TensorError, layout};
 
 /// Slide the filters `weight`, of shape (out channels, in channels, height, width), over images
 /// of shape (batch, channels, height, width) or (channels, height, width). `stride` and
@@ -30,7 +30,7 @@ pub fn conv2d(
                 "Expected 3D (unbatched) or 4D (batched) input to conv2d, but got input of size: \
                  {:?}",
                 input.shape
-            ))
+            ));
         }
     };
     if stride.contains(&0) {

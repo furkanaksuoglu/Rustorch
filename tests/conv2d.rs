@@ -1,4 +1,4 @@
-use rustorch::{conv2d, Conv2d, DType, Tensor};
+use rustorch::{Conv2d, DType, Tensor, conv2d};
 
 fn numbers(shape: Vec<usize>, start: usize) -> Tensor {
     let data: Vec<f64> = (0..shape.iter().product())

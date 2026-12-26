@@ -5,7 +5,7 @@
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
 use crate::backend::{UnaryOp, Windows};
-use crate::{layout, Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex};
+use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_2_SQRT_PI;
@@ -741,14 +741,14 @@ impl Tensor {
                     "Mismatch in shape: grad_output[0] has a shape of {:?} and output[0] has a \
                      shape of {:?}.",
                     gradient.shape, self.shape
-                )))
+                )));
             }
             Some(gradient) => gradient.detach(),
             None if self.numel() == 1 => Self::ones_dtype(self.shape.clone(), self.dtype())?,
             None => {
                 return Err(TensorError(
                     "grad can be implicitly created only for scalar outputs".into(),
-                ))
+                ));
             }
         };
         no_grad(|| {
@@ -788,7 +788,7 @@ impl Tensor {
                         return Err(TensorError(format!(
                             "a gradient of shape {:?} cannot be added to one of shape {:?}",
                             gradient.shape, earlier.shape
-                        )))
+                        )));
                     }
                     Some(earlier) => earlier.add(gradient)?,
                     None => gradient.snapshot()?,

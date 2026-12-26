@@ -1,7 +1,7 @@
 //! Backend-owned storage and kernel dispatch.
 
 use crate::TensorError;
-use std::alloc::{alloc_zeroed, Layout};
+use std::alloc::{Layout, alloc_zeroed};
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -517,7 +517,7 @@ impl Arith for i64 {
 }
 
 // The C math library, which `std` links too; its own `erf` is not stable yet.
-extern "C" {
+unsafe extern "C" {
     fn erf(x: f64) -> f64;
     fn erff(x: f32) -> f32;
 }
@@ -855,7 +855,7 @@ fn matmul_values<T: Arith>(
 /// It reaches the matrix hardware of Apple's chips, which Rust code cannot use directly.
 #[cfg(target_os = "macos")]
 mod accelerate {
-    use super::{reserve_zeroed, CpuData, Element, Storage, TensorError};
+    use super::{CpuData, Element, Storage, TensorError, reserve_zeroed};
     use std::ffi::c_int;
 
     /// `cblas_sgemm` or `cblas_dgemm`: output = alpha * left @ right + beta * output.
@@ -879,7 +879,7 @@ mod accelerate {
     const NOT_TRANSPOSED: c_int = 111;
 
     #[link(name = "Accelerate", kind = "framework")]
-    extern "C" {
+    unsafe extern "C" {
         #[rustfmt::skip]
         fn cblas_sgemm(
             order: c_int,
@@ -1466,10 +1466,10 @@ impl Storage {
             let mut output = reserve(shape.iter().product())?;
             for_each_run(shape, [strides], |[offset], [step], len| {
                 let from = start + offset;
-                if step == 1 {
-                    output.extend_from_slice(&input[from..from + len]);
-                } else {
-                    output.extend((0..len).map(|index| input[from + index * step]));
+                match step {
+                    0 => output.resize(output.len() + len, input[from]),
+                    1 => output.extend_from_slice(&input[from..from + len]),
+                    _ => output.extend((0..len).map(|index| input[from + index * step])),
                 }
             });
             output
@@ -1898,28 +1898,36 @@ mod tests {
             assert_eq!(values[len - 1], 1.0);
         }
         assert!(reserve_zeroed::<f32>(usize::MAX).is_err());
-        assert!(reserve_zeroed::<bool>(4)
-            .unwrap()
-            .iter()
-            .all(|value| !value));
-        assert!(reserve_zeroed::<i64>(4)
-            .unwrap()
-            .iter()
-            .all(|&value| value == 0));
-        assert!(reserve_zeroed::<f64>(4)
-            .unwrap()
-            .iter()
-            .all(|value| value.to_bits() == 0));
+        assert!(
+            reserve_zeroed::<bool>(4)
+                .unwrap()
+                .iter()
+                .all(|value| !value)
+        );
+        assert!(
+            reserve_zeroed::<i64>(4)
+                .unwrap()
+                .iter()
+                .all(|&value| value == 0)
+        );
+        assert!(
+            reserve_zeroed::<f64>(4)
+                .unwrap()
+                .iter()
+                .all(|value| value.to_bits() == 0)
+        );
     }
 
     #[test]
     fn filling_negative_zero_preserves_its_sign() {
         let storage = Storage::filled(Device::Cpu, 4, -0.0f32).unwrap();
-        assert!(storage
-            .cpu_values::<f32>()
-            .unwrap()
-            .iter()
-            .all(|v| v.to_bits() == (-0.0f32).to_bits()));
+        assert!(
+            storage
+                .cpu_values::<f32>()
+                .unwrap()
+                .iter()
+                .all(|v| v.to_bits() == (-0.0f32).to_bits())
+        );
     }
 
     fn storage(values: &[i64]) -> SharedStorage {

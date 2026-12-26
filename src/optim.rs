@@ -1,6 +1,6 @@
 //! Optimizers, which update parameters from the gradients that `backward` collected.
 
-use crate::{no_grad, Tensor, TensorError};
+use crate::{Tensor, TensorError, no_grad};
 
 /// What all optimizers can do.
 pub trait Optimizer {

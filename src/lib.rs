@@ -25,13 +25,13 @@ mod nn;
 mod optim;
 mod random;
 mod safetensors;
-pub use autograd::no_grad;
 use autograd::Rule;
-use backend::{reserve, BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp};
+pub use autograd::no_grad;
+use backend::{BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp, reserve};
 pub use backend::{Comparison, DType, Device, Element};
-pub use conv::{conv2d, Conv2d};
+pub use conv::{Conv2d, conv2d};
 pub use losses::Reduction;
-pub use nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear};
+pub use nn::{Embedding, LayerNorm, Linear, embedding, layer_norm, linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
@@ -767,20 +767,20 @@ impl Tensor {
         let input = match (operation, self.dtype()) {
             (UnaryOp::Neg, DType::Bool) => {
                 return Err(TensorError(format!(
-                "Negation, the `-` operator, on a bool tensor is not supported. {BOOL_MASK_HINT}"
-            )))
+                    "Negation, the `-` operator, on a bool tensor is not supported. {BOOL_MASK_HINT}"
+                )));
             }
             (UnaryOp::Abs, DType::Bool) => {
-                return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()))
+                return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()));
             }
             (UnaryOp::BitNot, dtype @ (DType::Float32 | DType::Float64)) => {
                 return Err(TensorError(format!(
                     "\"bitwise_not_cpu\" not implemented for '{}'",
                     torch_type_name(dtype)
-                )))
+                )));
             }
             (UnaryOp::Relu, DType::Bool) => {
-                return Err(TensorError("Boolean inputs not supported for relu".into()))
+                return Err(TensorError("Boolean inputs not supported for relu".into()));
             }
             // torch.square computes pow(x, 2), which promotes bool to int64.
             (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
@@ -1173,7 +1173,7 @@ impl Tensor {
             (None, None) => {
                 return Err(TensorError(
                     "torch.clamp: At least one of 'min' or 'max' must not be None".into(),
-                ))
+                ));
             }
             (Some(_), None) => "clamp_min_scalar_cpu",
             (None, Some(_)) => "clamp_max_scalar_cpu",
@@ -1260,17 +1260,17 @@ impl Tensor {
     ) -> Result<Self, TensorError> {
         self.validate()?;
         let reduced = self.reduction_dims(dims)?;
-        if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty()) {
-            if let Some(dim) = reduced.iter().find(|&&dim| self.shape[dim] == 0) {
-                let name = if matches!(operation, ReduceOp::Amax) {
-                    "amax"
-                } else {
-                    "amin"
-                };
-                return Err(TensorError(format!(
-                    "{name}(): Expected reduction dim {dim} to have non-zero size."
-                )));
-            }
+        if let (ReduceOp::Amax | ReduceOp::Amin, false) = (operation, dims.is_empty())
+            && let Some(dim) = reduced.iter().find(|&&dim| self.shape[dim] == 0)
+        {
+            let name = if matches!(operation, ReduceOp::Amax) {
+                "amax"
+            } else {
+                "amin"
+            };
+            return Err(TensorError(format!(
+                "{name}(): Expected reduction dim {dim} to have non-zero size."
+            )));
         }
         let input = match (operation, self.dtype()) {
             (ReduceOp::Mean, dtype @ (DType::Bool | DType::Int64)) => {
@@ -1278,7 +1278,7 @@ impl Tensor {
                     "mean(): could not infer output dtype. Input dtype must be either a \
                      floating point or complex dtype. Got: {}",
                     torch_type_name(dtype)
-                )))
+                )));
             }
             // PyTorch accumulates bool sums and products in int64.
             (ReduceOp::Sum | ReduceOp::Prod, DType::Bool) => self.storage_as(DType::Int64)?,
@@ -1436,7 +1436,7 @@ impl Tensor {
             None if self.numel() == 0 => {
                 return Err(TensorError(format!(
                     "{name}(): Expected reduction dim to be specified for input.numel() == 0."
-                )))
+                )));
             }
             None => (
                 self.numel(),
@@ -1524,7 +1524,7 @@ impl Tensor {
                 return Err(TensorError(format!(
                     "cannot reshape tensor of 0 elements into shape {shape:?} because the \
                      unspecified dimension size -1 can be any value and is ambiguous"
-                )))
+                )));
             }
             Some(index) => {
                 if known == 0 || !numel.is_multiple_of(known) {
@@ -1761,7 +1761,7 @@ impl Tensor {
                      the destination and {} for the source.",
                     torch_type_name(dtype),
                     torch_type_name(value.dtype())
-                )))
+                )));
             }
             _ => value.storage_as(dtype)?,
         };
@@ -1770,7 +1770,7 @@ impl Tensor {
             IndexTarget::View(view) => {
                 return self.storage.write(|output| {
                     output.scatter_view(view.offset, &view.shape, &view.strides, &storage, &strides)
-                })
+                });
             }
             IndexTarget::Elements { offsets, .. } => offsets,
         };
@@ -1827,7 +1827,7 @@ impl Tensor {
                             return Err(TensorError(
                                 "tensors used as indices must be long, int, byte or bool tensors"
                                     .into(),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1865,12 +1865,12 @@ impl Tensor {
                         "invalid index of a 0-dim tensor. Use `tensor.item()` in Python or \
                          `tensor.item<T>()` in C++ to convert a 0-dim tensor to a number"
                             .into(),
-                    ))
+                    ));
                 }
                 Some(_) => {
                     return Err(TensorError(
                         "slice() cannot be applied to a 0-dim tensor.".into(),
-                    ))
+                    ));
                 }
                 None => {}
             }
@@ -2294,7 +2294,7 @@ impl Tensor {
                 _ => {
                     return Err(TensorError(
                         "internal error: this operation has no derivative rule".into(),
-                    ))
+                    ));
                 }
             })
         })

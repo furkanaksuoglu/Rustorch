@@ -1,7 +1,7 @@
 //! Random tensors that match PyTorch's CPU generator for the same seed.
 
 use crate::backend::reserve;
-use crate::{layout, DType, Tensor, TensorError};
+use crate::{DType, Tensor, TensorError, layout};
 use std::f64::consts::PI;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -225,7 +225,7 @@ impl Tensor {
             dtype => {
                 return Err(TensorError(format!(
                     "multinomial only supports floating-point dtypes for input, got: {dtype}"
-                )))
+                )));
             }
         };
         if num_samples == 0 {

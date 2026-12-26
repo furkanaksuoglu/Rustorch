@@ -9,7 +9,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFloat, PyIterator, PyList, PyMapping, PySlice, PyString, PyTuple};
-use pyo3::{ffi, PyTraverseError, PyVisit};
+use pyo3::{PyTraverseError, PyVisit, ffi};
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -126,11 +126,11 @@ impl Module {
         let mut found = Vec::new();
         for (prefix, module) in Self::tree(slf)? {
             for (key, value) in Self::members(&module) {
-                if let Ok(parameter) = value.cast::<Parameter>() {
-                    if seen.insert(parameter.as_ptr()) {
-                        let name = join(&prefix, &key.extract::<String>()?);
-                        found.push((name, parameter.clone()));
-                    }
+                if let Ok(parameter) = value.cast::<Parameter>()
+                    && seen.insert(parameter.as_ptr())
+                {
+                    let name = join(&prefix, &key.extract::<String>()?);
+                    found.push((name, parameter.clone()));
                 }
             }
         }
@@ -672,7 +672,7 @@ fn size_pair(name: &str, value: Option<&Bound<'_, PyAny>>, default: usize) -> Py
             return Err(PyValueError::new_err(format!(
                 "expected {name} to be a single integer value or a list of 2 values, but got \
                  {name}={sizes:?}"
-            )))
+            )));
         }
     };
     if pair[0] < 0 || pair[1] < 0 {
@@ -1131,11 +1131,7 @@ impl Gelu {
 
     #[getter]
     fn approximate(&self) -> &'static str {
-        if self.tanh {
-            "tanh"
-        } else {
-            "none"
-        }
+        if self.tanh { "tanh" } else { "none" }
     }
 
     fn forward(&self, input: PyRef<'_, Tensor>) -> PyResult<Tensor> {

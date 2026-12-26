@@ -4,6 +4,7 @@ use crate::{
     Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd, SgdOptions, Tensor,
     TensorError, TensorIndex,
 };
+use pyo3::IntoPyObjectExt;
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{
     PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError, PyUserWarning, PyValueError,
@@ -12,7 +13,6 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyDict, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PyMapping, PySlice, PyTuple,
 };
-use pyo3::IntoPyObjectExt;
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -178,14 +178,14 @@ fn index_items(key: &Bound<'_, PyAny>) -> PyResult<Vec<IndexItem>> {
     if let Ok(tuple) = key.cast::<PyTuple>() {
         return tuple.iter().map(|item| index_item(&item)).collect();
     }
-    if let Ok(list) = key.cast::<PyList>() {
-        if list.iter().any(|item| is_sequence(&item)) {
-            // PyTorch 2.9.1 reads this as a tuple, but warns that it will change.
-            return Err(PyTypeError::new_err(
-                "a nested list is ambiguous as an index: use a tuple of lists to index several \
+    if let Ok(list) = key.cast::<PyList>()
+        && list.iter().any(|item| is_sequence(&item))
+    {
+        // PyTorch 2.9.1 reads this as a tuple, but warns that it will change.
+        return Err(PyTypeError::new_err(
+            "a nested list is ambiguous as an index: use a tuple of lists to index several \
                  dimensions, or an int64 or bool tensor to index one",
-            ));
-        }
+        ));
     }
     Ok(vec![index_item(key)?])
 }
@@ -277,7 +277,7 @@ fn basic_index(item: &Bound<'_, PyAny>) -> PyResult<TensorIndex<'static>> {
             None => 1,
             Some(0) => return Err(PyValueError::new_err("slice step cannot be zero")),
             Some(step) if step < 0 => {
-                return Err(PyValueError::new_err("step must be greater than zero"))
+                return Err(PyValueError::new_err("step must be greater than zero"));
             }
             Some(step) => step,
         };
@@ -523,10 +523,10 @@ fn in_place(
             this.shape, result.shape
         )));
     }
-    if let Ok(other) = other.cast::<Tensor>() {
-        if this.partially_overlaps(&other.borrow()) {
-            return Err(PyValueError::new_err(crate::OVERLAP));
-        }
+    if let Ok(other) = other.cast::<Tensor>()
+        && this.partially_overlaps(&other.borrow())
+    {
+        return Err(PyValueError::new_err(crate::OVERLAP));
     }
     let result = if result.dtype() == this.dtype() {
         result
@@ -1141,7 +1141,7 @@ impl Tensor {
                     "can't assign a {} to a torch.{}Tensor",
                     type_name(value),
                     crate::torch_type_name(dtype)
-                )))
+                )));
             }
         };
         let items = match key.cast::<PyBool>() {
@@ -1449,7 +1449,7 @@ fn py_arange(
         _ => {
             return Err(PyTypeError::new_err(
                 "arange() needs an end, and a start if there is a step",
-            ))
+            ));
         }
     };
     let number = |value: &Bound<'_, PyAny>, name: &str| match operand(value)? {

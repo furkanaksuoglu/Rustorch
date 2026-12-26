@@ -1,4 +1,4 @@
-//! Two-dimensional convolution.
+//! Two-dimensional convolution and pooling.
 
 use crate::autograd::Rule;
 use crate::backend::Windows;
@@ -78,23 +78,7 @@ pub fn conv2d(
         }
     }
     let kernel = [kernel_height, kernel_width];
-    let mut output = [0; 2];
-    for axis in 0..2 {
-        output[axis] = padding[axis]
-            .checked_mul(2)
-            .and_then(|both| both.checked_add(image[axis + 1]))
-            .ok_or_else(|| TensorError("conv2d: the padding is too large".into()))?
-            .checked_sub(kernel[axis])
-            .ok_or_else(|| {
-                TensorError(format!(
-                    "Kernel size can't be greater than actual input size: the kernel is \
-                     {kernel:?}, the image {:?} with padding {padding:?}",
-                    &image[1..]
-                ))
-            })?
-            / stride[axis]
-            + 1;
-    }
+    let output = positions([image[1], image[2]], kernel, stride, padding)?;
     let windows = Windows {
         batch: batch.unwrap_or(1),
         image,
@@ -115,6 +99,94 @@ pub fn conv2d(
     let mut shape = vec![filters as isize, output[0] as isize, output[1] as isize];
     shape.splice(0..0, batch.map(|batch| batch as isize));
     result.reshape(&shape)
+}
+
+/// How many positions a window of the size `kernel` has on an image of the given size.
+fn positions(
+    image: [usize; 2],
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+) -> Result<[usize; 2], TensorError> {
+    let mut output = [0; 2];
+    for axis in 0..2 {
+        output[axis] = padding[axis]
+            .checked_mul(2)
+            .and_then(|both| both.checked_add(image[axis]))
+            .ok_or_else(|| TensorError("the padding is too large".into()))?
+            .checked_sub(kernel[axis])
+            .ok_or_else(|| {
+                TensorError(format!(
+                    "Kernel size can't be greater than actual input size: the kernel is \
+                     {kernel:?}, the image {image:?} with padding {padding:?}"
+                ))
+            })?
+            / stride[axis]
+            + 1;
+    }
+    Ok(output)
+}
+
+/// The largest number under a window of the size `kernel` at each of its positions, for images of
+/// shape (batch, channels, height, width) or (channels, height, width). Every channel is on its
+/// own. `padding` is the empty space around the image, at most half of the window.
+pub fn max_pool2d(
+    input: &Tensor,
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+) -> Result<Tensor, TensorError> {
+    let error = |message: String| Err(TensorError(message));
+    if input.dtype() == DType::Bool {
+        return error("\"max_pool2d\" not implemented for 'Bool'".into());
+    }
+    if stride.contains(&0) {
+        return error("stride should not be zero".into());
+    }
+    if kernel.contains(&0) {
+        return error(format!(
+            "kernel size should be greater than zero, but got {kernel:?}"
+        ));
+    }
+    if (0..2).any(|axis| padding[axis] > kernel[axis] / 2) {
+        return error(format!(
+            "pad should be at most half of effective kernel size, but got pad={padding:?} and \
+             kernel_size={kernel:?}"
+        ));
+    }
+    let (outer, height, width) = match input.shape[..] {
+        [ref outer @ .., height, width] if matches!(outer.len(), 1 | 2) => (outer, height, width),
+        _ => {
+            return error("non-empty 3D or 4D (batch mode) tensor expected for input".into());
+        }
+    };
+    // Only the batch may be empty.
+    if input.shape[input.ndim() - 3..].contains(&0) {
+        return error(format!(
+            "Expected 3D or 4D (batch mode) tensor with optional 0 dim batch size for input, but \
+             got:{:?}",
+            input.shape
+        ));
+    }
+    let output = positions([height, width], kernel, stride, padding)?;
+    let shape = [outer, &output].concat();
+    let (_, strides) = layout(&shape)?;
+    let (storage, offsets) = input.dense()?.largest_in_windows(&Windows {
+        batch: outer.iter().product(),
+        image: [1, height, width],
+        kernel,
+        stride,
+        padding,
+        output,
+    })?;
+    Tensor {
+        storage: storage.into(),
+        offset: 0,
+        node: None,
+        shape,
+        strides,
+    }
+    .recorded(&[input], |_| Ok(Rule::elements(offsets)))
 }
 
 /// The elements under the filter at each of its positions: a tensor of shape (batch, elements of

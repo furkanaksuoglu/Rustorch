@@ -30,7 +30,7 @@ use autograd::Rule;
 pub use autograd::no_grad;
 use backend::{BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp, reserve};
 pub use backend::{Comparison, DType, Device, Element};
-pub use conv::{Conv2d, conv2d};
+pub use conv::{Conv2d, conv2d, max_pool2d};
 pub use losses::Reduction;
 pub use nn::{Embedding, LayerNorm, Linear, embedding, layer_norm, linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Pooling
+
+- Add `rustorch.nn.MaxPool2d(kernel_size, stride=None, padding=0)`, `rustorch.nn.functional.max_pool2d` and `rustorch.nn.Flatten(start_dim=1, end_dim=-1)`, with gradients. Equal numbers, NaN and infinities behave as in PyTorch.
+- Not supported yet: `dilation`, `ceil_mode` and `return_indices`.
+
 ## Unreleased — Faster basic operations
 
 - `relu`, `sum`, `mean`, `amax`, `amin`, `where`, `masked_fill`, comparisons, slices, `cat` and copies of transposed tensors are several times faster, most of them now about as fast as PyTorch on one CPU thread of a Mac. The last digit of a long sum can change.

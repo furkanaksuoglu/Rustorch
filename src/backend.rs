@@ -1692,6 +1692,77 @@ impl Storage {
         }))
     }
 
+    /// The largest element under the window at each position, and its offset in `self`: the first
+    /// of equal ones, and the last NaN before all others, as in PyTorch. The images have one
+    /// channel, and every position covers at least one pixel.
+    pub fn largest_in_windows(&self, windows: &Windows) -> Result<(Self, Vec<usize>), TensorError> {
+        /// Compare one element of the window at many positions. `which` is as wide as f32, so
+        /// that both fit the same vector instructions.
+        #[inline(always)]
+        fn keep_better<T: Arith>(
+            best: &mut [T],
+            which: &mut [u32],
+            pixels: impl Iterator<Item = T>,
+            element: u32,
+        ) {
+            for ((best, which), x) in best.iter_mut().zip(which).zip(pixels) {
+                let better = (x > *best) | is_nan(&x) | (*which == u32::MAX);
+                // Without a branch, which random numbers make slow.
+                *best = std::hint::select_unpredictable(better, x, *best);
+                *which = std::hint::select_unpredictable(better, element, *which);
+            }
+        }
+        fn compute<T: Arith>(
+            input: &[T],
+            windows: &Windows,
+            which: &mut [u32],
+        ) -> Result<Vec<T>, TensorError> {
+            let mut output = reserve_zeroed::<T>(which.len())?;
+            let positions = windows.output[0] * windows.output[1];
+            let elements = windows.kernel[0] * windows.kernel[1];
+            windows.for_each_row(|pixel, patch, len, step| {
+                let (row, position) = (patch / positions, patch % positions);
+                let (image, element) = (row / elements, (row % elements) as u32);
+                let to = image * positions + position;
+                let (best, which) = (&mut output[to..to + len], &mut which[to..to + len]);
+                let pixels = &input[pixel..pixel + (len - 1) * step + 1];
+                match step {
+                    1 => keep_better(best, which, pixels.iter().copied(), element),
+                    2 => {
+                        // The last pixel has no neighbour that is skipped.
+                        let (pairs, last) = pixels.as_chunks::<2>();
+                        let (best, best_last) = best.split_at_mut(pairs.len());
+                        let (which, which_last) = which.split_at_mut(pairs.len());
+                        keep_better(best, which, pairs.iter().map(|pair| pair[0]), element);
+                        keep_better(best_last, which_last, last.iter().copied(), element);
+                    }
+                    _ => keep_better(best, which, pixels.iter().step_by(step).copied(), element),
+                }
+            });
+            Ok(output)
+        }
+        let ([_, height, width], [_, columns]) = (windows.image, windows.output);
+        let (kernel, [down, right]) = (windows.kernel, windows.stride);
+        if kernel[0].saturating_mul(kernel[1]) >= u32::MAX as usize {
+            return Err(TensorError("the pooling window is too large".into()));
+        }
+        let len = windows.batch * windows.output[0] * columns;
+        let mut which = reserve(len)?;
+        which.resize(len, u32::MAX);
+        let output = keep_dtype!(self, input => compute(input, windows, &mut which)?);
+        let mut offsets = reserve(len)?;
+        for (row, which) in which.chunks_exact(columns).enumerate() {
+            let (image, top) = (row / windows.output[0], row % windows.output[0] * down);
+            offsets.extend(which.iter().enumerate().map(|(column, &element)| {
+                let element = element as usize;
+                let row = top + element / kernel[1] - windows.padding[0];
+                let column = column * right + element % kernel[1] - windows.padding[1];
+                (image * height + row) * width + column
+            }));
+        }
+        Ok((output, offsets))
+    }
+
     /// The reverse of `take_windows`: images in which every pixel is the sum of its copies.
     pub fn add_windows(&self, windows: &Windows) -> Result<Self, TensorError> {
         let len = windows.batch * windows.image.iter().product::<usize>();

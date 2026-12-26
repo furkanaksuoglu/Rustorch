@@ -664,54 +664,63 @@ fn extremum<T: Arith>(values: &[T], better: impl Fn(T, T) -> bool, exact: impl F
     };
     chunks.iter().for_each(|chunk| visit(chunk));
     visit(rest);
-    let result = best
-        .into_iter()
-        .reduce(|a, b| if better(b, a) { b } else { a })
-        .unwrap_or(values[0]);
-    if result == T::ZERO || is_nan(&result) || nan.iter().any(is_nan) {
+    let result = fold_halves(best, |a, b| if better(b, a) { b } else { a });
+    let nan = fold_halves(nan, |a, b| if is_nan(&a) { a } else { b });
+    if result == T::ZERO || is_nan(&result) || is_nan(&nan) {
         return values[1..].iter().fold(values[0], |a, &b| exact(a, b));
     }
     result
 }
 
+/// Join the results of `SIDE_BY_SIDE` calculations: the second half into the first, and again.
+#[inline(always)]
+fn fold_halves<T: Copy>(mut parts: [T; SIDE_BY_SIDE], join: impl Fn(T, T) -> T) -> T {
+    let mut half = SIDE_BY_SIDE / 2;
+    while half > 0 {
+        for index in 0..half {
+            parts[index] = join(parts[index], parts[index + half]);
+        }
+        half /= 2;
+    }
+    parts[0]
+}
+
 /// Pairwise summation: floating-point error grows with log2(n) rather than n.
 /// Wrapping int64 addition is associative, so the order does not matter there.
 fn pairwise_sum<T: Arith>(values: &[T]) -> T {
-    if values.len() <= 8 {
-        // Starting from +0.0 makes an all-negative-zero sum +0.0, as in PyTorch.
-        values.iter().fold(T::ZERO, |acc, &value| acc.add(value))
-    } else if (SIDE_BY_SIDE..=16 * SIDE_BY_SIDE).contains(&values.len()) {
-        // Many short sums side by side, which the compiler turns into vector instructions.
-        let mut sums = [T::ZERO; SIDE_BY_SIDE];
-        let (chunks, rest) = values.as_chunks::<SIDE_BY_SIDE>();
-        for chunk in chunks {
-            for (sum, &value) in sums.iter_mut().zip(chunk) {
-                *sum = sum.add(value);
-            }
-        }
-        let (parts, _) = sums.as_chunks::<8>();
-        parts
-            .iter()
-            .fold(pairwise_sum(rest), |sum, part| sum.add(pairwise_sum(part)))
-    } else {
-        let (left, right) = values.split_at(values.len() / 2);
-        pairwise_sum(left).add(pairwise_sum(right))
-    }
+    pairwise_sum_by(values, values, |x, _| x)
 }
 
-/// The sum of `left[i] * right[i]`, added in the order of `pairwise_sum`.
-fn sum_of_products<T: Arith>(left: &[T], right: &[T]) -> T {
-    const BLOCK: usize = 16 * SIDE_BY_SIDE;
-    if left.len() > BLOCK {
-        let middle = left.len() / 2;
-        let ((a, b), (c, d)) = (left.split_at(middle), right.split_at(middle));
-        return sum_of_products(a, c).add(sum_of_products(b, d));
+/// The sum of `term(left[i], right[i])` for two slices of one length.
+#[inline(always)]
+fn pairwise_sum_by<T: Arith>(left: &[T], right: &[T], term: impl Fn(T, T) -> T + Copy) -> T {
+    // Starting from +0.0 makes an all-negative-zero sum +0.0, as in PyTorch.
+    let in_order = |left: &[T], right: &[T]| {
+        let pairs = left.iter().zip(right);
+        pairs.fold(T::ZERO, |sum, (&x, &y)| sum.add(term(x, y)))
+    };
+    let blocks = |left: &[T], right: &[T]| {
+        let mut sums = [T::ZERO; SIDE_BY_SIDE];
+        let (left, left_rest) = left.as_chunks::<SIDE_BY_SIDE>();
+        let (right, right_rest) = right.as_chunks::<SIDE_BY_SIDE>();
+        for (left, right) in left.iter().zip(right) {
+            for ((sum, &x), &y) in sums.iter_mut().zip(left).zip(right) {
+                *sum = sum.add(term(x, y));
+            }
+        }
+        fold_halves(sums, T::add).add(in_order(left_rest, right_rest))
+    };
+    sum_in_halves(left, right, &blocks)
+}
+
+/// Split until a part has at most `16 * SIDE_BY_SIDE` elements, and add the sums of the parts.
+fn sum_in_halves<T: Arith>(left: &[T], right: &[T], sum: &impl Fn(&[T], &[T]) -> T) -> T {
+    if left.len() <= 16 * SIDE_BY_SIDE {
+        return sum(left, right);
     }
-    let mut products = [T::ZERO; BLOCK];
-    for ((product, &x), &y) in products.iter_mut().zip(left).zip(right) {
-        *product = x.mul(y);
-    }
-    pairwise_sum(&products[..left.len()])
+    let middle = left.len() / 2;
+    let ((a, b), (c, d)) = (left.split_at(middle), right.split_at(middle));
+    sum_in_halves(a, c, sum).add(sum_in_halves(b, d, sum))
 }
 
 /// Add the rows of `input` that start at `offsets` to `sums`, which must be zeros, in the order
@@ -1669,14 +1678,14 @@ impl Storage {
                     // The usual case, without steps so that it vectorizes.
                     let max = extremum(input, |x, best| x > best, T::maximum);
                     let exps = output.iter_mut().zip(input);
-                    exps.for_each(|(y, &x)| *y = x.sub(max).exp());
+                    exps.for_each(move |(y, &x)| *y = x.sub(max).exp());
                     let sum = pairwise_sum(output);
                     if log {
                         let sum = sum.ln();
                         let output = output.iter_mut().zip(input);
-                        output.for_each(|(y, &x)| *y = x.sub(max).sub(sum));
+                        output.for_each(move |(y, &x)| *y = x.sub(max).sub(sum));
                     } else {
-                        output.iter_mut().for_each(|y| *y = y.div(sum));
+                        output.iter_mut().for_each(move |y| *y = y.div(sum));
                     }
                     continue;
                 }
@@ -1708,6 +1717,88 @@ impl Storage {
         }))
     }
 
+    /// The gradient of a unary operation from the gradient of its result, `self`, and the value
+    /// it saved, with PyTorch's formulas.
+    pub fn unary_gradient(&self, saved: &Self, operation: UnaryOp) -> Result<Self, TensorError> {
+        fn each<T: Arith>(g: &[T], s: &[T], f: impl Fn(T, T) -> T) -> Result<Vec<T>, TensorError> {
+            let mut output = reserve(g.len())?;
+            output.extend(g.iter().zip(s).map(|(&g, &s)| f(g, s)));
+            Ok(output)
+        }
+        fn compute<T: Arith>(
+            g: &[T],
+            s: &[T],
+            operation: UnaryOp,
+            two_over_sqrt_pi: T,
+        ) -> Result<Vec<T>, TensorError> {
+            let (zero, one) = (T::ZERO, T::ONE);
+            match operation {
+                // 0 for NaN, as in PyTorch.
+                UnaryOp::Abs => each(g, s, move |g, s| {
+                    let sign = if s < zero { one.neg() } else { zero };
+                    g.mul(if s > zero { one } else { sign })
+                }),
+                UnaryOp::Square => each(g, s, move |g, s| g.mul(s.add(s))),
+                UnaryOp::Exp => each(g, s, T::mul),
+                UnaryOp::Log => each(g, s, T::div),
+                UnaryOp::Sqrt => each(g, s, move |g, s| g.div(s.add(s))),
+                // Selecting instead of multiplying by 0 keeps an infinite gradient from giving NaN.
+                UnaryOp::Relu => each(g, s, move |g, s| if s <= zero { zero } else { g }),
+                UnaryOp::Sigmoid => each(g, s, move |g, s| g.mul(one.sub(s)).mul(s)),
+                UnaryOp::Tanh => each(g, s, move |g, s| g.mul(one.sub(s.mul(s)))),
+                UnaryOp::Erf => each(g, s, move |g, s| {
+                    s.mul(s).neg().exp().mul(two_over_sqrt_pi).mul(g)
+                }),
+                UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
+                    "internal error: this operation saves no value".into(),
+                )),
+            }
+        }
+        let (Self::Cpu(gradient), Self::Cpu(saved)) = (self, saved);
+        Ok(Self::Cpu(match (gradient, saved) {
+            (CpuData::Float32(g), CpuData::Float32(s)) => {
+                CpuData::Float32(compute(g, s, operation, std::f32::consts::FRAC_2_SQRT_PI)?)
+            }
+            (CpuData::Float64(g), CpuData::Float64(s)) => {
+                CpuData::Float64(compute(g, s, operation, std::f64::consts::FRAC_2_SQRT_PI)?)
+            }
+            _ => return Err(TensorError("gradients must share a float dtype".into())),
+        }))
+    }
+
+    /// The gradient of `softmax` or `log_softmax` over rows of `len` elements from the gradient
+    /// of its `result`, `self`.
+    pub fn softmax_gradient(
+        &self,
+        result: &Self,
+        len: usize,
+        log: bool,
+    ) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(
+            gradient: &[T],
+            result: &[T],
+            len: usize,
+            log: bool,
+        ) -> Result<Vec<T>, TensorError> {
+            let mut output = reserve(gradient.len())?;
+            if len == 0 {
+                return Ok(output);
+            }
+            for (gradient, result) in gradient.chunks_exact(len).zip(result.chunks_exact(len)) {
+                let pairs = gradient.iter().zip(result);
+                if log {
+                    let sum = pairwise_sum(gradient);
+                    output.extend(pairs.map(move |(&g, &y)| g.sub(y.exp().mul(sum))));
+                } else {
+                    let sum = pairwise_sum_by(gradient, result, T::mul);
+                    output.extend(pairs.map(move |(&g, &y)| g.sub(sum).mul(y)));
+                }
+            }
+            Ok(output)
+        }
+        same_dtype!(self, result, (gradient, result) => compute(gradient, result, len, log)?)
+    }
+
     /// Scale each row of `len` elements to mean 0 and variance 1, adding `eps` to the variance.
     /// Also returns what each row was multiplied by.
     pub fn normalize_rows(&self, len: usize, eps: f64) -> Result<(Self, Self), TensorError> {
@@ -1721,14 +1812,14 @@ impl Storage {
             for row in input.chunks_exact(len) {
                 let start = output.len();
                 let mean = pairwise_sum(row).div_len(len);
-                output.extend(row.iter().map(|&x| x.sub(mean)));
+                output.extend(row.iter().map(move |&x| x.sub(mean)));
                 let output = &mut output[start..];
                 // Twice, because the first mean is rounded: equal numbers must become exactly 0.
                 let mean = pairwise_sum(output).div_len(len);
-                output.iter_mut().for_each(|x| *x = x.sub(mean));
-                let variance = sum_of_products(output, output).div_len(len);
+                output.iter_mut().for_each(move |x| *x = x.sub(mean));
+                let variance = pairwise_sum_by(output, output, T::mul).div_len(len);
                 let scale = T::ONE.div(variance.add(eps).sqrt());
-                output.iter_mut().for_each(|x| *x = x.mul(scale));
+                output.iter_mut().for_each(move |x| *x = x.mul(scale));
                 scales.push(scale);
             }
             Ok((output, scales))
@@ -1767,9 +1858,10 @@ impl Storage {
             for ((gradient, output), &scale) in rows.zip(scales) {
                 // Moving or stretching a whole row changes nothing, so remove those parts.
                 let mean = pairwise_sum(gradient).div_len(len);
-                let stretch = sum_of_products(gradient, output).div_len(len);
+                let stretch = pairwise_sum_by(gradient, output, T::mul).div_len(len);
                 let pairs = gradient.iter().zip(output);
-                result.extend(pairs.map(|(&g, &y)| g.sub(mean).sub(y.mul(stretch)).mul(scale)));
+                result
+                    .extend(pairs.map(move |(&g, &y)| g.sub(mean).sub(y.mul(stretch)).mul(scale)));
             }
             Ok(result)
         }

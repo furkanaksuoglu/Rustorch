@@ -4,11 +4,10 @@
 //! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
-use crate::backend::{UnaryOp, Windows};
+use crate::backend::{Storage, UnaryOp, Windows};
 use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::f64::consts::FRAC_2_SQRT_PI;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -301,46 +300,24 @@ pub(crate) fn clamp_rule(
     Ok(Rule::select(masks, None))
 }
 
-/// -1, 0 or 1 for each element; 0 for NaN, as PyTorch uses for `abs`.
-fn sign(tensor: &Tensor) -> Result<Tensor, TensorError> {
-    let is = |comparison| tensor.compare_scalar(0.0, comparison)?.to(tensor.dtype());
-    is(Comparison::Gt)?.sub(&is(Comparison::Lt)?)
-}
-
-fn one_minus(tensor: &Tensor) -> Result<Tensor, TensorError> {
-    Tensor::ones_dtype(vec![], tensor.dtype())?.sub(tensor)
-}
-
-/// The gradient of a unary operation from the value it saved, with PyTorch's formulas.
-fn unary_gradient(
-    operation: UnaryOp,
+/// A tensor like `gradient`, computed by `kernel` from its values and those of `saved`.
+fn combine(
     gradient: &Tensor,
     saved: &Tensor,
+    kernel: impl Fn(&Storage, &Storage) -> Result<Storage, TensorError>,
 ) -> Result<Tensor, TensorError> {
-    match operation {
-        UnaryOp::Abs => gradient.mul(&sign(saved)?),
-        UnaryOp::Square => gradient.mul(&saved.mul_scalar(2.0)?),
-        UnaryOp::Exp => gradient.mul(saved),
-        UnaryOp::Log => gradient.div(saved),
-        UnaryOp::Sqrt => gradient.div(&saved.mul_scalar(2.0)?),
-        // Selecting instead of multiplying by 0 keeps an infinite gradient from giving NaN.
-        UnaryOp::Relu => Tensor::where_cond(
-            &saved.compare_scalar(0.0, Comparison::Le)?,
-            &Tensor::zeros_dtype(vec![], gradient.dtype())?,
-            gradient,
-        ),
-        UnaryOp::Sigmoid => gradient.mul(&one_minus(saved)?)?.mul(saved),
-        UnaryOp::Tanh => gradient.mul(&one_minus(&saved.mul(saved)?)?),
-        UnaryOp::Erf => saved
-            .square()?
-            .neg()?
-            .exp()?
-            .mul_scalar(FRAC_2_SQRT_PI)?
-            .mul(gradient),
-        UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
-            "internal error: this operation saves no value".into(),
-        )),
+    // Only a caller that changed the public `shape` of a result can get this error.
+    if gradient.shape != saved.shape {
+        return Err(TensorError(format!(
+            "a gradient of shape {:?} does not fit a result of shape {:?}",
+            gradient.shape, saved.shape
+        )));
     }
+    let storage = kernel(&*gradient.dense()?, &*saved.dense()?)?;
+    Ok(Tensor {
+        storage: storage.into(),
+        ..gradient.snapshot()?
+    })
 }
 
 /// Repeat a reduction's `gradient`, first given the shape `kept`, over the `input`.
@@ -520,14 +497,12 @@ impl Node {
             }
             Rule::Normalize(len, saved) => {
                 let [output, scales] = take(saved)?;
-                let (output, scales) = (one(output)?.dense()?, one(scales)?.dense()?);
-                let storage = gradient
-                    .dense()?
-                    .normalize_rows_gradient(&output, &scales, *len)?;
-                vec![Some(Tensor {
-                    storage: storage.into(),
-                    ..gradient.snapshot()?
-                })]
+                let scales = one(scales)?.dense()?;
+                vec![Some(combine(
+                    &gradient,
+                    &one(output)?,
+                    |gradient, output| gradient.normalize_rows_gradient(output, &scales, *len),
+                )?)]
             }
             Rule::Rows(rows) => {
                 let rows = take_saved(rows, retain_graph, Arc::clone)?;
@@ -607,12 +582,21 @@ impl Node {
             Rule::Neg => vec![Some(gradient.neg()?)],
             Rule::Unary(operation, saved) => {
                 let [value, _] = take(saved)?;
-                vec![Some(unary_gradient(*operation, &gradient, &one(value)?)?)]
+                vec![Some(combine(
+                    &gradient,
+                    &one(value)?,
+                    |gradient, saved| gradient.unary_gradient(saved, *operation),
+                )?)]
             }
             Rule::Softmax { dim, log, result } => {
                 let [result, _] = take(result)?;
                 let result = one(result)?;
-                vec![Some(if *log {
+                vec![Some(if *dim + 1 == result.ndim() as isize {
+                    let len = result.shape.last().copied().unwrap_or(1);
+                    combine(&gradient, &result, |gradient, result| {
+                        gradient.softmax_gradient(result, len, *log)
+                    })?
+                } else if *log {
                     let sum = gradient.sum_dims(&[*dim], true)?;
                     gradient.sub(&result.exp()?.mul(&sum)?)?
                 } else {

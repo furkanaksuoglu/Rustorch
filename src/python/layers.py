@@ -931,6 +931,8 @@ def fans(tensor):
 def in_place(fill):
     @functools.wraps(fill)
     def run(tensor, *args, generator=None, **options):
+        if args and isinstance(args[-1], rt.Generator):
+            *args, generator = args
         with no_grad():
             drawn(generator, fill, tensor, *args, **options)
         return tensor
@@ -985,7 +987,7 @@ def init_kaiming_normal_(tensor, a=0, mode="fan_in", nonlinearity="leaky_relu"):
 
 
 @in_place
-def init_trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0):
+def init_trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
     """Normal numbers between `a` and `b`, but not the same ones as in PyTorch."""
     if not a < b or b < mean - 4 * std or a > mean + 4 * std:
         raise ValueError(f"trunc_normal_ needs a < b close to the mean, but got a={a}, b={b}, mean={mean}, std={std}")

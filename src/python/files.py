@@ -74,7 +74,7 @@ class Writer(pickle._Pickler):
         super().save_global(value, name)
 
     def save_size(self, value):
-        self.save_tuple(tuple(value))
+        self.save_reduce(Global("torch", "Size"), (tuple(value),), obj=value)
 
     dispatch[Global] = save_name
     dispatch[Tensor] = save_tensor
@@ -122,6 +122,7 @@ class Reader(pickle._Unpickler):
     def __init__(self, file, read):
         super().__init__(file)
         self.read_storage, self.storages, self.copied = read, {}, 0
+        self.most = MOST_COPIED + 4 * len(file.getbuffer())  # Honest values are copied once or twice.
 
     def load_build(self):
         """Only the attributes of an OrderedDict, where `state_dict` keeps its version numbers."""
@@ -135,7 +136,7 @@ class Reader(pickle._Unpickler):
     def count(self, size):
         """A few bytes can ask for a copy of something large, again and again."""
         self.copied += size
-        if self.copied > MOST_COPIED:
+        if self.copied > self.most:
             raise RuntimeError("the file would need too much memory. Tensors made with expand() are saved better as x.clone()")
 
     def plain(self, create, *kinds):

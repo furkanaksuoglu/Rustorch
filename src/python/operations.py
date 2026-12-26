@@ -114,14 +114,14 @@ def div(input, other, *, rounding_mode=None):
         raise RuntimeError(f"div expected rounding_mode to be one of None, 'trunc', or 'floor' but found '{rounding_mode}'")
     if rounding_mode is None:
         return input / other
-    quotient = input / other
-    if rounding_mode == "trunc":
-        if not any(isinstance(value, float) or isinstance(value, Tensor) and value.is_floating_point() for value in (input, other)):
-            return divide("floor_divide", plain(input) - divide("fmod", input, other), other)
-        return trunc(quotient)
-    result = floor_divide(input, other)
+    if rounding_mode == "floor":
+        result = floor_divide(input, other)
+    elif any(isinstance(value, float) or isinstance(value, Tensor) and value.is_floating_point() for value in (input, other)):
+        result = trunc(plain(input) / plain(other))
+    else:
+        result = divide("floor_divide", plain(input) - divide("fmod", input, other), other)
     # The same values, with the gradient 0.
-    return rt.where(rt.ones_like(result, dtype="bool"), result, quotient.floor()) if tracked(input, other) else result
+    return rt.where(rt.ones_like(result, dtype="bool"), result, input * 0 + other * 0) if tracked(input, other) else result
 
 
 @both

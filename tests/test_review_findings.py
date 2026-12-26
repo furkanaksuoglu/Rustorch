@@ -242,6 +242,29 @@ def test_pytorch_continues_our_schedules(name):
         assert ours.param_groups[0]["lr"] == pytest.approx(official.param_groups[0]["lr"], rel=1e-9)
 
 
+def test_own_entries_in_the_state():
+    for name in ("SGD", "Adam", "RMSprop"):
+        for lib in LIBRARIES:
+            parameters = [lib.ones(2, requires_grad=True) for _ in range(2)]
+            optimizer = getattr(lib.optim, name)(parameters, lr=0.1)
+            if name != "SGD":  # The others see from an empty state that this is the first step.
+                parameters[0].grad = lib.ones(2)
+                optimizer.step()
+            held = optimizer.state[parameters[0]]
+            held["mine"], held["slow"] = 7, lib.ones(2)
+            for _ in range(2):
+                parameters[0].grad = lib.ones(2)
+                optimizer.step()
+            assert optimizer.state[parameters[0]] is held and held["mine"] == 7 and held["slow"].tolist() == [1.0, 1.0]
+            saved = optimizer.state_dict()
+            assert saved["state"][0]["mine"] == 7
+            other = getattr(lib.optim, name)(parameters, lr=0.1)
+            other.load_state_dict(saved)
+            assert other.state[parameters[0]]["mine"] == 7
+            twin = copy.deepcopy(optimizer)
+            assert twin.state[twin.param_groups[0]["params"][0]]["mine"] == 7
+
+
 def test_tensors_in_the_state_stay_the_same_ones():
     for name, key in (("SGD", "momentum_buffer"), ("Adam", "exp_avg"), ("RMSprop", "square_avg")):
         found = []
@@ -347,7 +370,7 @@ OPERATIONS = {
     "alpha": lambda lib, x: [x.add(x, alpha=2), lib.add(x, 1, alpha=3), x.sub(x, alpha=2), lib.sub(x, x, alpha=0.5)],
     "div": lambda lib, x: [x.div(0.7, rounding_mode="floor"), lib.div(x, 0.7, rounding_mode="trunc"), x.div(x * x + 0.1, rounding_mode="trunc"), lib.div((x * 9).long(), 4, rounding_mode="trunc"), x.div(3)],
     "div_exact": lambda lib, x: [lib.div(lib.tensor([1.0, -1.0, float("inf"), -7.0]), other, rounding_mode="trunc") for other in (0.1, 2.0, 0.0, float("inf"))],
-    "div_gradient": lambda lib, x: [lib.autograd.grad((x.div(0.7, rounding_mode=mode) + x).sum(), x)[0] for mode in ("floor", "trunc")],
+    "div_gradient": lambda lib, x: [lib.autograd.grad((x.div(0.7, rounding_mode=mode) + x).sum(), x)[0] for mode in ("floor", "trunc")] + [lib.autograd.grad(lib.div(x, x * 0, rounding_mode="floor").sum(), x)[0]],
     "init": lambda lib, x: [getattr(lib.nn.init, name)(lib.empty(4, 5), generator=lib.Generator().manual_seed(2)) for name in ("normal_", "uniform_", "xavier_uniform_", "xavier_normal_", "kaiming_uniform_", "kaiming_normal_")],
     "multinomial": lambda lib, x: lib.multinomial(lib.ones(9), 6, True, generator=lib.Generator().manual_seed(2)),
     "pow": lambda lib, x: [lib.pow(2, x), lib.pow(x, 2), lib.pow(input=x, exponent=2)], "round": lambda lib, x: [x.round(decimals=1), lib.round(x * 100, decimals=-1), x.round()],
@@ -366,6 +389,13 @@ def test_operations(name):
     both(lambda lib, x: OPERATIONS[name](lib, leaf(lib, 3, 4)))
 
 
+def test_weighted_sampler_with_a_generator():
+    def draw():
+        return list(rustorch.utils.data.WeightedRandomSampler([1.0, 2.0, 3.0], 20, generator=rustorch.Generator().manual_seed(4)))
+
+    assert draw() == draw()
+
+
 def test_sizes_modes_and_wrong_options():
     for lib in LIBRARIES:
         assert tuple(lib.Tensor(2, 3).shape) == (2, 3) and tuple(lib.Tensor(lib.Size([2, 1])).shape) == (2, 1) and tuple(lib.Tensor().shape) == (0,)
@@ -378,6 +408,9 @@ def test_sizes_modes_and_wrong_options():
         with lib.no_grad():
             assert lib.enable_grad()(lambda: lib.ones(1, requires_grad=True) * 2)().requires_grad
         assert tuple(lib.Tensor(numpy.int64(3), 2).shape) == (3, 2)
+        with pytest.raises(TypeError):
+            lib.Tensor(3, data=[1.0])
+        assert lib.nn.init.normal_(lib.empty(3), 0.0, 1.0, lib.Generator().manual_seed(1)).tolist() == lib.randn(3, generator=lib.Generator().manual_seed(1)).tolist()
         with lib.inference_mode(False):
             assert (lib.ones(1, requires_grad=True) * 2).requires_grad
 
@@ -403,12 +436,15 @@ def test_files_keep_plain_values_and_shared_memory(tmp_path):
     for writer, reader in ((torch, rustorch), (rustorch, torch), (rustorch, rustorch)):
         tied = writer.arange(6.0)
         plain = {"bytes": b"a\x00\xff", "set": {1, 2}, "complex": 1 + 2j, "array": bytearray(b"xy"), "long": 2**70, "none": None}
-        writer.save({**plain, "dtype": writer.float32, "device": writer.device("cpu"), "wide": writer.ones(1, 4).expand(3, 4), "a": tied, "b": tied}, path)
+        writer.save({**plain, "dtype": writer.float32, "device": writer.device("cpu"), "size": writer.Size([2, 3]), "wide": writer.ones(1, 4).expand(3, 4), "a": tied, "b": tied}, path)
         loaded = reader.load(path, weights_only=True)
         assert {key: loaded[key] for key in plain} == plain
-        assert loaded["dtype"] == reader.float32 and str(loaded["device"]) == "cpu" and loaded["wide"].tolist() == [[1.0] * 4] * 3
+        assert loaded["dtype"] == reader.float32 and str(loaded["device"]) == "cpu" and type(loaded["size"]) is reader.Size and tuple(loaded["size"]) == (2, 3) and loaded["wide"].tolist() == [[1.0] * 4] * 3
         loaded["a"][0] = 9.0
         assert loaded["b"][0].item() == 9.0
+    large = {"bytes": bytes(17_000_000), "array": bytearray(9_000_000)}
+    rustorch.save(large, path)
+    assert rustorch.load(path) == large
     rustorch.save({"nothing": b""}, path)
     assert rustorch.load(path) == {"nothing": b""}  # PyTorch refuses its own file here.
     for value in (len, slice(1), rustorch.nn.Linear, numpy.float64(1)):

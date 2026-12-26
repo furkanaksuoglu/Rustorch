@@ -580,6 +580,9 @@ impl Tensor {
         shape: Option<Vec<usize>>,
         dtype: Option<&str>,
     ) -> PyResult<Self> {
+        if data.is_some() && !args.is_empty() {
+            return Err(PyTypeError::new_err("Tensor() got its data twice"));
+        }
         let named = data
             .map(|data| PyTuple::new(args.py(), [data]))
             .transpose()?;

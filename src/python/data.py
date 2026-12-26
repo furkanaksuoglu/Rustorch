@@ -117,12 +117,11 @@ class WeightedRandomSampler:
     def __init__(self, weights, num_samples, replacement=True, generator=None):
         if not isinstance(num_samples, int) or num_samples <= 0:
             raise ValueError(f"num_samples should be a positive integer value, but got num_samples={num_samples}")
-        if generator is not None:
-            raise NotImplementedError("a generator is not supported here")
         self.weights, self.num_samples, self.replacement = tensor(weights, dtype="float64"), num_samples, replacement
+        self.generator = generator
 
     def __iter__(self):
-        return iter(self.weights.multinomial(self.num_samples, self.replacement).tolist())
+        return iter(self.weights.multinomial(self.num_samples, self.replacement, generator=self.generator).tolist())
 
     def __len__(self):
         return self.num_samples

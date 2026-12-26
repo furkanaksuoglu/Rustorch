@@ -10,6 +10,10 @@ import rustorch._native as rt
 from rustorch._tensors import Tensor, enable_grad, no_grad
 
 
+# What the optimizers in Rust remember. Programs can add entries of their own.
+NATIVE = ("step", "momentum_buffer", "exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+
+
 class Optimizer:
     """Groups of parameters, each with its own options. The updates are computed in Rust."""
 
@@ -56,7 +60,7 @@ class Optimizer:
 
     def __getstate__(self):
         self.take_state()
-        return {**self.__dict__, "natives": [native._state() for native in self.natives], "shown": None if self.native else self.shown}
+        return {**self.__dict__, "natives": [native._state() for native in self.natives], }
 
     def __setstate__(self, state):
         self.__dict__.update(state)
@@ -67,10 +71,11 @@ class Optimizer:
     def show_state(self):
         for group, native in zip(self.param_groups, self.natives):
             for param, state in zip(group["params"], native._state()):
-                if not state:
-                    self.shown.pop(param, None)
+                if not state and param not in self.shown:
                     continue
                 shown = self.shown[param]
+                for key in set(NATIVE) & set(shown) - set(state):
+                    del shown[key]
                 for key, value in state.items():
                     old = shown.get(key)
                     # In place, because the program may keep these tensors.
@@ -83,7 +88,11 @@ class Optimizer:
         """Passes on changes to `state`, if anybody has looked at it."""
         if self.native and self.shown is not None:
             for group, native in zip(self.param_groups, self.natives):
-                native._set_state([{key: value for key, value in self.shown.get(param, {}).items() if value is not None} for param in group["params"]])
+                native._set_state([self.native_part(self.shown.get(param, {})) for param in group["params"]])
+
+    @staticmethod
+    def native_part(state):
+        return {key: state[key] for key in NATIVE if state.get(key) is not None}
 
     def options(self, group):
         return {key: group[key] for key in self.defaults}
@@ -147,6 +156,9 @@ class Optimizer:
         groups = [{**group, "params": [next(index) for _ in group["params"]]} for group in self.param_groups]
         params = [param for group in self.param_groups for param in group["params"]]
         states = [state for native in self.natives for state in native._state()] if self.native else [self.state.get(param) for param in params]
+        if self.native and self.shown is not None:
+            own = ({key: value for key, value in self.shown.get(param, {}).items() if key not in NATIVE} for param in params)
+            states = [{**state, **more} for state, more in zip(states, own)]
         return {"state": {index: state for index, state in enumerate(states) if state}, "param_groups": groups}
 
     def load_state_dict(self, state_dict):
@@ -155,7 +167,7 @@ class Optimizer:
             raise ValueError("loaded state dict has a different number of parameter groups")
         if any(len(new["params"]) != len(old["params"]) for new, old in zip(groups, self.param_groups)):
             raise ValueError("loaded state dict contains a parameter group that doesn't match the size of optimizer's group")
-        natives, merged = [], []
+        natives, merged, own = [], [], {}
         for new, old in zip(groups, self.param_groups):
             group = {**old, **new, "params": old["params"]}
             states = [state_dict["state"].get(index) or {} for index in new["params"]]
@@ -165,8 +177,9 @@ class Optimizer:
                         raise ValueError(f"the loaded {key} has shape {value.shape}, but the parameter has {param.shape}")
             if self.native:
                 native = self.build(group)
-                native._set_state([{key: value for key, value in state.items() if value is not None} for state in states])
+                native._set_state([self.native_part(state) for state in states])
                 natives.append(native)
+                own.update({param: {key: value for key, value in state.items() if key not in NATIVE} for param, state in zip(old["params"], states)})
             else:
                 self.state.update({param: dict(state) for param, state in zip(old["params"], states)})
             merged.append(group)
@@ -174,7 +187,8 @@ class Optimizer:
         for old, group in zip(self.param_groups, merged):
             old.update(group)
         self.used = [self.options(group) for group in self.param_groups] if self.native else []
-        if self.native and self.shown is not None:
+        if self.native and (self.shown is not None or any(own.values())):
+            self.shown = defaultdict(dict, {param: state for param, state in own.items() if state})
             self.show_state()
 
     def __repr__(self):

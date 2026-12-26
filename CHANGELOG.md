@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Exact updates after an edit
+
+- `examples/edits.rs`: a small GPT in Rust whose letters look back only 16 letters. After an edit it computes only the new letters and at most 45 after them, and the result is bit for bit what the same code gives for the whole text.
+
 ## Unreleased — Faster ConvTranspose and Upsample
 
 - `ConvTranspose1d`, `ConvTranspose2d` and `Upsample` are computed in Rust now. A training step of the layer is 1.6 to 17 times as fast as before on a Mac with 4 threads. New in Rust: `conv_transpose2d` with `ConvTransposeOptions`, and `interpolate2d`.

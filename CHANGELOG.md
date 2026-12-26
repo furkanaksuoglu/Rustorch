@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Threads
+
+- Large operations now share their work between several threads. `rustorch.set_num_threads(n)` and `rustorch.get_num_threads()` work as in PyTorch. The default is the number of cores; on Apple's chips, only the fast ones count.
+- Results are the same, bit for bit, for any number of threads. A process made by `fork` uses one thread.
+- On a Mac with an M4 chip, a training step of a small CNN takes 2.7 ms with 4 threads instead of 3.6 ms with one, and a step of a small GPT 3.9 ms instead of 5.0 ms.
+- Not shared yet: sums and other reductions, random numbers, and selecting rows with an index tensor. On macOS, Accelerate decides itself how to calculate float matrix products.
+
 ## Unreleased — Pooling
 
 - Add `rustorch.nn.MaxPool2d(kernel_size, stride=None, padding=0)`, `rustorch.nn.functional.max_pool2d` and `rustorch.nn.Flatten(start_dim=1, end_dim=-1)`, with gradients. Equal numbers, NaN and infinities behave as in PyTorch.

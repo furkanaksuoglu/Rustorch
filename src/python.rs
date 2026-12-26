@@ -1402,6 +1402,19 @@ fn py_manual_seed(seed: &Bound<'_, PyInt>) -> PyResult<()> {
     Ok(())
 }
 
+/// How many threads one operation may use. This never changes a result.
+#[pyfunction]
+#[pyo3(name = "set_num_threads")]
+fn py_set_num_threads(threads: i64) -> Result<(), TensorError> {
+    crate::set_num_threads(threads.try_into().unwrap_or(0))
+}
+
+#[pyfunction]
+#[pyo3(name = "get_num_threads")]
+fn py_get_num_threads() -> usize {
+    crate::get_num_threads()
+}
+
 /// The size of a new tensor: ints or one sequence of ints.
 fn new_size(size: &Bound<'_, PyTuple>) -> PyResult<Vec<usize>> {
     if size.is_empty() {
@@ -1847,6 +1860,8 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_cat, module)?)?;
     module.add_function(wrap_pyfunction!(py_stack, module)?)?;
     module.add_function(wrap_pyfunction!(py_manual_seed, module)?)?;
+    module.add_function(wrap_pyfunction!(py_set_num_threads, module)?)?;
+    module.add_function(wrap_pyfunction!(py_get_num_threads, module)?)?;
     module.add_function(wrap_pyfunction!(py_zeros, module)?)?;
     module.add_function(wrap_pyfunction!(py_ones, module)?)?;
     module.add_function(wrap_pyfunction!(py_arange, module)?)?;

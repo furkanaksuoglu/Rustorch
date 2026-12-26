@@ -25,6 +25,7 @@ mod nn;
 mod optim;
 mod random;
 mod safetensors;
+mod threads;
 mod vecmath;
 use autograd::Rule;
 pub use autograd::no_grad;
@@ -36,6 +37,7 @@ pub use nn::{Embedding, LayerNorm, Linear, embedding, layer_norm, linear};
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
+pub use threads::{get_num_threads, set_num_threads};
 
 #[cfg(feature = "python")]
 mod python;
@@ -2445,7 +2447,7 @@ impl Tensor {
             });
         }
         let shape = broadcast_shape(&self.shape, &other.shape)?;
-        let (len, strides) = layout(&shape)?;
+        let (_, strides) = layout(&shape)?;
         let left_strides = self.broadcast_strides(shape.len())?;
         let right_strides = other.broadcast_strides(shape.len())?;
         let storage = kernel(
@@ -2455,7 +2457,6 @@ impl Tensor {
                 shape: &shape,
                 left_strides: &left_strides,
                 right_strides: &right_strides,
-                len,
             }),
         )?;
         Ok(Self {
@@ -2677,9 +2678,9 @@ mod tests {
     fn test_elementwise_ops() {
         let a = vec![1.0, 2.0, 3.0];
         let b = vec![4.0, 5.0, 6.0];
-        assert_eq!(ew_add(&a, &b), vec![5.0, 7.0, 9.0]);
-        assert_eq!(ew_sub(&b, &a), vec![3.0, 3.0, 3.0]);
-        assert_eq!(ew_mul(&a, &b), vec![4.0, 10.0, 18.0]);
+        assert_eq!(ew_add(&a, &b).unwrap(), vec![5.0, 7.0, 9.0]);
+        assert_eq!(ew_sub(&b, &a).unwrap(), vec![3.0, 3.0, 3.0]);
+        assert_eq!(ew_mul(&a, &b).unwrap(), vec![4.0, 10.0, 18.0]);
     }
 
     #[test]

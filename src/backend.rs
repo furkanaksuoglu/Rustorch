@@ -1,6 +1,7 @@
 //! Backend-owned storage and kernel dispatch.
 
 use crate::TensorError;
+use crate::threads::{Slots, collect, collect_rows, for_rows, no_output};
 use crate::vecmath;
 use std::alloc::{Layout, alloc_zeroed};
 use std::fmt;
@@ -89,7 +90,7 @@ macro_rules! each {
 }
 
 /// A Rust scalar type that can be stored in a tensor: `bool`, `i64`, `f32` or `f64`.
-pub trait Element: Copy + 'static {
+pub trait Element: Copy + Send + Sync + 'static {
     const DTYPE: DType;
     #[doc(hidden)]
     fn wrap(data: Vec<Self>) -> CpuData;
@@ -165,18 +166,41 @@ macro_rules! numeric_cast {
 
 numeric_cast!(i64, f32, f64);
 
-fn convert<S: Copy, T>(input: &[S], convert: impl Fn(S) -> T) -> Result<Vec<T>, TensorError> {
-    let mut data = reserve(input.len())?;
-    data.extend(input.iter().map(|&value| convert(value)));
-    Ok(data)
+/// How many elements are worth another thread: for operations as cheap as an addition, and for
+/// those like `exp` that take several times longer.
+const CHEAP: usize = 32_768;
+const COSTLY: usize = 4_096;
+/// How many multiplications of a matrix product are worth another thread.
+const PRODUCTS: usize = 65_536;
+
+fn convert<S: Element, T: Element>(
+    input: &[S],
+    grain: usize,
+    convert: impl Fn(S) -> T + Copy + Sync,
+) -> Result<Vec<T>, TensorError> {
+    collect(input.len(), grain, |range| {
+        input[range].iter().map(move |&value| convert(value))
+    })
 }
 
-fn cast_values<S: Cast>(input: &[S], dtype: DType) -> Result<CpuData, TensorError> {
+fn zip_map<S: Element, T: Element>(
+    left: &[S],
+    right: &[S],
+    grain: usize,
+    function: impl Fn(S, S) -> T + Copy + Sync,
+) -> Result<Vec<T>, TensorError> {
+    collect(left.len().min(right.len()), grain, |range| {
+        let pairs = left[range.clone()].iter().zip(&right[range]);
+        pairs.map(move |(&x, &y)| function(x, y))
+    })
+}
+
+fn cast_values<S: Element + Cast>(input: &[S], dtype: DType) -> Result<CpuData, TensorError> {
     Ok(match dtype {
-        DType::Bool => CpuData::Bool(convert(input, S::to_bool)?),
-        DType::Int64 => CpuData::Int64(convert(input, S::to_i64)?),
-        DType::Float32 => CpuData::Float32(convert(input, S::to_f32)?),
-        DType::Float64 => CpuData::Float64(convert(input, S::to_f64)?),
+        DType::Bool => CpuData::Bool(convert(input, CHEAP, S::to_bool)?),
+        DType::Int64 => CpuData::Int64(convert(input, CHEAP, S::to_i64)?),
+        DType::Float32 => CpuData::Float32(convert(input, CHEAP, S::to_f32)?),
+        DType::Float64 => CpuData::Float64(convert(input, CHEAP, S::to_f64)?),
     })
 }
 
@@ -857,15 +881,13 @@ fn matmul_values<T: Arith>(
     (m, k, n): (usize, usize, usize),
     starts: &[(usize, usize)],
 ) -> Result<Vec<T>, TensorError> {
-    // Accumulating from +0.0 matches PyTorch's sign for zero results.
-    let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
-    // Integer sums may be reordered, so the compiler vectorizes a single column by itself.
-    let in_tiles = m >= ROWS_TO_PACK && (n > 1 || T::DTYPE != DType::Int64);
-    let mut panel: Vec<TileRow<T>> = reserve(if in_tiles { k } else { 0 })?;
-    let matrices = output.chunks_exact_mut(m * n);
-    for (matrix, &(left_start, right_start)) in matrices.zip(starts) {
-        let left = &left[left_start..left_start + m * k];
-        let right = &right[right_start..right_start + k * n];
+    fn product<T: Arith>(matrix: &mut [T], left: &[T], right: &[T], k: usize, n: usize) {
+        let m = matrix.len() / n;
+        let mut panel: Vec<TileRow<T>> = Vec::new();
+        // Integer sums may be reordered, so the compiler vectorizes a single column by itself.
+        let in_tiles = m >= ROWS_TO_PACK
+            && (n > 1 || T::DTYPE != DType::Int64)
+            && panel.try_reserve_exact(k).is_ok();
         if !in_tiles {
             // This order reads and writes whole rows.
             for (row, left_row) in matrix.chunks_exact_mut(n).zip(left.chunks_exact(k)) {
@@ -875,7 +897,7 @@ fn matmul_values<T: Arith>(
                     }
                 }
             }
-            continue;
+            return;
         }
         for start in (0..n).step_by(COLUMNS) {
             let width = COLUMNS.min(n - start);
@@ -899,6 +921,24 @@ fn matmul_values<T: Arith>(
             }
         }
     }
+    // Accumulating from +0.0 matches PyTorch's sign for zero results.
+    let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
+    // The threads share the matrices, or the rows of a single one.
+    let rows = if starts.len() > 1 { m } else { ROWS };
+    let grain = (PRODUCTS / k.max(1)).max(1);
+    for_rows(
+        (&mut output, rows * n),
+        no_output(),
+        grain,
+        |first, output, _| {
+            let first_row = first * rows;
+            let starts = &starts[first_row / m..];
+            for (matrix, &(left_start, right_start)) in output.chunks_mut(m * n).zip(starts) {
+                let left = &left[left_start + first_row % m * k..][..matrix.len() / n * k];
+                product(matrix, left, &right[right_start..right_start + k * n], k, n);
+            }
+        },
+    );
     Ok(output)
 }
 
@@ -1075,6 +1115,11 @@ pub(crate) struct Windows {
 }
 
 impl Windows {
+    /// The same positions on `batch` images.
+    fn images(&self, batch: usize) -> Self {
+        Self { batch, ..*self }
+    }
+
     /// Call `visit(pixel, patch offset, len, step)` for each row of positions at which one
     /// element of the filter lies on the image: it sees `len` pixels that are `step` apart.
     /// Patches are stored as a matrix for each image, with a row for each element of the filter
@@ -1138,7 +1183,6 @@ pub(super) struct BroadcastLayout<'a> {
     pub shape: &'a [usize],
     pub left_strides: &'a [usize],
     pub right_strides: &'a [usize],
-    pub len: usize,
 }
 
 /// An empty vector with room for `len` elements, or an error instead of an abort.
@@ -1170,67 +1214,61 @@ fn reserve_zeroed<T: Element>(len: usize) -> Result<Vec<T>, TensorError> {
     Ok(unsafe { Vec::from_raw_parts(pointer, len, len) })
 }
 
-pub(super) fn ew_add<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
-    a.iter().zip(b).map(|(&x, &y)| x.add(y)).collect()
+pub(super) fn ew_add<T: Arith>(a: &[T], b: &[T]) -> Result<Vec<T>, TensorError> {
+    zip_map(a, b, CHEAP, T::add)
 }
 
-pub(super) fn ew_sub<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
-    a.iter().zip(b).map(|(&x, &y)| x.sub(y)).collect()
+pub(super) fn ew_sub<T: Arith>(a: &[T], b: &[T]) -> Result<Vec<T>, TensorError> {
+    zip_map(a, b, CHEAP, T::sub)
 }
 
-pub(super) fn ew_mul<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
-    a.iter().zip(b).map(|(&x, &y)| x.mul(y)).collect()
+pub(super) fn ew_mul<T: Arith>(a: &[T], b: &[T]) -> Result<Vec<T>, TensorError> {
+    zip_map(a, b, CHEAP, T::mul)
 }
 
-pub(super) fn ew_div<T: Arith>(a: &[T], b: &[T]) -> Vec<T> {
-    a.iter().zip(b).map(|(&x, &y)| x.div(y)).collect()
+pub(super) fn ew_div<T: Arith>(a: &[T], b: &[T]) -> Result<Vec<T>, TensorError> {
+    zip_map(a, b, CHEAP, T::div)
 }
 
 fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, TensorError> {
     match operation {
-        UnaryOp::Neg => convert(input, T::neg),
-        UnaryOp::Abs => convert(input, T::abs),
-        UnaryOp::Square => convert(input, |value| value.mul(value)),
-        UnaryOp::BitNot => convert(input, T::bitnot),
-        UnaryOp::Exp => convert(input, T::exp),
-        UnaryOp::Log => convert(input, T::ln),
-        UnaryOp::Sqrt => convert(input, T::sqrt),
+        UnaryOp::Neg => convert(input, CHEAP, T::neg),
+        UnaryOp::Abs => convert(input, CHEAP, T::abs),
+        UnaryOp::Square => convert(input, CHEAP, |value| value.mul(value)),
+        UnaryOp::BitNot => convert(input, CHEAP, T::bitnot),
+        UnaryOp::Exp => convert(input, COSTLY, T::exp),
+        UnaryOp::Log => convert(input, COSTLY, T::ln),
+        UnaryOp::Sqrt => convert(input, CHEAP, T::sqrt),
         // Written so that NaN and -0.0 stay, as in PyTorch's scalar path.
-        UnaryOp::Relu => convert(input, |x| if x < T::ZERO { T::ZERO } else { x }),
-        UnaryOp::Sigmoid => convert(input, |x| T::ONE.div(T::ONE.add(x.neg().exp()))),
-        UnaryOp::Tanh => convert(input, T::tanh),
-        UnaryOp::Erf => convert(input, T::erf),
+        UnaryOp::Relu => convert(input, CHEAP, |x| if x < T::ZERO { T::ZERO } else { x }),
+        UnaryOp::Sigmoid => convert(input, COSTLY, |x| T::ONE.div(T::ONE.add(x.neg().exp()))),
+        UnaryOp::Tanh => convert(input, COSTLY, T::tanh),
+        UnaryOp::Erf => convert(input, COSTLY, T::erf),
     }
 }
 
 // Matching the operation outside the loop keeps each kernel monomorphic and vectorizable.
-fn contiguous_values<T: Arith>(left: &[T], right: &[T], operation: BinaryOp) -> Vec<T> {
+fn contiguous_values<T: Arith>(
+    left: &[T],
+    right: &[T],
+    operation: BinaryOp,
+) -> Result<Vec<T>, TensorError> {
     match operation {
         BinaryOp::Add => ew_add(left, right),
         BinaryOp::Sub => ew_sub(left, right),
         BinaryOp::Mul => ew_mul(left, right),
         BinaryOp::Div => ew_div(left, right),
-        BinaryOp::Maximum => left
-            .iter()
-            .zip(right)
-            .map(|(&x, &y)| x.maximum(y))
-            .collect(),
-        BinaryOp::Minimum => left
-            .iter()
-            .zip(right)
-            .map(|(&x, &y)| x.minimum(y))
-            .collect(),
-        BinaryOp::BitAnd => left.iter().zip(right).map(|(&x, &y)| x.bitand(y)).collect(),
-        BinaryOp::BitOr => left.iter().zip(right).map(|(&x, &y)| x.bitor(y)).collect(),
-        BinaryOp::BitXor => left.iter().zip(right).map(|(&x, &y)| x.bitxor(y)).collect(),
+        BinaryOp::Maximum => zip_map(left, right, CHEAP, T::maximum),
+        BinaryOp::Minimum => zip_map(left, right, CHEAP, T::minimum),
+        BinaryOp::BitAnd => zip_map(left, right, CHEAP, T::bitand),
+        BinaryOp::BitOr => zip_map(left, right, CHEAP, T::bitor),
+        BinaryOp::BitXor => zip_map(left, right, CHEAP, T::bitxor),
         BinaryOp::ClampMin
         | BinaryOp::ClampMax
         | BinaryOp::ClampMinScalar
-        | BinaryOp::ClampMaxScalar => left
-            .iter()
-            .zip(right)
-            .map(|(&x, &y)| operation.apply(x, y))
-            .collect(),
+        | BinaryOp::ClampMaxScalar => {
+            zip_map(left, right, CHEAP, move |x, y| operation.apply(x, y))
+        }
     }
 }
 
@@ -1246,7 +1284,7 @@ fn broadcast_values<T: Arith>(
         BinaryOp::Sub => broadcast_map(left, right, layout, T::sub),
         BinaryOp::Mul => broadcast_map(left, right, layout, T::mul),
         BinaryOp::Div => broadcast_map(left, right, layout, T::div),
-        _ => broadcast_map(left, right, layout, |x, y| operation.apply(x, y)),
+        _ => broadcast_map(left, right, layout, move |x, y| operation.apply(x, y)),
     }
 }
 
@@ -1305,83 +1343,109 @@ fn for_each_run<const N: usize>(
     }
 }
 
+/// Like `for_each_run`, but the threads share the work: `visit` appends each run to the part of
+/// the new vector that it gets.
+fn collect_runs<const N: usize, U: Element>(
+    shape: &[usize],
+    strides: [&[usize]; N],
+    visit: impl Fn(&mut Slots<'_, U>, [usize; N], [usize; N], usize) + Sync,
+) -> Result<Vec<U>, TensorError> {
+    let len = shape.iter().product();
+    // The threads share the first dimension that has more than one position.
+    let axis = shape.iter().position(|&size| size != 1);
+    let row = axis.map_or(1, |axis| len / shape[axis].max(1));
+    collect_rows((len, row), no_output(), CHEAP, |first, output, _| {
+        let (mut shape, mut start) = (shape.to_vec(), [0; N]);
+        if let Some(axis) = axis {
+            shape[axis] = output.len() / row;
+            start = strides.map(|strides| first * strides[axis]);
+        }
+        for_each_run(&shape, strides, |offsets, steps, len| {
+            let offsets = std::array::from_fn(|i| start[i] + offsets[i]);
+            visit(output, offsets, steps, len);
+        });
+    })
+}
+
 /// Apply `function` to each pair of broadcast operand elements, in output order.
-fn broadcast_map<T: Copy, U>(
+fn broadcast_map<T: Element, U: Element>(
     left: &[T],
     right: &[T],
     layout: &BroadcastLayout<'_>,
-    function: impl Fn(T, T) -> U + Copy,
+    function: impl Fn(T, T) -> U + Copy + Sync,
 ) -> Result<Vec<U>, TensorError> {
-    let mut data = reserve(layout.len)?;
     let strides = [layout.left_strides, layout.right_strides];
-    for_each_run(layout.shape, strides, |[l, r], steps, len| match steps {
-        [1, 1] => data.extend(
-            left[l..l + len]
-                .iter()
-                .zip(&right[r..r + len])
-                .map(|(&x, &y)| function(x, y)),
-        ),
-        [1, 0] => {
-            let y = right[r];
-            data.extend(left[l..l + len].iter().map(move |&x| function(x, y)));
-        }
-        [0, 1] => {
-            let x = left[l];
-            data.extend(right[r..r + len].iter().map(move |&y| function(x, y)));
-        }
-        [a, b] => data.extend((0..len).map(|i| function(left[l + i * a], right[r + i * b]))),
-    });
-    Ok(data)
+    collect_runs(layout.shape, strides, |data, [l, r], steps, len| {
+        match steps {
+            [1, 1] => {
+                let pairs = left[l..l + len].iter().zip(&right[r..r + len]);
+                data.extend(pairs.map(move |(&x, &y)| function(x, y)))
+            }
+            [1, 0] => {
+                let y = right[r];
+                data.extend(left[l..l + len].iter().map(move |&x| function(x, y)))
+            }
+            [0, 1] => {
+                let x = left[l];
+                data.extend(right[r..r + len].iter().map(move |&y| function(x, y)))
+            }
+            [a, b] => data.extend((0..len).map(|i| function(left[l + i * a], right[r + i * b]))),
+        };
+    })
 }
 
-fn where_values<T: Copy>(
+fn where_values<T: Element>(
     condition: &[bool],
     input: &[T],
     other: &[T],
     shape: &[usize],
     strides: &[Vec<usize>; 3],
 ) -> Result<Vec<T>, TensorError> {
-    let mut data = reserve(shape.iter().product())?;
     let strides = strides.each_ref().map(Vec::as_slice);
-    for_each_run(shape, strides, |[c, i, o], [by_c, by_i, by_o], len| {
-        // Without a branch, which random masks make slow.
-        let choose = std::hint::select_unpredictable::<T>;
-        if (by_c, by_i.max(by_o)) != (1, 1) {
-            data.extend((0..len).map(|index| {
-                let (yes, no) = (input[i + index * by_i], other[o + index * by_o]);
-                choose(condition[c + index * by_c], yes, no)
-            }));
-            return;
-        }
-        // Steps are 0 or 1 here. Each loop below compiles to vector instructions.
-        let condition = condition[c..c + len].iter();
-        let (inputs, others) = (&input[i..], &other[o..]);
-        match (by_i, by_o) {
-            (1, 1) => data.extend(
-                condition
-                    .zip(&inputs[..len])
-                    .zip(&others[..len])
-                    .map(|((&c, &yes), &no)| choose(c, yes, no)),
-            ),
-            (1, _) => {
-                let no = others[0];
-                data.extend(
-                    condition
-                        .zip(&inputs[..len])
-                        .map(move |(&c, &yes)| choose(c, yes, no)),
-                );
+    collect_runs(
+        shape,
+        strides,
+        |data, [c, i, o], [by_c, by_i, by_o], len| {
+            // Without a branch, which random masks make slow.
+            let choose = std::hint::select_unpredictable::<T>;
+            if (by_c, by_i.max(by_o)) != (1, 1) {
+                data.extend((0..len).map(|index| {
+                    let (yes, no) = (input[i + index * by_i], other[o + index * by_o]);
+                    choose(condition[c + index * by_c], yes, no)
+                }));
+                return;
             }
-            _ => {
-                let yes = inputs[0];
-                data.extend(
-                    condition
-                        .zip(&others[..len])
-                        .map(move |(&c, &no)| choose(c, yes, no)),
-                );
+            // Steps are 0 or 1 here. Each loop below compiles to vector instructions.
+            let condition = condition[c..c + len].iter();
+            let (inputs, others) = (&input[i..], &other[o..]);
+            match (by_i, by_o) {
+                (1, 1) => {
+                    data.extend(
+                        condition
+                            .zip(&inputs[..len])
+                            .zip(&others[..len])
+                            .map(move |((&c, &yes), &no)| choose(c, yes, no)),
+                    );
+                }
+                (1, _) => {
+                    let no = others[0];
+                    data.extend(
+                        condition
+                            .zip(&inputs[..len])
+                            .map(move |(&c, &yes)| choose(c, yes, no)),
+                    );
+                }
+                _ => {
+                    let yes = inputs[0];
+                    data.extend(
+                        condition
+                            .zip(&others[..len])
+                            .map(move |(&c, &no)| choose(c, yes, no)),
+                    );
+                }
             }
-        }
-    });
-    Ok(data)
+        },
+    )
 }
 
 fn compare_values<T: Arith>(
@@ -1394,14 +1458,12 @@ fn compare_values<T: Arith>(
         left: &[T],
         right: &[T],
         layout: Option<&BroadcastLayout<'_>>,
-        compare: impl Fn(T, T) -> bool + Copy,
+        compare: impl Fn(T, T) -> bool + Copy + Sync,
     ) -> Result<Vec<bool>, TensorError> {
         if let Some(layout) = layout {
             return broadcast_map(left, right, layout, compare);
         }
-        let mut data = reserve(left.len())?;
-        data.extend(left.iter().zip(right).map(|(&x, &y)| compare(x, y)));
-        Ok(data)
+        zip_map(left, right, CHEAP, compare)
     }
     // Choosing the comparison outside the loop lets the compiler vectorize each one. As in IEEE
     // 754, NaN is unequal to everything and unordered, and -0.0 == +0.0.
@@ -1559,16 +1621,14 @@ impl Storage {
         strides: &[usize],
     ) -> Result<Self, TensorError> {
         Ok(keep_dtype!(self, input => {
-            let mut output = reserve(shape.iter().product())?;
-            for_each_run(shape, [strides], |[offset], [step], len| {
+            collect_runs(shape, [strides], |output, [offset], [step], len| {
                 let from = start + offset;
                 match step {
                     0 => output.extend(std::iter::repeat_n(input[from], len)),
-                    1 => output.extend_from_slice(&input[from..from + len]),
+                    1 => output.extend(input[from..from + len].iter().copied()),
                     _ => output.extend((0..len).map(|index| input[from + index * step])),
-                }
-            });
-            output
+                };
+            })?
         }))
     }
 
@@ -1663,8 +1723,11 @@ impl Storage {
                         output.iter_mut().for_each(move |sum| *sum = sum.add(value));
                     }
                     1 => {
-                        let pairs = output.iter_mut().zip(&other[from..from + len]);
-                        pairs.for_each(|(sum, &value)| *sum = sum.add(value));
+                        let other = &other[from..from + len];
+                        for_rows((output, 1), no_output(), CHEAP, |first, output, _| {
+                            let pairs = output.iter_mut().zip(&other[first..]);
+                            pairs.for_each(|(sum, &value)| *sum = sum.add(value));
+                        });
                     }
                     step => {
                         let pairs = output.iter_mut().zip(other[from..].iter().step_by(step));
@@ -1693,14 +1756,18 @@ impl Storage {
         let len = windows.batch * channels * sizes.iter().product::<usize>();
         Ok(keep_dtype!(self, input => {
             let mut patches = reserve_zeroed(len)?;
-            windows.for_each_row(|from, to, len, step| {
-                let patches = &mut patches[to..to + len];
-                if step == 1 {
-                    patches.copy_from_slice(&input[from..from + len]);
-                } else {
-                    let pixels = input[from..].iter().step_by(step);
-                    patches.iter_mut().zip(pixels).for_each(|(to, &pixel)| *to = pixel);
-                }
+            let (image, patch) = (windows.image.iter().product::<usize>(), len / windows.batch.max(1));
+            for_rows((&mut patches, patch), no_output(), CHEAP, |first, patches, _| {
+                let input = &input[first * image..];
+                windows.images(patches.len() / patch).for_each_row(|from, to, len, step| {
+                    let patches = &mut patches[to..to + len];
+                    if step == 1 {
+                        patches.copy_from_slice(&input[from..from + len]);
+                    } else {
+                        let pixels = input[from..].iter().step_by(step);
+                        patches.iter_mut().zip(pixels).for_each(|(to, &pixel)| *to = pixel);
+                    }
+                });
             });
             patches
         }))
@@ -1734,24 +1801,36 @@ impl Storage {
             let mut output = reserve_zeroed::<T>(which.len())?;
             let positions = windows.output[0] * windows.output[1];
             let elements = windows.kernel[0] * windows.kernel[1];
-            windows.for_each_row(|pixel, patch, len, step| {
-                let (row, position) = (patch / positions, patch % positions);
-                let (image, element) = (row / elements, (row % elements) as u32);
-                let to = image * positions + position;
-                let (best, which) = (&mut output[to..to + len], &mut which[to..to + len]);
-                let pixels = &input[pixel..pixel + (len - 1) * step + 1];
-                match step {
-                    1 => keep_better(best, which, pixels.iter().copied(), element),
-                    2 => {
-                        // The last pixel has no neighbour that is skipped.
-                        let (pairs, last) = pixels.as_chunks::<2>();
-                        let (best, best_last) = best.split_at_mut(pairs.len());
-                        let (which, which_last) = which.split_at_mut(pairs.len());
-                        keep_better(best, which, pairs.iter().map(|pair| pair[0]), element);
-                        keep_better(best_last, which_last, last.iter().copied(), element);
-                    }
-                    _ => keep_better(best, which, pixels.iter().step_by(step).copied(), element),
-                }
+            let pixels = windows.image.iter().product::<usize>();
+            let outputs = ((&mut output[..], positions), (which, positions));
+            for_rows(outputs.0, outputs.1, COSTLY, |first, output, which| {
+                let input = &input[first * pixels..];
+                windows
+                    .images(output.len() / positions)
+                    .for_each_row(|pixel, patch, len, step| {
+                        let (row, position) = (patch / positions, patch % positions);
+                        let (image, element) = (row / elements, (row % elements) as u32);
+                        let to = image * positions + position;
+                        let (best, which) = (&mut output[to..to + len], &mut which[to..to + len]);
+                        let pixels = &input[pixel..pixel + (len - 1) * step + 1];
+                        match step {
+                            1 => keep_better(best, which, pixels.iter().copied(), element),
+                            2 => {
+                                // The last pixel has no neighbour that is skipped.
+                                let (pairs, last) = pixels.as_chunks::<2>();
+                                let (best, best_last) = best.split_at_mut(pairs.len());
+                                let (which, which_last) = which.split_at_mut(pairs.len());
+                                keep_better(best, which, pairs.iter().map(|pair| pair[0]), element);
+                                keep_better(best_last, which_last, last.iter().copied(), element);
+                            }
+                            _ => keep_better(
+                                best,
+                                which,
+                                pixels.iter().step_by(step).copied(),
+                                element,
+                            ),
+                        }
+                    });
             });
             Ok(output)
         }
@@ -1782,14 +1861,18 @@ impl Storage {
         let len = windows.batch * windows.image.iter().product::<usize>();
         Ok(keep_dtype!(self, patches => {
             let mut images = reserve_zeroed(len)?;
-            windows.for_each_row(|to, from, len, step| {
-                let patches = &patches[from..from + len];
-                let add = |(sum, &value): (&mut _, &_)| *sum = Arith::add(*sum, value);
-                if step == 1 {
-                    images[to..to + len].iter_mut().zip(patches).for_each(add);
-                } else {
-                    images[to..].iter_mut().step_by(step).zip(patches).for_each(add);
-                }
+            let (image, patch) = (len / windows.batch.max(1), patches.len() / windows.batch.max(1));
+            for_rows((&mut images, image), no_output(), CHEAP, |first, images, _| {
+                let patches = &patches[first * patch..];
+                windows.images(images.len() / image).for_each_row(|to, from, len, step| {
+                    let patches = &patches[from..from + len];
+                    let add = |(sum, &value): (&mut _, &_)| *sum = Arith::add(*sum, value);
+                    if step == 1 {
+                        images[to..to + len].iter_mut().zip(patches).for_each(add);
+                    } else {
+                        images[to..].iter_mut().step_by(step).zip(patches).for_each(add);
+                    }
+                });
             });
             images
         }))
@@ -1869,41 +1952,49 @@ impl Storage {
             if block == 0 {
                 return Ok(output);
             }
-            let mut exps = reserve(len)?;
-            for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
-                if inner == 1 {
-                    // The usual case, without steps so that it vectorizes.
-                    let max = extremum(input, true);
-                    let exps = output.iter_mut().zip(input);
-                    exps.for_each(move |(y, &x)| *y = x.sub(max).exp());
-                    let sum = pairwise_sum(output);
-                    if log {
-                        let sum = sum.ln();
-                        let output = output.iter_mut().zip(input);
-                        output.for_each(move |(y, &x)| *y = x.sub(max).sub(sum));
-                    } else {
-                        output.iter_mut().for_each(move |y| *y = y.div(sum));
+            for_rows(
+                (&mut output, block),
+                no_output(),
+                COSTLY,
+                |first, output, _| {
+                    let input = &input[first * block..];
+                    let mut exps = Vec::new();
+                    for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
+                        if inner == 1 {
+                            // The usual case, without steps so that it vectorizes.
+                            let max = extremum(input, true);
+                            let exps = output.iter_mut().zip(input);
+                            exps.for_each(move |(y, &x)| *y = x.sub(max).exp());
+                            let sum = pairwise_sum(output);
+                            if log {
+                                let sum = sum.ln();
+                                let output = output.iter_mut().zip(input);
+                                output.for_each(move |(y, &x)| *y = x.sub(max).sub(sum));
+                            } else {
+                                output.iter_mut().for_each(move |y| *y = y.div(sum));
+                            }
+                            continue;
+                        }
+                        for start in 0..inner {
+                            let group = || input[start..].iter().step_by(inner).copied();
+                            // Subtracting the largest element keeps `exp` from overflowing.
+                            let max = group().fold(input[start], T::maximum);
+                            exps.clear();
+                            exps.extend(group().map(|x| x.sub(max).exp()));
+                            let sum = pairwise_sum(&exps);
+                            let output = output[start..].iter_mut().step_by(inner);
+                            if log {
+                                let sum = sum.ln();
+                                output
+                                    .zip(group())
+                                    .for_each(|(y, x)| *y = x.sub(max).sub(sum));
+                            } else {
+                                output.zip(&exps).for_each(|(y, exp)| *y = exp.div(sum));
+                            }
+                        }
                     }
-                    continue;
-                }
-                for start in 0..inner {
-                    let group = || input[start..].iter().step_by(inner).copied();
-                    // Subtracting the largest element keeps `exp` from overflowing.
-                    let max = group().fold(input[start], T::maximum);
-                    exps.clear();
-                    exps.extend(group().map(|x| x.sub(max).exp()));
-                    let sum = pairwise_sum(&exps);
-                    let output = output[start..].iter_mut().step_by(inner);
-                    if log {
-                        let sum = sum.ln();
-                        output
-                            .zip(group())
-                            .for_each(|(y, x)| *y = x.sub(max).sub(sum));
-                    } else {
-                        output.zip(&exps).for_each(|(y, exp)| *y = exp.div(sum));
-                    }
-                }
-            }
+                },
+            );
             Ok(output)
         }
         let Self::Cpu(input) = self;
@@ -1917,10 +2008,12 @@ impl Storage {
     /// The gradient of a unary operation from the gradient of its result, `self`, and the value
     /// it saved, with PyTorch's formulas.
     pub fn unary_gradient(&self, saved: &Self, operation: UnaryOp) -> Result<Self, TensorError> {
-        fn each<T: Arith>(g: &[T], s: &[T], f: impl Fn(T, T) -> T) -> Result<Vec<T>, TensorError> {
-            let mut output = reserve(g.len())?;
-            output.extend(g.iter().zip(s).map(|(&g, &s)| f(g, s)));
-            Ok(output)
+        fn each<T: Arith>(
+            g: &[T],
+            s: &[T],
+            f: impl Fn(T, T) -> T + Copy + Sync,
+        ) -> Result<Vec<T>, TensorError> {
+            zip_map(g, s, CHEAP, f)
         }
         fn compute<T: Arith>(
             g: &[T],
@@ -1943,7 +2036,7 @@ impl Storage {
                 UnaryOp::Relu => each(g, s, move |g, s| if s <= zero { zero } else { g }),
                 UnaryOp::Sigmoid => each(g, s, move |g, s| g.mul(one.sub(s)).mul(s)),
                 UnaryOp::Tanh => each(g, s, move |g, s| g.mul(one.sub(s.mul(s)))),
-                UnaryOp::Erf => each(g, s, move |g, s| {
+                UnaryOp::Erf => zip_map(g, s, COSTLY, move |g, s| {
                     s.mul(s).neg().exp().mul(two_over_sqrt_pi).mul(g)
                 }),
                 UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
@@ -1977,21 +2070,21 @@ impl Storage {
             len: usize,
             log: bool,
         ) -> Result<Vec<T>, TensorError> {
-            let mut output = reserve(gradient.len())?;
-            if len == 0 {
-                return Ok(output);
-            }
-            for (gradient, result) in gradient.chunks_exact(len).zip(result.chunks_exact(len)) {
-                let pairs = gradient.iter().zip(result);
-                if log {
-                    let sum = pairwise_sum(gradient);
-                    output.extend(pairs.map(move |(&g, &y)| g.sub(y.exp().mul(sum))));
-                } else {
-                    let sum = pairwise_sum_by(gradient, result, T::mul);
-                    output.extend(pairs.map(move |(&g, &y)| g.sub(sum).mul(y)));
+            let size = (gradient.len(), len);
+            collect_rows(size, no_output(), COSTLY, |first, output, _| {
+                let range = first * len..first * len + output.len();
+                let rows = gradient[range.clone()].chunks_exact(len);
+                for (gradient, result) in rows.zip(result[range].chunks_exact(len)) {
+                    let pairs = gradient.iter().zip(result);
+                    if log {
+                        let sum = pairwise_sum(gradient);
+                        output.extend(pairs.map(move |(&g, &y)| g.sub(y.exp().mul(sum))));
+                    } else {
+                        let sum = pairwise_sum_by(gradient, result, T::mul);
+                        output.extend(pairs.map(move |(&g, &y)| g.sub(sum).mul(y)));
+                    }
                 }
-            }
-            Ok(output)
+            })
         }
         same_dtype!(self, result, (gradient, result) => compute(gradient, result, len, log)?)
     }
@@ -2004,21 +2097,21 @@ impl Storage {
             len: usize,
             eps: T,
         ) -> Result<(Vec<T>, Vec<T>), TensorError> {
-            let mut output = reserve(input.len())?;
-            let mut scales = reserve(input.len() / len)?;
-            for row in input.chunks_exact(len) {
-                let start = output.len();
-                let mean = pairwise_sum(row).div_len(len);
-                output.extend(row.iter().map(move |&x| x.sub(mean)));
-                let output = &mut output[start..];
-                // Twice, because the first mean is rounded: equal numbers must become exactly 0.
-                let mean = pairwise_sum(output).div_len(len);
-                output.iter_mut().for_each(move |x| *x = x.sub(mean));
-                let variance = pairwise_sum_by(output, output, T::mul).div_len(len);
-                let scale = T::ONE.div(variance.add(eps).sqrt());
-                output.iter_mut().for_each(move |x| *x = x.mul(scale));
-                scales.push(scale);
-            }
+            let mut scales = reserve_zeroed(input.len() / len)?;
+            let (size, second) = ((input.len(), len), (&mut scales[..], 1));
+            let output = collect_rows(size, second, COSTLY, |first, output, scales| {
+                for (row, to) in input[first * len..].chunks_exact(len).zip(scales) {
+                    let mean = pairwise_sum(row).div_len(len);
+                    let output = output.extend(row.iter().map(move |&x| x.sub(mean)));
+                    // Twice, because the first mean is rounded: equal numbers must become exactly 0.
+                    let mean = pairwise_sum(output).div_len(len);
+                    output.iter_mut().for_each(move |x| *x = x.sub(mean));
+                    let variance = pairwise_sum_by(output, output, T::mul).div_len(len);
+                    let scale = T::ONE.div(variance.add(eps).sqrt());
+                    output.iter_mut().for_each(move |x| *x = x.mul(scale));
+                    *to = scale;
+                }
+            })?;
             Ok((output, scales))
         }
         let Self::Cpu(input) = self;
@@ -2050,17 +2143,21 @@ impl Storage {
             scales: &[T],
             len: usize,
         ) -> Result<Vec<T>, TensorError> {
-            let mut result = reserve(gradient.len())?;
-            let rows = gradient.chunks_exact(len).zip(output.chunks_exact(len));
-            for ((gradient, output), &scale) in rows.zip(scales) {
-                // Moving or stretching a whole row changes nothing, so remove those parts.
-                let mean = pairwise_sum(gradient).div_len(len);
-                let stretch = pairwise_sum_by(gradient, output, T::mul).div_len(len);
-                let pairs = gradient.iter().zip(output);
-                result
-                    .extend(pairs.map(move |(&g, &y)| g.sub(mean).sub(y.mul(stretch)).mul(scale)));
-            }
-            Ok(result)
+            let size = (gradient.len(), len);
+            collect_rows(size, no_output(), COSTLY, |first, result, _| {
+                let range = first * len..first * len + result.len();
+                let rows = gradient[range.clone()].chunks_exact(len);
+                let rows = rows.zip(output[range].chunks_exact(len));
+                for ((gradient, output), &scale) in rows.zip(&scales[first..]) {
+                    // Moving or stretching a whole row changes nothing, so remove those parts.
+                    let mean = pairwise_sum(gradient).div_len(len);
+                    let stretch = pairwise_sum_by(gradient, output, T::mul).div_len(len);
+                    let pairs = gradient.iter().zip(output);
+                    result.extend(
+                        pairs.map(move |(&g, &y)| g.sub(mean).sub(y.mul(stretch)).mul(scale)),
+                    );
+                }
+            })
         }
         let (Self::Cpu(gradient), Self::Cpu(output), Self::Cpu(scales)) = (self, output, scales);
         Ok(Self::Cpu(match (gradient, output, scales) {
@@ -2201,7 +2298,7 @@ impl Storage {
         other: &Self,
         operation: BinaryOp,
     ) -> Result<Self, TensorError> {
-        same_dtype!(self, other, (left, right) => contiguous_values(left, right, operation))
+        same_dtype!(self, other, (left, right) => contiguous_values(left, right, operation)?)
     }
 
     /// `torch.where`: `self` where true, else `other`; `strides` broadcast the condition,

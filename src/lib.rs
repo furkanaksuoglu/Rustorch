@@ -15,6 +15,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 mod autograd;
@@ -1013,16 +1014,27 @@ impl Tensor {
     /// The lower triangle of each matrix in the last two dimensions, and zeros above the
     /// `diagonal` (0 is the main one, 1 the one above it), like `torch.tril`.
     pub fn tril(&self, diagonal: isize) -> Result<Self, TensorError> {
-        self.triangle("tril", |above| above <= diagonal)
+        self.triangle("tril", |row, columns| {
+            0..row
+                .saturating_add(diagonal)
+                .saturating_add(1)
+                .clamp(0, columns)
+        })
     }
 
     /// The upper triangle, and zeros below the `diagonal`, like `torch.triu`.
     pub fn triu(&self, diagonal: isize) -> Result<Self, TensorError> {
-        self.triangle("triu", |above| above >= diagonal)
+        self.triangle("triu", |row, columns| {
+            row.saturating_add(diagonal).clamp(0, columns)..columns
+        })
     }
 
-    /// Keep the elements for which `keep` accepts how far they are above the main diagonal.
-    fn triangle(&self, name: &str, keep: impl Fn(isize) -> bool) -> Result<Self, TensorError> {
+    /// Keep the elements in the columns `keep(row, number of columns)` of each row.
+    fn triangle(
+        &self,
+        name: &str,
+        keep: impl Fn(isize, isize) -> Range<isize> + Copy + Sync,
+    ) -> Result<Self, TensorError> {
         self.validate()?;
         let [.., rows, columns] = self.shape[..] else {
             return Err(TensorError(format!(
@@ -1030,17 +1042,26 @@ impl Tensor {
             )));
         };
         // Without elements, the sizes of a matrix may be huge.
-        let (rows, columns) = if self.numel() == 0 {
-            (1, 1)
-        } else {
-            (rows, columns)
+        let (rows, columns) = match self.numel() {
+            0 => (1, 1),
+            _ => (rows, columns),
         };
-        let mut kept = reserve(rows * columns)?;
-        for row in 0..rows as isize {
-            kept.extend((0..columns as isize).map(|column| keep(column - row)));
+        let range = |row: usize| {
+            let Range { start, end } = keep((row % rows) as isize, columns as isize);
+            start as usize..end as usize
+        };
+        Self {
+            storage: self.dense()?.keep_columns(columns, range)?.into(),
+            offset: 0,
+            node: None,
+            shape: self.shape.clone(),
+            strides: layout(&self.shape)?.1,
         }
-        let mask = Self::from_vec(kept, vec![rows, columns])?;
-        Self::where_cond(&mask, self, &Self::zeros_dtype(vec![], self.dtype())?)
+        .recorded(&[self], |_| {
+            let ones = Self::from_vec(vec![true; rows * columns], vec![rows, columns])?;
+            let mask = ones.triangle(name, keep)?;
+            Ok(Rule::select(vec![Some(mask)], None))
+        })
     }
 
     /// Join tensors along the existing dimension `dim`, promoting them to one dtype.
@@ -1217,6 +1238,16 @@ impl Tensor {
                 // With both bounds given, PyTorch fills the result with NaN if either is NaN
                 // (a single NaN bound is ignored). A NaN tensor bound propagates everywhere.
                 return result.binary(&bound(Scalar::Float(f64::NAN))?, BinaryOp::ClampMin);
+            }
+            if let (Some(min), Some(max)) = (min, max) {
+                let (min, max) = (bound(min)?.dense()?, bound(max)?.dense()?);
+                return Ok(Self {
+                    storage: result.dense()?.clamp(&min, &max)?.into(),
+                    offset: 0,
+                    node: None,
+                    shape: self.shape.clone(),
+                    strides: layout(&self.shape)?.1,
+                });
             }
             if let Some(min) = min {
                 result = result.binary(&bound(min)?, BinaryOp::ClampMinScalar)?;

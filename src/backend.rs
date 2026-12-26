@@ -5,6 +5,8 @@ use crate::threads::{Slots, collect, collect_rows, for_rows, no_output, parts_of
 use crate::vecmath;
 use std::alloc::{Layout, alloc_zeroed};
 use std::fmt;
+use std::iter::repeat_n;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// A device on which Rustorch can allocate and execute tensors.
@@ -746,49 +748,67 @@ fn pairwise_sum<T: Arith>(values: &[T]) -> T {
     pairwise_sum_by(values, values, |x, _| x)
 }
 
-/// The product of `values`, of `SIDE_BY_SIDE` interleaved parts at the same time.
+/// The product of `values`, multiplied in the same order as in PyTorch on ARM: another order can
+/// overflow where PyTorch's does not, and the other way around.
 fn product<T: Arith>(values: &[T]) -> T {
-    let (blocks, rest) = values.as_chunks::<SIDE_BY_SIDE>();
-    let rest = rest.iter().fold(T::ONE, |all, &x| all.mul(x));
-    if blocks.is_empty() {
-        return rest;
+    /// Interleaved parts, in four groups that are joined first.
+    fn by_parts<T: Arith, const PARTS: usize>(values: &[T]) -> T {
+        let (blocks, rest) = values.as_chunks::<PARTS>();
+        let mut all = T::ONE;
+        if let [first, blocks @ ..] = blocks {
+            let mut parts = *first;
+            for block in blocks {
+                let pairs = parts.iter_mut().zip(block);
+                pairs.for_each(|(part, &x)| *part = part.mul(x));
+            }
+            let group = PARTS / 4;
+            for index in 0..group {
+                let [a, b, c, d] = [0, 1, 2, 3].map(|part| parts[part * group + index]);
+                all = all.mul(a.mul(b).mul(c.mul(d)));
+            }
+        }
+        rest.iter().fold(all, |all, &x| all.mul(x))
     }
-    let mut parts = [T::ONE; SIDE_BY_SIDE];
-    for block in blocks {
-        parts
-            .iter_mut()
-            .zip(block)
-            .for_each(|(part, &x)| *part = part.mul(x));
+    if size_of::<T>() == 4 {
+        by_parts::<T, 16>(values)
+    } else {
+        by_parts::<T, 8>(values)
     }
-    fold_halves(parts, T::mul).mul(rest)
+}
+
+/// How often to split a sum of `len` rows, `elements` in all, for the threads: only as deep as a
+/// sum that adds up to `unsplit` rows at once splits all of its branches.
+fn levels_of(elements: usize, len: usize, unsplit: usize) -> u32 {
+    let mut levels = parts_of(elements, REDUCED).ilog2().min(MOST_LEVELS);
+    while levels > 0 && len >> (levels - 1) <= unsplit {
+        levels -= 1;
+    }
+    levels
+}
+
+/// The part of `values` that the branch number `index` adds up after splitting `levels` times.
+fn branch<T>(mut values: &[T], levels: u32, index: usize) -> &[T] {
+    for level in (0..levels).rev() {
+        let (first, second) = values.split_at(values.len() / 2);
+        values = if index >> level & 1 == 0 {
+            first
+        } else {
+            second
+        };
+    }
+    values
 }
 
 /// `pairwise_sum` by several threads: each adds up some branches of the same tree, so that the
 /// result is the same.
 fn shared_sum<T: Arith>(values: &[T]) -> T {
-    let mut levels = parts_of(values.len(), REDUCED).ilog2().min(MOST_LEVELS);
-    // Only as deep as `pairwise_sum` splits all branches.
-    while levels > 0 && values.len() >> (levels - 1) <= LONGEST_SUM {
-        levels -= 1;
-    }
-    let branch = |index: usize| {
-        let mut values = values;
-        for level in (0..levels).rev() {
-            let (first, second) = values.split_at(values.len() / 2);
-            values = if index >> level & 1 == 0 {
-                first
-            } else {
-                second
-            };
-        }
-        pairwise_sum(values)
-    };
+    let levels = levels_of(values.len(), values.len(), LONGEST_SUM);
     let mut sums = [T::ZERO; 1 << MOST_LEVELS];
     let count = 1 << levels;
     for_rows((&mut sums[..count], 1), no_output(), 1, |first, sums, _| {
-        (first..)
-            .zip(sums)
-            .for_each(|(index, sum)| *sum = branch(index));
+        (first..).zip(sums).for_each(|(index, sum)| {
+            *sum = pairwise_sum(branch(values, levels, index));
+        });
     });
     let mut count = count;
     while count > 1 {
@@ -837,6 +857,11 @@ fn sum_in_halves<T: Arith>(left: &[T], right: &[T], sum: &impl Fn(&[T], &[T]) ->
     sum_in_halves(a, c, sum).add(sum_in_halves(b, d, sum))
 }
 
+/// The most rows that `sum_rows` adds without splitting them first.
+const MOST_ROWS: usize = 8;
+/// The same for rows of fewer than 16 elements with no gaps between them.
+const MOST_NARROW_ROWS: usize = 128;
+
 /// Add the rows of `input` that start at `offsets` to `sums`, which must be zeros, in the order
 /// of `pairwise_sum`.
 fn sum_rows<T: Arith>(input: &[T], offsets: &[usize], sums: &mut [T]) -> Result<(), TensorError> {
@@ -845,9 +870,38 @@ fn sum_rows<T: Arith>(input: &[T], offsets: &[usize], sums: &mut [T]) -> Result<
             *sum = sum.add(value);
         }
     };
-    if offsets.len() <= 8 {
-        for &offset in offsets {
-            add(sums, &input[offset..offset + sums.len()]);
+    /// Add `ROWS` rows at once, which reads and writes `sums` only once.
+    fn add_all<T: Arith, const ROWS: usize>(input: &[T], offsets: &[usize], sums: &mut [T]) {
+        let len = sums.len();
+        let rows: [&[T]; ROWS] = std::array::from_fn(|row| &input[offsets[row]..][..len]);
+        for (index, sum) in sums.iter_mut().enumerate() {
+            *sum = rows.iter().fold(*sum, |sum, row| sum.add(row[index]));
+        }
+    }
+    let (len, rows) = (sums.len(), offsets.len());
+    // The rows do not overlap, so this means that there are no gaps between them.
+    let is_table = |offsets: &[usize]| offsets[rows - 1] - offsets[0] == (rows - 1) * len;
+    if rows > MOST_ROWS && rows <= MOST_NARROW_ROWS && len < 16 && is_table(offsets) {
+        // Eight interleaved parts, because such short rows make no use of vector instructions.
+        let mut parts = [T::ZERO; 8 * 16];
+        let parts = &mut parts[..8 * len];
+        let blocks = input[offsets[0]..][..rows * len].chunks_exact(8 * len);
+        let rest = blocks.remainder();
+        blocks.for_each(|block| add(parts, block));
+        for row in parts.chunks_exact(len).chain(rest.chunks_exact(len)) {
+            add(sums, row);
+        }
+    } else if rows <= MOST_ROWS {
+        match offsets.len() {
+            8 => add_all::<T, 8>(input, offsets, sums),
+            7 => add_all::<T, 7>(input, offsets, sums),
+            6 => add_all::<T, 6>(input, offsets, sums),
+            5 => add_all::<T, 5>(input, offsets, sums),
+            _ => {
+                for &offset in offsets {
+                    add(sums, &input[offset..offset + sums.len()]);
+                }
+            }
         }
     } else {
         let (first, second) = offsets.split_at(offsets.len() / 2);
@@ -896,10 +950,14 @@ fn gather_reduce<T: Arith>(
     // The offsets increase from 0, so this means that they have no gaps.
     let dense = offsets[offsets.len() - 1] + 1 == offsets.len();
     // Short rows are slower than gathering the elements of each output, except for sums.
-    let sums = matches!(operation, ReduceOp::Sum | ReduceOp::Mean);
-    if (width >= 8 || width > 1 && sums) && !dense {
-        // The threads share the blocks, or groups of columns of a single one.
-        let row = if width == bases.len() { 16 } else { width };
+    // Products must not be gathered, because that would change their order.
+    let sums = !matches!(operation, ReduceOp::Amax | ReduceOp::Amin);
+    if (width >= 8 || width > 1 && sums || matches!(operation, ReduceOp::Prod)) && !dense {
+        if width == bases.len() {
+            reduce_block(input, operation, offsets, &mut output)?;
+            return Ok(output);
+        }
+        let row = width;
         for_rows(
             (&mut output, row),
             no_output(),
@@ -950,12 +1008,101 @@ fn reduce_short<T: Arith>(
         ReduceOp::Sum => rows.for_each(|(output, row)| *output = sum(row)),
         ReduceOp::Mean => rows.for_each(|(output, row)| *output = sum(row).div_len(len)),
         ReduceOp::Prod => rows.for_each(|(output, row)| *output = product(row)),
+        ReduceOp::Amax if len > 4 => {
+            rows.for_each(|(output, row)| *output = extremum(row, true));
+        }
+        ReduceOp::Amin if len > 4 => {
+            rows.for_each(|(output, row)| *output = extremum(row, false));
+        }
         ReduceOp::Amax => rows.for_each(|(output, row)| {
             *output = row[1..].iter().fold(row[0], |best, &x| best.maximum(x));
         }),
         ReduceOp::Amin => rows.for_each(|(output, row)| {
             *output = row[1..].iter().fold(row[0], |best, &x| best.minimum(x));
         }),
+    }
+}
+
+/// `reduce_rows` by several threads, with the same result.
+fn reduce_block<T: Arith>(
+    input: &[T],
+    operation: ReduceOp,
+    offsets: &[usize],
+    output: &mut [T],
+) -> Result<(), TensorError> {
+    let width = output.len();
+    let failure = Mutex::new(None);
+    let keep = |result: Result<(), TensorError>| {
+        if let Err(error) = result {
+            *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        }
+    };
+    // Many rows: each thread reduces some of them. The order matters for a product.
+    let levels = match operation {
+        ReduceOp::Prod => 0,
+        _ => levels_of(
+            width.saturating_mul(offsets.len()),
+            offsets.len(),
+            MOST_NARROW_ROWS,
+        ),
+    };
+    if levels == 0 {
+        // The threads share groups of columns.
+        let grain = (REDUCED / offsets.len()).max(1);
+        for_rows((output, 16), no_output(), grain, |first, output, _| {
+            keep(reduce_rows(
+                &input[first * 16..],
+                operation,
+                offsets,
+                output,
+            ));
+        });
+    } else {
+        let each = match operation {
+            ReduceOp::Mean => ReduceOp::Sum,
+            _ => operation,
+        };
+        let mut parts = reserve_zeroed(width << levels)?;
+        for_rows((&mut parts, width), no_output(), 1, |first, parts, _| {
+            for (index, part) in (first..).zip(parts.chunks_exact_mut(width)) {
+                keep(reduce_rows(
+                    input,
+                    each,
+                    branch(offsets, levels, index),
+                    part,
+                ));
+            }
+        });
+        let mut count = 1 << levels;
+        while count > 1 {
+            count /= 2;
+            for index in 0..count {
+                let (before, pair) = parts.split_at_mut(2 * index * width);
+                let (first, second) = pair.split_at(width);
+                let pairs = first.iter().zip(second);
+                let joined = pairs.map(|(&x, &y)| match each {
+                    ReduceOp::Amax => x.maximum(y),
+                    ReduceOp::Amin => x.minimum(y),
+                    _ => x.add(y),
+                });
+                if index == 0 {
+                    let joined: Vec<T> = joined.collect();
+                    parts[..width].copy_from_slice(&joined);
+                } else {
+                    let to = &mut before[index * width..][..width];
+                    to.iter_mut().zip(joined).for_each(|(to, x)| *to = x);
+                }
+            }
+        }
+        output.copy_from_slice(&parts[..width]);
+        if let ReduceOp::Mean = operation {
+            let count = offsets.len();
+            output.iter_mut().for_each(|sum| *sum = sum.div_len(count));
+        }
+    }
+    match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -975,7 +1122,16 @@ fn reduce_rows<T: Arith>(
     ) -> Result<(), TensorError> {
         let len = output.len();
         output.copy_from_slice(&input[offsets[0]..offsets[0] + len]);
-        for &offset in &offsets[1..] {
+        // Four rows at once, which reads and writes `output` less often.
+        let (fours, rest) = offsets[1..].as_chunks::<4>();
+        for offsets in fours {
+            let [a, b, c, d] = offsets.map(|offset| &input[offset..offset + len]);
+            let rows = a.iter().zip(b).zip(c.iter().zip(d));
+            for (best, ((&a, &b), (&c, &d))) in output.iter_mut().zip(rows) {
+                *best = join(join(join(join(*best, a), b), c), d);
+            }
+        }
+        for &offset in rest {
             let row = output.iter_mut().zip(&input[offset..offset + len]);
             row.for_each(|(best, &x)| *best = join(*best, x));
         }
@@ -1553,54 +1709,51 @@ fn gather_flipped<T: Element>(
     strides: &[usize],
     (rows, columns, right): (usize, usize, usize),
 ) -> Result<Vec<T>, TensorError> {
-    let matrix = rows * columns;
     let mut output = reserve_zeroed(shape.iter().product())?;
-    // The threads share the matrices, or the rows of a single one.
-    let unit = if output.len() == matrix {
-        TILE * columns
+    // The threads share the rows of all matrices, in whole tiles if there are enough of them.
+    let unit = if output.len() / columns < 8 * TILE {
+        1
     } else {
-        matrix
+        TILE
     };
-    for_rows(
-        (&mut output, unit),
-        no_output(),
-        CHEAP,
-        |first, output, _| {
-            let first = first * unit;
-            for (index, output) in output.chunks_mut(matrix).enumerate() {
-                // Where the matrix begins, from the last of the outer dimensions to the first.
-                let mut rest = first / matrix + index;
-                let mut start = first % matrix / columns;
-                for (size, stride) in shape.iter().zip(strides).rev().skip(2) {
-                    start += rest % size * stride;
-                    rest /= size;
-                }
-                for (tile, output) in output.chunks_mut(TILE * columns).enumerate() {
-                    let input = &input[start + tile * TILE..];
-                    let whole = if output.len() == TILE * columns {
-                        columns - columns % TILE
-                    } else {
-                        0
-                    };
-                    for column in (0..whole).step_by(TILE) {
-                        let mut square = [[input[0]; TILE]; TILE];
-                        for (index, line) in square.iter_mut().enumerate() {
-                            line.copy_from_slice(&input[(column + index) * right..][..TILE]);
-                        }
-                        for (row, output) in output.chunks_exact_mut(columns).enumerate() {
-                            let output = output[column..column + TILE].iter_mut();
-                            output.zip(&square).for_each(|(to, line)| *to = line[row]);
-                        }
+    let size = (&mut output[..], unit * columns);
+    for_rows(size, no_output(), CHEAP, |first, mut output, _| {
+        let mut position = first * unit;
+        while !output.is_empty() {
+            // The rows up to the end of a matrix.
+            let (mut matrix, mut start) = (position / rows, position % rows);
+            let len = ((rows - start) * columns).min(output.len());
+            let (part, others) = std::mem::take(&mut output).split_at_mut(len);
+            (output, position) = (others, position + len / columns);
+            // Where they begin, from the last of the outer dimensions to the first.
+            for (size, stride) in shape.iter().zip(strides).rev().skip(2) {
+                start += matrix % size * stride;
+                matrix /= size;
+            }
+            for (tile, output) in part.chunks_mut(TILE * columns).enumerate() {
+                let input = &input[start + tile * TILE..];
+                let whole = match output.len() == TILE * columns {
+                    true => columns - columns % TILE,
+                    false => 0,
+                };
+                for column in (0..whole).step_by(TILE) {
+                    let mut square = [[input[0]; TILE]; TILE];
+                    for (index, line) in square.iter_mut().enumerate() {
+                        line.copy_from_slice(&input[(column + index) * right..][..TILE]);
                     }
                     for (row, output) in output.chunks_exact_mut(columns).enumerate() {
-                        for (column, to) in output.iter_mut().enumerate().skip(whole) {
-                            *to = input[row + column * right];
-                        }
+                        let output = output[column..column + TILE].iter_mut();
+                        output.zip(&square).for_each(|(to, line)| *to = line[row]);
+                    }
+                }
+                for (row, output) in output.chunks_exact_mut(columns).enumerate() {
+                    for (column, to) in output.iter_mut().enumerate().skip(whole) {
+                        *to = input[row + column * right];
                     }
                 }
             }
-        },
-    );
+        }
+    });
     Ok(output)
 }
 
@@ -2213,6 +2366,9 @@ impl Storage {
             if input.is_empty() {
                 return Ok(Vec::new());
             }
+            if inner > 1 && len * inner < 64 {
+                return in_small_blocks(input, len, inner, log);
+            }
             if inner > 1 {
                 return along_rows(input, len, inner, log);
             }
@@ -2238,6 +2394,40 @@ impl Storage {
                     }
                 },
             );
+            Ok(output)
+        }
+        /// The same for groups whose elements are `inner` apart, one group after the other.
+        fn in_small_blocks<T: Arith>(
+            input: &[T],
+            len: usize,
+            inner: usize,
+            log: bool,
+        ) -> Result<Vec<T>, TensorError> {
+            let block = len * inner;
+            let mut output = reserve_zeroed(input.len())?;
+            let size = (&mut output[..], block);
+            for_rows(size, no_output(), COSTLY, |first, output, _| {
+                let blocks = input[first * block..].chunks_exact(block);
+                for (output, input) in output.chunks_exact_mut(block).zip(blocks) {
+                    for start in 0..inner {
+                        let group = || input[start..].iter().step_by(inner);
+                        let max = group().fold(input[start], |max, &x| max.maximum(x));
+                        let mut sum = T::ZERO;
+                        for (y, &x) in output[start..].iter_mut().step_by(inner).zip(group()) {
+                            *y = x.sub(max).exp();
+                            sum = sum.add(*y);
+                        }
+                        let log_sum = if log { sum.ln() } else { sum };
+                        for (y, &x) in output[start..].iter_mut().step_by(inner).zip(group()) {
+                            *y = if log {
+                                x.sub(max).sub(log_sum)
+                            } else {
+                                y.div(sum)
+                            };
+                        }
+                    }
+                }
+            });
             Ok(output)
         }
         /// The same for groups whose elements are `inner` apart. It reads whole rows of `inner`
@@ -2666,6 +2856,43 @@ impl Storage {
             ));
         }
         same_dtype!(self, other, (left, right) => matmul_values(left, right, sizes, starts)?)
+    }
+
+    /// Rows of `columns` elements that are 0 outside of the range `keep(row)`.
+    pub fn keep_columns(
+        &self,
+        columns: usize,
+        keep: impl Fn(usize) -> Range<usize> + Sync,
+    ) -> Result<Self, TensorError> {
+        fn copy<T: Arith>(
+            input: &[T],
+            columns: usize,
+            keep: impl Fn(usize) -> Range<usize> + Sync,
+        ) -> Result<Vec<T>, TensorError> {
+            let size = (input.len(), columns);
+            collect_rows(size, no_output(), CHEAP, |first, output, _| {
+                let rows = input[first * columns..].chunks_exact(columns);
+                for (row, input) in (first..).zip(rows).take(output.len() / columns) {
+                    let Range { start, end } = keep(row);
+                    output.extend(repeat_n(T::ZERO, start));
+                    output.extend(input[start..end].iter().copied());
+                    output.extend(repeat_n(T::ZERO, columns - end));
+                }
+            })
+        }
+        Ok(keep_dtype!(self, input => copy(input, columns, keep)?))
+    }
+
+    /// `clamp` between two numbers, storages of one element with the dtype of `self`.
+    pub fn clamp(&self, min: &Self, max: &Self) -> Result<Self, TensorError> {
+        fn each<T: Arith>(input: &[T], [min, max]: [&Storage; 2]) -> Result<Vec<T>, TensorError> {
+            let bounds = (min.cpu_values::<T>(), max.cpu_values::<T>());
+            let (Some(&[min]), Some(&[max])) = bounds else {
+                return Err(TensorError("internal error: wrong bounds for clamp".into()));
+            };
+            convert(input, CHEAP, move |x| at_most(at_least(x, min), max))
+        }
+        Ok(keep_dtype!(self, input => each(input, [min, max])?))
     }
 
     pub fn binary_contiguous(

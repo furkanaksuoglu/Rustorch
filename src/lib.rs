@@ -755,8 +755,6 @@ impl Tensor {
         }
     }
 
-    /// Overwrite every element, visibly to all tensors that share the storage.
-    /// `result` must be a new tensor of the same shape and dtype.
     /// Change every element for a step of an optimizer, in place if possible.
     fn change(&self, first: &Self, second: &Self, change: Change) -> Result<(), TensorError> {
         let (first, second) = (first.dense()?, second.dense()?);
@@ -772,6 +770,8 @@ impl Tensor {
         self.assign(&IndexTarget::View(self.alias()), &result)
     }
 
+    /// Overwrite every element, visibly to all tensors that share the storage.
+    /// `result` must be a new tensor of the same shape and dtype.
     fn overwrite(&self, result: Self) -> Result<(), TensorError> {
         if self.is_contiguous() && self.numel() == self.storage.len() {
             let data = result.dense()?;

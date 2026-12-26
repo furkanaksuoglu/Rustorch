@@ -49,6 +49,8 @@ def results(dtype):
         optimizer.step()
         optimizer.step()
     collected += [numbers(parameter) for parameter in (x, y, images)]
+    special = rustorch.Tensor([1.0] * 5 + [-float("nan")] + [1.0] * 199_994, [200_000], dtype=dtype)
+    collected += [numbers(special.amax()), numbers(special.amin()), numbers(special.reshape(100, 2000).amax(0))]
     rows = rustorch.cat([rustorch.arange(300), rustorch.arange(300)])
     collected += [numbers(x[rows]), numbers(x.transpose(0, 1)[rows])]
     integers = rustorch.arange(210_000).reshape(300, 700)

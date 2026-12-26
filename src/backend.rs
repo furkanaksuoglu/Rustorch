@@ -708,8 +708,8 @@ const SIDE_BY_SIDE: usize = 32;
 /// The largest or smallest of `values`, which must not be empty.
 fn extremum<T: Arith>(values: &[T], largest: bool) -> T {
     match T::vector_extremum(values, largest) {
-        // The sign of zero needs the exact method.
-        Some(result) if result != T::ZERO => result,
+        // The sign of zero and NaN, which has many forms, need the exact method.
+        Some(result) if result != T::ZERO && !is_nan(&result) => result,
         _ if largest => best_of(values, |x, best| x > best, T::maximum),
         _ => best_of(values, |x, best| x < best, T::minimum),
     }
@@ -882,9 +882,11 @@ fn gather_reduce<T: Arith>(
         .count();
     // The offsets increase from 0, so this means that they have no gaps.
     let dense = offsets[offsets.len() - 1] + 1 == offsets.len();
-    if width > 1 && !dense {
-        // The threads share the blocks, or the columns of a single one.
-        let row = if width == bases.len() { 1 } else { width };
+    // Short rows are slower than gathering the elements of each output, except for sums.
+    let sums = matches!(operation, ReduceOp::Sum | ReduceOp::Mean);
+    if (width >= 8 || width > 1 && sums) && !dense {
+        // The threads share the blocks, or groups of columns of a single one.
+        let row = if width == bases.len() { 16 } else { width };
         for_rows(
             (&mut output, row),
             no_output(),

@@ -71,12 +71,20 @@ def test_extremes_of_short_rows(name, columns):
     compare(lambda lib: getattr(make(lib, data, (20, columns), "float32", False), name)(1))
 
 
-@pytest.mark.skipif(platform.machine() != "arm64", reason="PyTorch multiplies in another order on other CPUs")
 @pytest.mark.parametrize("dtype", FLOATS)
 def test_products_overflow_where_pytorch_does(dtype):
+    """The order of the products decides this. Rustorch uses PyTorch's order on ARM everywhere."""
     big = 1e20 if dtype == "float32" else 1e200
-    data = [big] * 32 + [1 / big] * 32
-    compare(lambda lib: make(lib, data, (64,), dtype, False).prod())
-    compare(lambda lib: make(lib, [x for x in data for _ in range(2)], (64, 2), dtype, False).prod(0))
-    compare(lambda lib: make(lib, [x for x in data for _ in range(8)], (64, 8), dtype, False).prod(0))
-    compare(lambda lib: make(lib, [big, big] + [1.0] * 61 + [0.0], (64,), dtype, False).prod())
+    column = [big] * 32 + [1 / big] * 32
+    products = [
+        lambda lib: make(lib, column, (64,), dtype, False).prod().reshape(-1),
+        lambda lib: make(lib, [x for x in column for _ in range(2)], (64, 2), dtype, False).prod(0),
+        lambda lib: make(lib, [x for x in column for _ in range(8)], (64, 8), dtype, False).prod(0),
+        lambda lib: make(lib, [big] * 32 + [1.0] * 31 + [0.0], (64,), dtype, False).prod().reshape(-1),
+    ]
+    # PyTorch multiplies in another order on other CPUs.
+    libraries = [rustorch, torch] if platform.machine() == "arm64" else [rustorch]
+    for lib in libraries:
+        *overflows, last = [product(lib).tolist() for product in products]
+        assert all(x == INF for result in overflows for x in result)
+        assert last[0] != last[0]  # inf * 0 is NaN.

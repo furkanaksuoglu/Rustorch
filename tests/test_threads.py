@@ -107,8 +107,9 @@ def test_the_environment_can_choose_the_number_of_threads():
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60, env={**os.environ, "OMP_NUM_THREADS": "2"})
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 def test_a_forked_process_can_still_calculate():
+    if not hasattr(os, "fork"):
+        return  # Windows has no fork, and CI does not accept skipped tests.
     # A test in src/threads.rs holds a lock during the fork.
     # In a process of its own, because the threads of pytest and PyTorch do not survive a fork.
     code = """

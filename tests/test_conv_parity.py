@@ -36,6 +36,10 @@ def test_conv2d(request, name, dtype, result):
         return {"input": x, "weight": weight, "bias": bias}[result].grad
 
     limit = {key: (4 if result == "value" else 40) * value for key, value in limits(dtype).items()}
+    if result != "value":
+        # Numbers in the thousands can add up to almost 0. Both libraries then have the rounding
+        # error of the large numbers, and PyTorch's depends on the CPU.
+        limit["atol"] *= 5
     inputs = {"shape": shape, "weight": filters, "stride": stride, "padding": padding, "dtype": dtype}
     check(request, f"conv2d.{name}.{result}", inputs, lambda: run(torch), lambda: run(rustorch), **limit)
 

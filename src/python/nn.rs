@@ -1083,13 +1083,14 @@ pub(super) fn py_conv2d(
     stride: Option<&Bound<'_, PyAny>>,
     padding: Option<&Bound<'_, PyAny>>,
     dilation: Option<&Bound<'_, PyAny>>,
-    groups: usize,
+    groups: isize,
 ) -> PyResult<Tensor> {
     let options = ConvOptions {
         stride: size_pair("stride", stride, 1)?,
         padding: conv_padding(padding)?,
         dilation: size_pair("dilation", dilation, 1)?,
-        groups,
+        // Negative ones become 0, which is an error.
+        groups: usize::try_from(groups).unwrap_or(0),
     };
     Ok(crate::conv2d_with(
         &input,
@@ -1097,6 +1098,46 @@ pub(super) fn py_conv2d(
         bias.as_deref(),
         options,
     )?)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)] // PyTorch's arguments.
+pub(super) fn _conv_transpose2d(
+    input: PyRef<'_, Tensor>,
+    weight: PyRef<'_, Tensor>,
+    bias: Option<PyRef<'_, Tensor>>,
+    stride: &Bound<'_, PyAny>,
+    padding: &Bound<'_, PyAny>,
+    output_padding: &Bound<'_, PyAny>,
+    groups: isize,
+    dilation: &Bound<'_, PyAny>,
+) -> PyResult<Tensor> {
+    let options = crate::ConvTransposeOptions {
+        stride: size_pair("stride", Some(stride), 1)?,
+        padding: size_pair("padding", Some(padding), 0)?,
+        output_padding: size_pair("output_padding", Some(output_padding), 0)?,
+        dilation: size_pair("dilation", Some(dilation), 1)?,
+        // Negative ones become 0, which is an error.
+        groups: usize::try_from(groups).unwrap_or(0),
+    };
+    crate::conv_transpose2d(&input, &weight, bias.as_deref(), options)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
+
+#[pyfunction]
+pub(super) fn _interpolate2d(
+    input: PyRef<'_, Tensor>,
+    output: [usize; 2],
+    scale: [Option<f64>; 2],
+    mode: &str,
+    align_corners: bool,
+) -> PyResult<Tensor> {
+    let mode = match mode {
+        "nearest" => crate::Interpolation::Nearest,
+        "nearest-exact" => crate::Interpolation::NearestExact,
+        _ => crate::Interpolation::Linear { align_corners },
+    };
+    Ok(crate::interpolate2d(&input, output, scale, mode)?)
 }
 
 #[pyfunction]

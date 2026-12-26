@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Faster ConvTranspose and Upsample
+
+- `ConvTranspose1d`, `ConvTranspose2d` and `Upsample` are computed in Rust now. A training step of the layer is 1.6 to 17 times as fast as before on a Mac with 4 threads. New in Rust: `conv_transpose2d` with `ConvTransposeOptions`, and `interpolate2d`.
+- `interpolate` now ignores a scale factor in the cases in which PyTorch does: linear modes for an axis that keeps its size, and `nearest` for small images of the same or twice the size.
+- Different from PyTorch: the gradient of `nearest` always belongs to the pixels that were chosen. PyTorch's does not for some factors such as 1.16. `nearest-exact` may choose the other pixel when two are equally close.
+
 ## Unreleased — The everyday names of PyTorch
 
 - Many programs written for PyTorch now run after changing only the imports. The [README](README.md#what-works-and-what-is-missing) lists what works and what is missing.

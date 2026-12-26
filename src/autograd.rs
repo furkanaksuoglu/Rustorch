@@ -4,7 +4,7 @@
 //! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
-use crate::backend::{Regions, Storage, UnaryOp, Windows};
+use crate::backend::{Regions, Resizing, Storage, UnaryOp, Windows};
 use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -85,6 +85,10 @@ pub(crate) enum Rule {
     Slice(usize, Vec<usize>),
     /// Cutting images into patches for `conv2d`.
     Windows(Windows),
+    /// Adding up patches to images for `conv_transpose2d`.
+    Patches(Windows),
+    /// `interpolate2d`.
+    Resize(Resizing),
     /// Average pooling.
     Averages(Regions),
     /// `input[index] = value`: the elements that come from the value.
@@ -614,6 +618,18 @@ impl Node {
                 let input = &self.inputs[0];
                 let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
                 result.storage = gradient.dense()?.add_windows(windows)?.into();
+                vec![Some(result)]
+            }
+            Rule::Patches(windows) => {
+                let input = &self.inputs[0];
+                let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                result.storage = gradient.dense()?.take_windows(windows)?.into();
+                vec![Some(result)]
+            }
+            Rule::Resize(resizing) => {
+                let input = &self.inputs[0];
+                let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                result.storage = gradient.dense()?.resize_gradient(resizing)?.into();
                 vec![Some(result)]
             }
             Rule::Averages(regions) => {

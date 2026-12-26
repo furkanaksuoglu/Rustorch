@@ -1649,6 +1649,23 @@ pub(crate) struct Regions {
     pub columns: Vec<Region>,
 }
 
+/// One row or column of a resized image: `1 - share` of the row or column `low` of the image, and
+/// `share` of `high`.
+pub(crate) struct Mix {
+    pub low: usize,
+    pub high: usize,
+    pub share: f64,
+}
+
+/// How the pixels of a resized image come from an image of the size `image`.
+pub(crate) struct Resizing {
+    pub image: [usize; 2],
+    pub rows: Vec<Mix>,
+    pub columns: Vec<Mix>,
+    /// Whether rows and columns are mixed; otherwise only `low` counts.
+    pub mixed: [bool; 2],
+}
+
 impl Windows {
     /// The same positions on `batch` images.
     fn images(&self, batch: usize) -> Self {
@@ -1703,6 +1720,26 @@ impl Windows {
             }
         }
     }
+}
+
+/// `value` in the dtype of a tensor.
+fn rounded<T: Arith>(value: f64) -> T {
+    T::ZERO.precisely(|_| value)
+}
+
+/// `low`, `high` and their shares, in the dtype of the images.
+fn shares<T: Arith>(mixes: &[Mix]) -> Result<Vec<(usize, usize, T, T)>, TensorError> {
+    let convert = |mix: &Mix| {
+        (
+            mix.low,
+            mix.high,
+            rounded(1.0 - mix.share),
+            rounded(mix.share),
+        )
+    };
+    let mut shares = reserve(mixes.len())?;
+    shares.extend(mixes.iter().map(convert));
+    Ok(shares)
 }
 
 /// Map a storage to a new storage of the same dtype with a generic kernel.
@@ -2525,6 +2562,105 @@ impl Storage {
             });
             images
         }))
+    }
+
+    /// Images whose size changes as `resizing` says.
+    pub fn resize(&self, resizing: &Resizing) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(input: &[T], resizing: &Resizing) -> Result<Vec<T>, TensorError> {
+            let Resizing {
+                image: [height, width],
+                rows,
+                columns,
+                mixed,
+            } = resizing;
+            let len = input.len() / (height * width) * rows.len() * columns.len();
+            let mut output = reserve_zeroed(len)?;
+            let columns = shares::<T>(columns)?;
+            for_rows(
+                (&mut output, columns.len()),
+                no_output(),
+                CHEAP,
+                |first, output, _| {
+                    let mut buffer = vec![T::ZERO; if mixed[0] { *width } else { 0 }];
+                    for (index, output) in (first..).zip(output.chunks_exact_mut(columns.len())) {
+                        let (image, row) = (index / rows.len(), &rows[index % rows.len()]);
+                        let pixels =
+                            |row: usize| &input[(image * height + row) * width..][..*width];
+                        let mut line = pixels(row.low);
+                        if mixed[0] {
+                            let (a, b) = (rounded(1.0 - row.share), rounded(row.share));
+                            let pairs = line.iter().zip(pixels(row.high));
+                            let mixes = buffer.iter_mut().zip(pairs);
+                            mixes.for_each(|(to, (&low, &high))| *to = low.mul(a).add(high.mul(b)));
+                            line = &buffer;
+                        }
+                        let output = output.iter_mut().zip(&columns);
+                        if mixed[1] {
+                            output.for_each(|(to, &(low, high, a, b))| {
+                                *to = line[low].mul(a).add(line[high].mul(b));
+                            });
+                        } else {
+                            output.for_each(|(to, &(low, ..))| *to = line[low]);
+                        }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        Ok(keep_dtype!(self, input => compute(input, resizing)?))
+    }
+
+    /// The gradient of `resize`: each pixel gets its shares of the gradients of the results.
+    pub fn resize_gradient(&self, resizing: &Resizing) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(input: &[T], resizing: &Resizing) -> Result<Vec<T>, TensorError> {
+            let Resizing {
+                image: [height, width],
+                rows,
+                columns,
+                mixed,
+            } = resizing;
+            let result = rows.len() * columns.len();
+            let mut output = reserve_zeroed(input.len() / result * height * width)?;
+            let columns = shares::<T>(columns)?;
+            let grain = (CHEAP.saturating_mul(height * width) / result).max(1);
+            for_rows(
+                (&mut output, height * width),
+                no_output(),
+                grain,
+                |first, output: &mut [T], _| {
+                    let mut line = vec![T::ZERO; *width];
+                    let images = input[first * result..].chunks_exact(result);
+                    for (output, input) in output.chunks_exact_mut(height * width).zip(images) {
+                        for (row, input) in rows.iter().zip(input.chunks_exact(columns.len())) {
+                            line.fill(T::ZERO);
+                            let input = input.iter().zip(&columns);
+                            if mixed[1] {
+                                input.for_each(|(&value, &(low, high, a, b))| {
+                                    line[low] = line[low].add(value.mul(a));
+                                    line[high] = line[high].add(value.mul(b));
+                                });
+                            } else {
+                                input.for_each(|(&value, &(low, ..))| {
+                                    line[low] = line[low].add(value)
+                                });
+                            }
+                            let mut add = |row: usize, share: T| {
+                                let pixels = output[row * width..][..*width].iter_mut().zip(&line);
+                                pixels.for_each(|(to, &value)| *to = to.add(value.mul(share)));
+                            };
+                            if mixed[0] {
+                                add(row.low, rounded(1.0 - row.share));
+                                add(row.high, rounded(row.share));
+                            } else {
+                                add(row.low, T::ONE);
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        Ok(keep_dtype!(self, input => compute(input, resizing)?))
     }
 
     /// Add each of `values` to the element at its offset, which may repeat.

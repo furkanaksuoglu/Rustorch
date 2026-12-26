@@ -128,7 +128,7 @@ def test_overlapping_writes(request, name):
         try:
             return OVERLAPS[name](source)
         except Exception:
-            assert source.data == cube(rustorch).data, "a failed write must change nothing"
+            assert source._values == cube(rustorch)._values, "a failed write must change nothing"
             raise
 
     compare(request, f"overlap.{name}", {"case": name}, lambda: OVERLAPS[name](cube(torch)), candidate)
@@ -137,7 +137,7 @@ def test_overlapping_writes(request, name):
 def test_overlaps_that_torch_does_not_detect_read_before_writing():
     x = rustorch.Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
     x -= x[:, :1]
-    assert x.data == [0.0, 1.0, 2.0, 0.0, 1.0, 2.0]  # PyTorch: [0, 2, 3, 0, 5, 6]
+    assert x._values == [0.0, 1.0, 2.0, 0.0, 1.0, 2.0]  # PyTorch: [0, 2, 3, 0, 5, 6]
 
 
 @pytest.mark.parametrize("name", ["step", "transpose"])
@@ -153,4 +153,4 @@ def test_is_contiguous(name):
 
 def test_views_outlive_their_source():
     row = cube(rustorch)[1]
-    assert row.data == [float(v) for v in range(12, 24)]
+    assert row._values == [float(v) for v in range(12, 24)]

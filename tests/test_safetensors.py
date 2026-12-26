@@ -37,7 +37,7 @@ def tensors():
 
 
 def describe(loaded):
-    return {name: (repr(tensor.data), tensor.shape, tensor.dtype) for name, tensor in loaded.items()}
+    return {name: (repr(tensor._values), tensor.shape, tensor.dtype) for name, tensor in loaded.items()}
 
 
 def file(header, data=b""):
@@ -88,7 +88,7 @@ def test_views_parameters_and_many_elements(tmp_path):
 def test_special_values(tmp_path):
     data = [math.nan, math.inf, -math.inf, 5e-324, 1.7976931348623157e308]
     save_file({"x": rustorch.Tensor(data, [5], dtype="float64")}, tmp_path / "x")
-    assert repr(load_file(tmp_path / "x")["x"].data) == repr(data)
+    assert repr(load_file(tmp_path / "x")["x"]._values) == repr(data)
 
 
 def test_other_valid_headers(tmp_path):

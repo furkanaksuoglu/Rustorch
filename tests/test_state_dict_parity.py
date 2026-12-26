@@ -158,6 +158,8 @@ def test_deepcopy_of_tensors():
         assert copied[0] is copied[2] and copied[1].tolist() == [[1, 3], [2, 4]]
         x[0, 0] = 9
         assert copied[0].tolist() == [[1, 2], [3, 4]]
-    for tensor in (make(rustorch, [1.0], (1,)), rustorch.nn.Parameter(plain(rustorch, [1.0], (1,)), False)):
-        with pytest.raises(TypeError, match="requires grad"):
-            copy.deepcopy(tensor)
+        for tensor in (make(lib, [1.0], (1,)), lib.nn.Parameter(plain(lib, [1.0], (1,)), False)):
+            copied = copy.deepcopy(tensor)
+            assert type(copied) is type(tensor) and copied.requires_grad == tensor.requires_grad and copied.is_leaf
+        with pytest.raises(RuntimeError, match="created explicitly by the user"):
+            copy.deepcopy(make(lib, [1.0], (1,)) * 2)

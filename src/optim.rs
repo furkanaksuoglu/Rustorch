@@ -1,6 +1,6 @@
 //! Optimizers, which update parameters from the gradients that `backward` collected.
 
-use crate::{Change, Tensor, TensorError, no_grad};
+use crate::{Change, Scalar, Tensor, TensorError, no_grad};
 
 /// What all optimizers can do.
 pub trait Optimizer {
@@ -12,6 +12,21 @@ pub trait Optimizer {
     /// Update every parameter that has a gradient, in place. What the optimizer remembers
     /// belongs to a position in `parameters`, so pass the same ones in the same order.
     fn step(&mut self, parameters: &[&Tensor]) -> Result<(), TensorError>;
+
+    /// What the optimizer remembers for each parameter, with PyTorch's names. Empty before the
+    /// first step.
+    fn state(&self) -> Result<Vec<NamedTensors>, TensorError>;
+
+    /// Continue from a result of `state`.
+    fn set_state(&mut self, state: Vec<NamedTensors>) -> Result<(), TensorError>;
+}
+
+/// The state of one parameter; empty if it never had a gradient.
+pub type NamedTensors = Vec<(String, Tensor)>;
+
+/// A copy that later steps do not change.
+fn named(name: &str, tensor: &Tensor) -> Result<(String, Tensor), TensorError> {
+    Ok((name.into(), tensor.snapshot()?))
 }
 
 /// Run `update` on every parameter and its state, which starts empty in the first step.
@@ -126,6 +141,26 @@ impl Optimizer for Sgd {
         update_all(parameters, &mut self.momenta, |parameter, momentum| {
             sgd_update(&options, parameter, momentum)
         })
+    }
+
+    fn state(&self) -> Result<Vec<NamedTensors>, TensorError> {
+        let state = |momentum: &Option<Tensor>| {
+            let momentum = momentum.iter();
+            momentum
+                .map(|value| named("momentum_buffer", value))
+                .collect()
+        };
+        self.momenta.iter().map(state).collect()
+    }
+
+    fn set_state(&mut self, state: Vec<NamedTensors>) -> Result<(), TensorError> {
+        let momentum = |tensors: NamedTensors| {
+            let mut tensors = tensors.into_iter();
+            let found = tensors.find(|(name, _)| name == "momentum_buffer");
+            found.map(|(_, tensor)| tensor.snapshot()).transpose()
+        };
+        self.momenta = state.into_iter().map(momentum).collect::<Result<_, _>>()?;
+        Ok(())
     }
 }
 
@@ -262,6 +297,56 @@ impl Optimizer for Adam {
         update_all(parameters, &mut self.states, |parameter, state| {
             adam_update(&options, parameter, state)
         })
+    }
+
+    fn state(&self) -> Result<Vec<NamedTensors>, TensorError> {
+        let state = |state: &Option<AdamState>| {
+            let Some(state) = state else {
+                return Ok(Vec::new());
+            };
+            let mut tensors = vec![
+                (
+                    "step".into(),
+                    Tensor::new(vec![state.steps as f32], vec![])?,
+                ),
+                named("exp_avg", &state.average)?,
+                named("exp_avg_sq", &state.square)?,
+            ];
+            if let Some(largest) = &state.largest {
+                tensors.push(named("max_exp_avg_sq", largest)?);
+            }
+            Ok(tensors)
+        };
+        self.states.iter().map(state).collect()
+    }
+
+    fn set_state(&mut self, state: Vec<NamedTensors>) -> Result<(), TensorError> {
+        let amsgrad = self.options.amsgrad;
+        let read = |tensors: NamedTensors| {
+            if tensors.is_empty() {
+                return Ok(None);
+            }
+            let find = |wanted: &str| {
+                let found = tensors.iter().find(|(name, _)| name == wanted);
+                let missing = || TensorError(format!("the state of the optimizer has no {wanted}"));
+                found.map(|(_, tensor)| tensor).ok_or_else(missing)
+            };
+            let steps = match find("step")?.item()? {
+                Scalar::Float(steps) => steps as i32,
+                Scalar::Int(steps) => i32::try_from(steps).unwrap_or(i32::MAX),
+                Scalar::Bool(steps) => i32::from(steps),
+            };
+            let square = find("exp_avg_sq")?.snapshot()?;
+            let largest = amsgrad.then(|| find("max_exp_avg_sq").unwrap_or(&square).snapshot());
+            Ok(Some(AdamState {
+                steps,
+                average: find("exp_avg")?.snapshot()?,
+                largest: largest.transpose()?,
+                square,
+            }))
+        };
+        self.states = state.into_iter().map(read).collect::<Result<_, _>>()?;
+        Ok(())
     }
 }
 

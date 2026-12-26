@@ -34,7 +34,9 @@ use backend::{
     BinaryOp, BroadcastLayout, Change, ReduceOp, SharedStorage, Storage, UnaryOp, reserve,
 };
 pub use backend::{Comparison, DType, Device, Element};
-pub use conv::{Conv2d, adaptive_avg_pool2d, avg_pool2d, conv2d, max_pool2d};
+pub use conv::{
+    Conv2d, ConvOptions, Padding, adaptive_avg_pool2d, avg_pool2d, conv2d, conv2d_with, max_pool2d,
+};
 pub use losses::Reduction;
 pub use nn::{
     Embedding, LayerNorm, Linear, RunningStatistics, batch_norm, embedding, layer_norm, linear,
@@ -815,7 +817,15 @@ impl Tensor {
                 | UnaryOp::Sqrt
                 | UnaryOp::Sigmoid
                 | UnaryOp::Tanh
-                | UnaryOp::Erf,
+                | UnaryOp::Erf
+                | UnaryOp::Sin
+                | UnaryOp::Cos
+                | UnaryOp::Tan
+                | UnaryOp::Atan
+                | UnaryOp::Log1p
+                | UnaryOp::Expm1
+                | UnaryOp::Log2
+                | UnaryOp::Log10,
                 DType::Bool | DType::Int64,
             ) => self.storage_as(DType::Float32)?,
             _ => self.storage_as(self.dtype())?,
@@ -876,6 +886,61 @@ impl Tensor {
     /// Hyperbolic tangent; integer and bool input gives float32.
     pub fn tanh(&self) -> Result<Self, TensorError> {
         self.unary(UnaryOp::Tanh)
+    }
+
+    /// The largest integer that is not larger.
+    pub fn floor(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Floor)
+    }
+
+    /// The smallest integer that is not smaller.
+    pub fn ceil(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Ceil)
+    }
+
+    /// The nearest integer; halves go to the even one.
+    pub fn round(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Round)
+    }
+
+    /// The sine.
+    pub fn sin(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Sin)
+    }
+
+    /// The cosine.
+    pub fn cos(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Cos)
+    }
+
+    /// The tangent of each element.
+    pub fn tan(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Tan)
+    }
+
+    /// The inverse tangent of each element.
+    pub fn atan(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Atan)
+    }
+
+    /// `log(1 + x)`, precise for a small `x`.
+    pub fn log1p(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Log1p)
+    }
+
+    /// `exp(x) - 1`, precise for a small `x`.
+    pub fn expm1(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Expm1)
+    }
+
+    /// The logarithm to base 2.
+    pub fn log2(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Log2)
+    }
+
+    /// The logarithm to base 10.
+    pub fn log10(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Log10)
     }
 
     /// The error function; integer and bool input gives float32.
@@ -1770,6 +1835,53 @@ impl Tensor {
         self.set_index(indices, &value)
     }
 
+    /// A new tensor with the values of this one, except for `value` at `indices`. Unlike
+    /// `set_index`, this can be recorded for `backward`.
+    pub fn with_index(
+        &self,
+        indices: &[TensorIndex<'_>],
+        value: &Self,
+    ) -> Result<Self, TensorError> {
+        let numbers = |len: usize| {
+            Tensor::arange(
+                Scalar::Int(0),
+                Scalar::Int(len as i64),
+                Scalar::Int(1),
+                None,
+            )
+        };
+        let sizes = |shape: &[usize]| shape.iter().map(|&size| size as isize).collect::<Vec<_>>();
+        let chosen = no_grad(|| {
+            numbers(self.numel())?
+                .reshape(&sizes(&self.shape))?
+                .index(indices)
+        })?;
+        let extra = value.ndim().saturating_sub(chosen.ndim());
+        let extra = value.shape[..extra]
+            .iter()
+            .take_while(|&&size| size == 1)
+            .count();
+        let value = value
+            .reshape(&sizes(&value.shape[extra..]))?
+            .expand(&sizes(&chosen.shape))?
+            .to(self.dtype())?;
+        if chosen.numel() == 0 {
+            return self.reshape(&sizes(&self.shape));
+        }
+        // Which element of `value` each element comes from. For a repeated index, one of them.
+        let mut source = Self::zeros_dtype(self.shape.clone(), DType::Int64)?;
+        source.set_index(
+            indices,
+            &numbers(chosen.numel())?.reshape(&sizes(&chosen.shape))?,
+        )?;
+        let mut mask = Self::zeros_dtype(self.shape.clone(), DType::Bool)?;
+        mask.set_index_scalar(indices, true)?;
+        let value = value
+            .reshape(&[-1])?
+            .index(&[TensorIndex::Tensor(&source)])?;
+        Self::where_cond(&mask, &value, self)
+    }
+
     /// Write `value` to the elements of `target`; nothing is written if this fails.
     fn assign(&self, target: &IndexTarget, value: &Self) -> Result<(), TensorError> {
         value.validate()?;
@@ -2447,6 +2559,20 @@ impl Tensor {
             }));
         }
         let mut dtype = result_type(self, other);
+        if matches!(
+            operation,
+            BinaryOp::FloorDivide | BinaryOp::Remainder | BinaryOp::Fmod
+        ) {
+            // Only differences and products of the result have a derivative, not the result.
+            autograd::reject("a rounded division", &[self, other])?;
+            if category(dtype) < 2 {
+                dtype = DType::Int64;
+                let zeros = other.compare_scalar(0, Comparison::Eq)?.to(DType::Int64)?;
+                if zeros.sum()?.is_truthy()? {
+                    return Err(TensorError("ZeroDivisionError".into()));
+                }
+            }
+        }
         if operation == BinaryOp::Div && category(dtype) < 2 {
             // True division promotes integer and bool inputs to the default float32.
             dtype = DType::Float32;
@@ -2475,6 +2601,7 @@ impl Tensor {
                 BinaryOp::Sub => Rule::Sub,
                 BinaryOp::Div => Rule::Div(autograd::saved_quotient(self, other)?),
                 BinaryOp::Mul => Rule::Mul(autograd::saved(self, other)?),
+                BinaryOp::Pow => Rule::Pow(autograd::save_with_result(self, other)?),
                 BinaryOp::Maximum => autograd::extremum_rule(self, other, Comparison::Lt)?,
                 BinaryOp::Minimum => autograd::extremum_rule(self, other, Comparison::Gt)?,
                 // `clamp` records itself, and bitwise operations reject floats.
@@ -2644,6 +2771,313 @@ impl Tensor {
     /// Return the NaN-propagating elementwise minimum of two broadcast-compatible tensors.
     pub fn minimum(&self, other: &Self) -> Result<Self, TensorError> {
         self.binary(other, BinaryOp::Minimum)
+    }
+
+    /// `self // other`, rounded down. It has no derivative, and neither have the two below.
+    pub fn floor_divide(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::FloorDivide)
+    }
+
+    /// The rest of `floor_divide`, with the sign of `other`.
+    pub fn remainder(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Remainder)
+    }
+
+    /// The rest of the division rounded towards zero, with the sign of `self`.
+    pub fn fmod(&self, other: &Self) -> Result<Self, TensorError> {
+        self.binary(other, BinaryOp::Fmod)
+    }
+
+    /// `self ** exponent`. Powers of integers wrap on overflow.
+    pub fn pow(&self, exponent: &Self) -> Result<Self, TensorError> {
+        self.binary(exponent, BinaryOp::Pow)
+    }
+
+    /// `self ** exponent`, faster for the usual exponents.
+    pub fn pow_scalar(&self, exponent: impl Into<Scalar>) -> Result<Self, TensorError> {
+        let exponent = exponent.into();
+        let value = match exponent {
+            Scalar::Bool(value) => f64::from(u8::from(value)),
+            Scalar::Int(value) => value as f64,
+            Scalar::Float(value) => value,
+        };
+        if value < 0.0 && category(self.dtype()) < 2 && !matches!(exponent, Scalar::Float(_)) {
+            return Err(TensorError(
+                "Integers to negative integer powers are not allowed.".into(),
+            ));
+        }
+        if category(self.dtype()) == 2 {
+            if value == 2.0 {
+                return self.square();
+            } else if value == 3.0 {
+                return self.square()?.mul(self);
+            } else if value == 0.5 {
+                return self.sqrt();
+            }
+        }
+        self.binary_scalar(exponent, BinaryOp::Pow, false)
+    }
+
+    /// `base ** self`.
+    pub fn rpow_scalar(&self, base: impl Into<Scalar>) -> Result<Self, TensorError> {
+        self.binary_scalar(base.into(), BinaryOp::Pow, true)
+    }
+
+    /// The same numbers in a larger shape: dimensions of size 1 are repeated, -1 keeps a size.
+    /// PyTorch returns a view, this a copy, so writing to one does not change the other.
+    pub fn expand(&self, shape: &[isize]) -> Result<Self, TensorError> {
+        self.validate()?;
+        let Some(new) = shape.len().checked_sub(self.ndim()) else {
+            return Err(TensorError(format!(
+                "expand: the number of sizes provided ({}) must be greater or equal to the \
+                 number of dimensions in the tensor ({})",
+                shape.len(),
+                self.ndim()
+            )));
+        };
+        let mut sizes = Vec::with_capacity(shape.len());
+        for (index, &size) in shape.iter().enumerate() {
+            let old = index.checked_sub(new).map(|dim| self.shape[dim]);
+            sizes.push(match (usize::try_from(size), old) {
+                (Err(_), Some(old)) if size == -1 => old,
+                (Ok(size), Some(old)) if size == old || old == 1 => size,
+                (Ok(size), None) => size,
+                _ => {
+                    return Err(TensorError(format!(
+                        "The expanded size of the tensor ({size}) must match the existing size \
+                         ({old:?}) at dimension {index}. Target sizes: {shape:?}. Tensor sizes: {:?}",
+                        self.shape
+                    )));
+                }
+            });
+        }
+        let result = Self::zeros_dtype(sizes, self.dtype())?;
+        if result.numel() > 0 {
+            result.assign(&IndexTarget::View(result.alias()), &self.detach())?;
+        }
+        if category(self.dtype()) < 2 {
+            return Ok(result);
+        }
+        result.recorded(&[self], |_| Ok(Rule::Copy))
+    }
+
+    /// Copies next to each other, `repeats` times in each dimension. More repeats than
+    /// dimensions add new ones in front.
+    pub fn repeat(&self, repeats: &[usize]) -> Result<Self, TensorError> {
+        let Some(new) = repeats.len().checked_sub(self.ndim()) else {
+            return Err(TensorError(
+                "Number of dimensions of repeat dims can not be smaller than number of \
+                 dimensions of tensor"
+                    .into(),
+            ));
+        };
+        let shape = [&vec![1; new], &self.shape[..]].concat();
+        let (mut apart, mut together, mut joined) = (Vec::new(), Vec::new(), Vec::new());
+        for (&size, &repeats) in shape.iter().zip(repeats) {
+            let product = size
+                .checked_mul(repeats)
+                .ok_or_else(|| TensorError("repeat: the result is too large".into()))?;
+            apart.extend([1, size as isize]);
+            together.extend([repeats as isize, size as isize]);
+            joined.push(product as isize);
+        }
+        self.reshape(&apart)?.expand(&together)?.reshape(&joined)
+    }
+
+    /// The elements at the positions `index` along `dim`: `result[i][j] = self[index[i][j]][j]`
+    /// for `dim` 0. `index` is int64 and no larger than `self` in the other dimensions.
+    pub fn gather(&self, dim: isize, index: &Self) -> Result<Self, TensorError> {
+        self.validate()?;
+        index.validate()?;
+        if index.dtype() != DType::Int64 {
+            return Err(TensorError(
+                "gather(): Expected dtype int64 for index".into(),
+            ));
+        }
+        let dim = wrap_dim(dim, self.ndim().max(1))?;
+        if index.ndim().max(1) != self.ndim().max(1) {
+            return Err(TensorError(
+                "Index tensor must have the same number of dimensions as input tensor".into(),
+            ));
+        }
+        let fits =
+            |(axis, (&wanted, &size)): (usize, (&usize, &usize))| axis == dim || wanted <= size;
+        if index.numel() > 0 && !index.shape.iter().zip(&self.shape).enumerate().all(fits) {
+            return Err(TensorError(format!(
+                "Size does not match at dimension {dim} expected index {:?} to be no larger than \
+                 self {:?} apart from dimension {dim}",
+                index.shape, self.shape
+            )));
+        }
+        // The offsets in a contiguous tensor, first with position 0 along `dim`.
+        let strides = layout(&self.shape)?.1;
+        let mut axes: Vec<_> = index
+            .shape
+            .iter()
+            .copied()
+            .zip(strides.iter().copied())
+            .collect();
+        if let Some(axis) = axes.get_mut(dim) {
+            axis.1 = 0;
+        }
+        let (size, stride) = match self.ndim() {
+            0 => (1, 0),
+            _ => (self.shape[dim], strides[dim]),
+        };
+        let mut offsets = axis_offsets(&axes)?;
+        // An index with one dimension on a tensor without dimensions.
+        offsets.resize(index.numel(), 0);
+        let positions = index.dense()?;
+        let positions = positions.cpu_values::<i64>().unwrap_or_default();
+        for (offset, position) in offsets.iter_mut().zip(positions) {
+            match usize::try_from(*position) {
+                Ok(position) if position < size => *offset += position * stride,
+                _ => {
+                    return Err(TensorError(format!(
+                        "index {position} is out of bounds for dimension {dim} with size {size}"
+                    )));
+                }
+            }
+        }
+        Self {
+            storage: self.dense()?.gather(&offsets)?.into(),
+            offset: 0,
+            node: None,
+            shape: index.shape.clone(),
+            strides: layout(&index.shape)?.1,
+        }
+        .recorded(&[self], |_| Ok(Rule::elements(offsets)))
+    }
+
+    /// The largest elements along `dim`, and their positions. Unlike `amax`, only the first of
+    /// equal elements receives the gradient.
+    pub fn max_dim(&self, dim: isize, keepdim: bool) -> Result<(Self, Self), TensorError> {
+        self.extremum_dim(dim, keepdim, true)
+    }
+
+    /// The smallest elements along `dim`, and their positions.
+    pub fn min_dim(&self, dim: isize, keepdim: bool) -> Result<(Self, Self), TensorError> {
+        self.extremum_dim(dim, keepdim, false)
+    }
+
+    fn extremum_dim(
+        &self,
+        dim: isize,
+        keepdim: bool,
+        largest: bool,
+    ) -> Result<(Self, Self), TensorError> {
+        let numbers = match self.dtype() {
+            DType::Bool => self.to(DType::Int64)?,
+            _ => self.alias(),
+        };
+        let name = if largest { "argmax" } else { "argmin" };
+        let positions = numbers.arg_extremum(name, Some(dim), true)?;
+        let values = self.gather(dim, &positions)?;
+        if keepdim || self.ndim() == 0 {
+            return Ok((values, positions));
+        }
+        Ok((
+            values.squeeze_dims(&[dim])?,
+            positions.squeeze_dims(&[dim])?,
+        ))
+    }
+
+    /// The elements in order along `dim`, and their positions. Equal elements keep their order, and
+    /// NaN counts as the largest.
+    pub fn sort(&self, dim: isize, descending: bool) -> Result<(Self, Self), TensorError> {
+        fn order<T: Element + PartialOrd>(
+            values: &[T],
+            len: usize,
+            descending: bool,
+        ) -> Result<Vec<i64>, TensorError> {
+            // Only NaN is not equal to itself.
+            let is_nan = |value: &T| value.partial_cmp(value).is_none();
+            let compare = |a: &T, b: &T| {
+                let nan = || is_nan(a).cmp(&is_nan(b));
+                a.partial_cmp(b).unwrap_or_else(nan)
+            };
+            let mut positions = reserve(values.len())?;
+            for row in values.chunks_exact(len) {
+                let first = positions.len();
+                positions.extend(0..len as i64);
+                positions[first..].sort_by(|&a, &b| {
+                    let (a, b) = (&row[a as usize], &row[b as usize]);
+                    if descending {
+                        compare(b, a)
+                    } else {
+                        compare(a, b)
+                    }
+                });
+            }
+            Ok(positions)
+        }
+        self.validate()?;
+        if self.numel() == 0 || self.ndim() == 0 {
+            wrap_dim(dim, self.ndim().max(1))?;
+            return Ok((
+                self.alias(),
+                Self::zeros_dtype(self.shape.clone(), DType::Int64)?,
+            ));
+        }
+        let rows = self.detach().transpose(dim, -1)?;
+        let (len, storage) = (rows.shape[rows.ndim() - 1], rows.dense()?);
+        let positions = match self.dtype() {
+            DType::Bool => order::<bool>(storage.cpu_values().unwrap_or_default(), len, descending),
+            DType::Int64 => order::<i64>(storage.cpu_values().unwrap_or_default(), len, descending),
+            DType::Float32 => {
+                order::<f32>(storage.cpu_values().unwrap_or_default(), len, descending)
+            }
+            DType::Float64 => {
+                order::<f64>(storage.cpu_values().unwrap_or_default(), len, descending)
+            }
+        }?;
+        let positions = Self::from_vec(positions, rows.shape.clone())?
+            .transpose(dim, -1)?
+            .contiguous()?;
+        Ok((self.gather(dim, &positions)?, positions))
+    }
+
+    /// The variance over `dims` (all dimensions when empty): the squared distances from the mean,
+    /// divided by their number minus `correction`.
+    pub fn var_dims(
+        &self,
+        dims: &[isize],
+        correction: f64,
+        keepdim: bool,
+    ) -> Result<Self, TensorError> {
+        if category(self.dtype()) < 2 {
+            return Err(TensorError(
+                "std and var only support floating point and complex dtypes".into(),
+            ));
+        }
+        let mean = self.mean_dims(dims, true)?;
+        let count = self.numel() as f64 / mean.numel().max(1) as f64;
+        self.sub(&mean)?
+            .square()?
+            .sum_dims(dims, keepdim)?
+            .div_scalar((count - correction).max(0.0))
+    }
+
+    /// The standard deviation, the square root of `var_dims`.
+    pub fn std_dims(
+        &self,
+        dims: &[isize],
+        correction: f64,
+        keepdim: bool,
+    ) -> Result<Self, TensorError> {
+        let variance = self.var_dims(dims, correction, keepdim)?;
+        if !variance.requires_grad() {
+            return variance.sqrt();
+        }
+        // The derivative at 0 counts as 0, like in PyTorch, instead of infinity.
+        let zeros = variance.compare_scalar(0i64, Comparison::Eq)?;
+        let constant = Self::zeros_dtype(Vec::new(), variance.dtype())?;
+        let inner = Self::where_cond(
+            &zeros,
+            &Self::ones_dtype(Vec::new(), variance.dtype())?,
+            &variance,
+        )?;
+        Self::where_cond(&zeros, &constant, &inner.sqrt()?)
     }
 
     /// The zero-dimensional operand that gives `scalar` its PyTorch promotion behavior.

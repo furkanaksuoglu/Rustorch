@@ -215,7 +215,7 @@ pub fn batch_norm(
         }
         running => {
             let len = input.numel() / channels;
-            if training && len == 1 {
+            if len == 1 {
                 return Err(TensorError(format!(
                     "Expected more than 1 value per channel when training, got input size {:?}",
                     input.shape

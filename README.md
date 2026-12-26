@@ -18,7 +18,8 @@ python -m pip install .
 python examples/classifier.py
 ```
 
-Most names are the same as in PyTorch. Dtypes are strings, such as `"int64"`:
+Most names are the same as in PyTorch, so for many programs it is enough to change the imports:
+`import rustorch as torch`, `from rustorch import nn`.
 
 ```python
 import rustorch
@@ -85,14 +86,23 @@ It gets 98.1% of the new pictures right. The first run downloads the pictures (1
 
 | | Works | Missing |
 |---|---|---|
-| Layers | `Linear`, `Conv2d`, `BatchNorm1d`, `BatchNorm2d`, `LayerNorm`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `Embedding`, `Dropout`, `Flatten`, `Sequential`, `ModuleList`, `ReLU`, `GELU`, `Sigmoid`, `Tanh`, `Softmax`, `LogSoftmax`, your own `Module` classes | `ConvTranspose2d`, `Conv1d`, recurrent layers, `groups` and `dilation` of `Conv2d` |
-| Training | gradients, `SGD`, `Adam`, `AdamW`, `cross_entropy`, `mse_loss` | learning rate schedules, `DataLoader`, layers for losses such as `CrossEntropyLoss` |
-| Tensors | `bool`, `int64`, `float32`, `float64`; arithmetic, comparisons, indexing, reductions, `matmul`, `cat`, `stack`, random numbers equal to PyTorch's | other dtypes, and many names such as `tensor`, `size`, `max` and `pow` |
-| Files | `safetensors`, also with weights from PyTorch | `.pt` files, `torchvision` models |
+| Layers | `Linear`, `Conv1d`, `Conv2d` and `ConvTranspose2d` with all their options, batch, layer, group and instance normalization, pooling, padding, `Upsample`, `Embedding`, `LSTM`, `GRU`, `RNN`, `MultiheadAttention`, `TransformerEncoder`, `Dropout`, the usual activations and containers, your own `Module` classes | `Conv3d`, 3-D pooling, `TransformerDecoder`, packed sequences |
+| Training | gradients, `SGD`, `Adam`, `AdamW`, `RMSprop`, `Adagrad`, `Adadelta`, `Adamax`, `NAdam`, `RAdam`, learning rate schedules, the usual losses, gradient clipping, `nn.init` | gradients of gradients, `LBFGS`, your own `autograd.Function`, tensor hooks, mixed precision |
+| Data | `Dataset`, `DataLoader`, samplers, `random_split`, NumPy arrays | `torchvision`; `num_workers` is accepted, but the samples are loaded in one process |
+| Tensors | `bool`, `int64`, `float32`, `float64`; about 250 of the usual operations | other dtypes such as `uint8`, `int32` and `float16`; `linalg` except `norm`, `fft`, `distributions` |
+| Files | `rustorch.save` and `rustorch.load` in PyTorch's `.pt` format, for tensors and `state_dict`s; `safetensors` | whole pickled models, `jit`, `onnx` |
 | Devices | CPU, with several threads | GPU |
 
-Dtypes are strings. A missing function raises an `AttributeError`. The [changelog](CHANGELOG.md) lists smaller
-differences from PyTorch.
+Something that is missing raises an error; it is not left out silently. These things work, but differ from PyTorch:
+
+- `from_numpy`, `numpy()` and `expand` make copies, so later changes to one do not reach the other.
+- Layers with `inplace=True` give the right result, but leave their input as it was.
+- `x.int()` gives `int64`, the only integer dtype.
+- While gradients are recorded, `x += y` works, but changing a part of a tensor through a view, as in `x[0] += y`,
+  is an error. `x[0] = x[0] + y` works.
+- `print` shows tensors in another form.
+
+The [changelog](CHANGELOG.md) lists smaller differences.
 
 ## Local development
 

@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 const N: usize = 624;
 
 /// The 32-bit Mersenne Twister (MT19937), which PyTorch uses on the CPU.
-struct Generator {
+pub(crate) struct Generator {
     state: [u32; N],
     /// The numbers made from `state`, of which `next` is the first one not used yet.
     ready: [u32; N],
@@ -22,7 +22,7 @@ struct Generator {
 
 impl Generator {
     /// Like PyTorch, only the lower 32 bits of the seed matter.
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let mut state = [seed as u32; N];
         for i in 1..N {
             let previous = state[i - 1];
@@ -194,6 +194,17 @@ fn float_error(name: &str) -> TensorError {
     TensorError(format!("{name} needs a float dtype"))
 }
 
+/// A seed for another generator, from the given one or from that of `manual_seed`.
+#[cfg(feature = "python")]
+pub(crate) fn random_seed(generator: Option<&mut Generator>) -> u64 {
+    // PyTorch draws an int64 that is not negative.
+    let draw = |generator: &mut Generator| generator.below(1 << 63);
+    match generator {
+        Some(generator) => draw(generator),
+        None => with_generator(draw),
+    }
+}
+
 impl Tensor {
     /// Uniform random numbers in [0, 1) of a float `dtype`.
     pub fn rand(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
@@ -252,6 +263,35 @@ impl Tensor {
             values.extend((0..len).map(|_| low.wrapping_add_unsigned(generator.below(range))));
         });
         Self::from_vec(values, shape)
+    }
+
+    /// The numbers from 0 to `len` - 1 in random order, from the given generator or
+    /// from that of `manual_seed`.
+    #[cfg(feature = "python")]
+    pub(crate) fn randperm(
+        len: usize,
+        generator: Option<&mut Generator>,
+    ) -> Result<Self, TensorError> {
+        layout(&[len])?;
+        let mut order = reserve(len)?;
+        order.extend(0..len as i64);
+        let mut shuffle = |generator: &mut Generator| {
+            for index in 0..len.saturating_sub(1) {
+                let left = (len - index) as u64;
+                // PyTorch draws larger numbers only for lengths that need them.
+                let other = if left <= u64::from(u32::MAX) && len < 1 << 32 {
+                    u64::from(generator.next_u32()) % left
+                } else {
+                    generator.below(left)
+                };
+                order.swap(index, index + other as usize);
+            }
+        };
+        match generator {
+            Some(generator) => shuffle(generator),
+            None => with_generator(shuffle),
+        }
+        Self::from_vec(order, vec![len])
     }
 
     /// Choose `num_samples` positions from each row of a 1-D or 2-D tensor, where each element

@@ -106,6 +106,6 @@ def test_transpose_is_a_view():
     tensor = rustorch.Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
     transposed = tensor.t()
     assert transposed.strides == [1, 3]
-    assert transposed.data == [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+    assert transposed._values == [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
     transposed[0, 1] = 9
-    assert tensor.data == [1.0, 2.0, 3.0, 9.0, 5.0, 6.0]
+    assert tensor._values == [1.0, 2.0, 3.0, 9.0, 5.0, 6.0]

@@ -146,7 +146,7 @@ def test_set(request, name):
         try:
             return assign(rt, rk, rv)
         except Exception:
-            assert repr(rt.data) == repr(data), "a failed assignment must change nothing"
+            assert repr(rt._values) == repr(data), "a failed assignment must change nothing"
             raise
 
     compare(request, f"setitem.{name}", {"data": data, "key": repr(key), "value": repr(value)},
@@ -210,13 +210,13 @@ def test_in_place_shapes_aliases_and_errors():
     x = rustorch.Tensor([1, 2], [2], dtype="int64")
     alias = x
     x += x
-    assert alias is x and x.data == [2, 4]
+    assert alias is x and x._values == [2, 4]
     for bad, error in ((rustorch.Tensor([1] * 4, [2, 2], dtype="int64"), ValueError), (0.5, ValueError), ("a", TypeError)):
         with pytest.raises(error):
             x += bad
     with pytest.raises(ValueError, match="result type Float can't be cast to the desired output type Long"):
         x[1:] += 1.5
-    assert x.data == [2, 4]
+    assert x._values == [2, 4]
 
 
 def test_numpy_scalars_match_torch():
@@ -227,13 +227,13 @@ def test_numpy_scalars_match_torch():
         for key in (yes, (no, 0), [yes, no], [True, no], [yes, 0], ([[yes, yes], [yes, no]],), [np.int32(1)]):
             expected = torch.tensor(values).reshape(2, 2)[key]
             actual = rustorch.Tensor(values, [2, 2], dtype="int64")[key]
-            assert (actual.shape, actual.data) == (list(expected.shape), expected.flatten().tolist()), key
+            assert (actual.shape, actual._values) == (list(expected.shape), expected.flatten().tolist()), key
     for value in (np.int64(7), np.int32(7), np.uint8(7), np.float64(1.5)):
         for key in (0, [0]):
             reference, candidate = torch.tensor(values), rustorch.Tensor(values, [4], dtype="int64")
             reference[key] = value
             candidate[key] = value
-            assert candidate.data == reference.tolist()
+            assert candidate._values == reference.tolist()
     for value in (yes, np.float32(1.5), np.array(7), np.array([7])):
         with pytest.raises(TypeError, match="can't assign"):
             rustorch.Tensor(values, [4], dtype="int64")[0] = value
@@ -242,29 +242,29 @@ def test_numpy_scalars_match_torch():
 def test_zero_dim_and_augmented_assignment():
     scalar = rustorch.Tensor([3.0], [])
     scalar[...] = 1
-    assert scalar.data == [1.0]
+    assert scalar._values == [1.0]
     scalar[scalar > 0] = 2
-    assert scalar.data == [2.0]
+    assert scalar._values == [2.0]
     with pytest.raises(IndexError):
         scalar[0] = 1
     x = rustorch.Tensor([0, 1, 2, 3], [4], dtype="int64")
     x[1:] += 10
     x[[0, 0]] += 5
-    assert x.data == [5, 11, 12, 13]
+    assert x._values == [5, 11, 12, 13]
 
 
 def test_differences_from_torch():
     x = rustorch.Tensor([2, 0, 1], [3], dtype="int64")
     x[:] = x
-    assert x.data == [2, 0, 1]
+    assert x._values == [2, 0, 1]
     x[x] = x  # The index and the value are read before anything is written.
-    assert x.data == [0, 1, 2]
+    assert x._values == [0, 1, 2]
     with pytest.raises(ValueError, match="clone"):
         x[1:] = x[:-1]
-    assert x.data == [0, 1, 2]
+    assert x._values == [0, 1, 2]
     grid = rustorch.Tensor.zeros([2, 2])
     grid[0][1] = 5
-    assert grid.data == [0.0, 5.0, 0.0, 0.0]
+    assert grid._values == [0.0, 5.0, 0.0, 0.0]
     for ambiguous in ([[0, 1], [1, 0]], [(0, 1)]):
         with pytest.raises(TypeError, match="nested list"):
             grid[ambiguous]

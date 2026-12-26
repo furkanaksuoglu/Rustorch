@@ -1,0 +1,547 @@
+"""Tensors: `Size`, `dtype` and `device`, ways to make tensors, and their everyday methods.
+
+These files only combine what the Rust library computes. `everyday.py` adds the names to `rustorch`.
+"""
+
+import functools
+import itertools
+import math
+import numbers
+import sys
+import types
+from collections import namedtuple
+
+import rustorch._native as rt
+
+Tensor = rt.Tensor
+
+
+def submodule(path, **names):
+    """`rustorch.<path>`, which `import` also finds."""
+    module = types.ModuleType(f"rustorch.{path}")
+    vars(module).update(names)
+    sys.modules[module.__name__] = module
+    parent, _, name = module.__name__.rpartition(".")
+    setattr(rt if parent == "rustorch" else sys.modules[parent], name, module)
+    return module
+
+
+class Size(tuple):
+    """A shape. It also equals a list with the same numbers."""
+
+    __slots__ = ()
+
+    def __eq__(self, other):
+        return tuple.__eq__(self, tuple(other) if isinstance(other, list) else other)
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = tuple.__hash__
+
+    def __getitem__(self, index):
+        result = tuple.__getitem__(self, index)
+        return Size(result) if isinstance(index, slice) else result
+
+    def __add__(self, other):
+        return Size(tuple(self) + tuple(other))
+
+    def __repr__(self):
+        return f"rustorch.Size({list(self)})"
+
+    def numel(self):
+        return math.prod(self)
+
+
+class dtype(str):
+    """The name of a dtype: `rustorch.float32 == "float32"`."""
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return f"rustorch.{self}"
+
+    def __reduce__(self):
+        return dtype, (str(self),)
+
+    @property
+    def is_floating_point(self):
+        return self.startswith("float")
+
+    @property
+    def itemsize(self):
+        return {"bool": 1, "float32": 4}.get(self, 8)
+
+
+DTYPES = {name: dtype(name) for name in ("bool", "int64", "float32", "float64")}
+DEVICES = ("cpu", "cuda", "mps", "xpu", "xla", "hpu", "mtia", "meta")
+
+
+class device(str):
+    """Always the CPU: other devices are an error."""
+
+    __slots__ = ()
+
+    def __new__(cls, type="cpu", index=None):
+        name = f"cuda:{type}" if isinstance(type, int) else str(type)
+        kind = name.split(":")[0]
+        if kind not in DEVICES:
+            raise RuntimeError(f"Expected one of {', '.join(DEVICES)} device type at start of device string: {name}")
+        if kind != "cpu":
+            raise RuntimeError(f"Rustorch runs on the CPU only, so the device '{name}' is not available")
+        return str.__new__(cls, "cpu")
+
+    type = property(lambda self: "cpu")
+    index = property(lambda self: None)
+
+    def __repr__(self):
+        return "device(type='cpu')"
+
+
+CPU = device("cpu")
+
+
+def is_device(value):
+    return isinstance(value, device) or isinstance(value, str) and value.split(":")[0] in DEVICES
+
+
+def target(args, dtype=None, device=None, **ignored):
+    """The dtype that the arguments of `to` name, or None."""
+    unknown = set(ignored) - {"non_blocking", "copy", "memory_format"}
+    if unknown:
+        raise TypeError(f"to() got an unexpected keyword argument '{unknown.pop()}'")
+    for value in args:
+        if isinstance(value, Tensor):
+            dtype = value.dtype
+        elif is_device(value):
+            device = value
+        elif isinstance(value, str):
+            dtype = value
+        elif value is not None and not isinstance(value, bool):
+            raise TypeError(f"to() expects a dtype, a device or a tensor, not {type(value).__name__}")
+    if device is not None:
+        rt.device(device)
+    return dtype
+
+
+# New tensors
+
+
+def finish(tensor, device=None, requires_grad=False):
+    if device is not None:
+        rt.device(device)
+    return tensor.requires_grad_() if requires_grad else tensor
+
+
+def creator(native):
+    @functools.wraps(native)
+    def create(*args, dtype=None, device=None, requires_grad=False, **options):
+        for ignored in ("pin_memory", "layout"):
+            options.pop(ignored, None)
+        if dtype is not None:
+            options["dtype"] = dtype
+        return finish(native(*args, **options), device, requires_grad)
+
+    return create
+
+
+def leaves(data, shape, depth, found):
+    """Adds the numbers in nested sequences to `found`, and their sizes to `shape`."""
+    if isinstance(data, Tensor) or hasattr(data, "tolist") and not isinstance(data, numbers.Number):
+        data = data.tolist()
+    if isinstance(data, (str, bytes, dict, set)) or not (hasattr(data, "__len__") and hasattr(data, "__getitem__")):
+        if depth != len(shape):
+            raise ValueError("expected sequences of equal length: the data is ragged")
+        found.append(data)
+        return
+    if depth == 64:
+        raise ValueError("too many dimensions")
+    if depth == len(shape) and not found:
+        shape.append(len(data))
+    elif depth >= len(shape) or shape[depth] != len(data):
+        raise ValueError(f"expected sequence of length {shape[depth] if depth < len(shape) else 0} at dim {depth} (got {len(data)})")
+    for item in data:
+        leaves(item, shape, depth + 1, found)
+
+
+def from_array(array, dtype=None):
+    """A copy of a NumPy array."""
+    name = array.dtype.name
+    if dtype is not None and name != dtype:
+        array, name = array.astype(dtype), dtype
+    if name not in DTYPES:
+        raise TypeError(
+            f"Rustorch has no dtype {name}, only {', '.join(DTYPES)}. Convert the array first, for example with array.astype('float32')"
+        )
+    native = array.astype(array.dtype.newbyteorder("="))
+    return Tensor._from_bytes(native.tobytes(), name, 0, list(array.shape), None)
+
+
+def tensor(data, *, dtype=None, device=None, requires_grad=False, pin_memory=False):
+    """A new tensor with a copy of `data`: a number, nested sequences or a NumPy array."""
+    if isinstance(data, Tensor):
+        result = data.detach().clone()
+        result = result if dtype is None else result.to(dtype)
+    elif hasattr(data, "__array_interface__") and hasattr(data, "astype"):
+        result = from_array(data, dtype)
+    else:
+        shape, found = [], []
+        leaves(data, shape, 0, found)
+        for value in found:
+            if not isinstance(value, (numbers.Real, bool)) and not hasattr(value, "__float__"):
+                raise TypeError(f"new(): invalid data type '{type(value).__name__}'")
+        if dtype is None:
+            if any(not isinstance(value, numbers.Integral) and not is_flag(value) for value in found) or not found:
+                dtype = "float32"
+            else:
+                dtype = "bool" if all(map(is_flag, found)) else "int64"
+        convert = {"bool": bool, "int64": int}.get(dtype, float)
+        result = Tensor([convert(value) for value in found], shape, dtype)
+    return finish(result, device, requires_grad)
+
+
+def is_flag(value):
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
+def as_tensor(data, dtype=None, device=None):
+    if isinstance(data, Tensor):
+        return data.to(dtype=dtype, device=device)
+    return tensor(data, dtype=dtype, device=device)
+
+
+def from_numpy(array):
+    """A copy: unlike in PyTorch, later changes to the array do not reach the tensor."""
+    if not hasattr(array, "__array_interface__"):
+        raise TypeError(f"expected np.ndarray (got {type(array).__name__})")
+    return from_array(array)
+
+
+def full(size, fill_value, *, dtype=None, device=None, requires_grad=False):
+    if dtype is None:
+        dtype = tensor(fill_value).dtype
+    result = rt.zeros(size, dtype=dtype)
+    result[...] = fill_value
+    return finish(result, device, requires_grad)
+
+
+def like(create):
+    def create_like(input, *args, dtype=None, device=None, requires_grad=False, memory_format=None):
+        return create(tuple(input.shape), *args, dtype=dtype or input.dtype, device=device, requires_grad=requires_grad)
+
+    return create_like
+
+
+def randint_like(input, low, high=None, **options):
+    low, high = (0, low) if high is None else (low, high)
+    return rt.randint(low, high, tuple(input.shape), **options)
+
+
+def eye(n, m=None, *, dtype="float32", device=None, requires_grad=False):
+    rows, columns = rt.arange(n), rt.arange(n if m is None else m)
+    return finish((rows.unsqueeze(1) == columns).to(dtype or "float32"), device, requires_grad)
+
+
+def linspace(start, end, steps, *, dtype=None, device=None, requires_grad=False):
+    if steps < 0:
+        raise RuntimeError("number of steps must be non-negative")
+    start, end = float(start), float(end)
+    step = (end - start) / (steps - 1) if steps > 1 else 0.0
+    half = steps // 2
+    values = [start + step * i if i < half or steps == 1 else end - step * (steps - i - 1) for i in range(steps)]
+    return tensor(values, dtype=dtype or "float32", device=device, requires_grad=requires_grad)
+
+
+def randperm(
+    n, *, generator=None, dtype=None, device=None, requires_grad=False
+):
+    order = rt._randperm(n, generator).to(dtype or "int64")
+    return finish(order, device, requires_grad)
+
+
+# Methods of tensors
+
+
+def size(self, dim=None):
+    return self.shape if dim is None else self.shape[dim]
+
+
+def to_numpy(self, *, force=False):
+    """A copy: unlike in PyTorch, later changes to the array do not reach the tensor."""
+    if self.requires_grad and not force:
+        raise RuntimeError("Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead.")
+    return self.detach().__array__()
+
+
+native_to = Tensor.to
+
+
+def tensor_to(self, *args, **options):
+    dtype = target(args, **options)
+    return self if dtype is None or self.dtype == dtype else native_to(self, dtype)
+
+
+def not_available(self, *args, **options):
+    raise RuntimeError("Rustorch runs on the CPU only, so .cuda() is not available. Use rustorch.cuda.is_available() to check")
+
+
+Extremes = {name: namedtuple(name, ("values", "indices")) for name in ("max", "min", "sort", "topk")}
+
+
+def extremum(name):
+    all_elements, of_two = {"max": ("amax", "maximum"), "min": ("amin", "minimum")}[name]
+
+    def find(self, dim=None, keepdim=False, *, other=None):
+        if other is not None or isinstance(dim, Tensor):
+            return getattr(self, of_two)(dim if other is None else other)
+        if dim is None:
+            return getattr(self, all_elements)()
+        return Extremes[name](*self._extremum(dim, keepdim, name == "max"))
+
+    return find
+
+
+def spread(root):
+    def compute(self, dim=None, unbiased=None, keepdim=False, *, correction=None):
+        if isinstance(dim, bool):
+            dim, unbiased = None, dim
+        if correction is None:
+            correction = 1 if unbiased is None or unbiased else 0
+        return self._variance(dim, correction, keepdim, root)
+
+    return compute
+
+
+def tensor_sort(self, dim=-1, descending=False, stable=False):
+    return Extremes["sort"](*self._sort(dim, descending))
+
+
+def topk(self, k, dim=-1, largest=True, sorted=True):
+    values, indices = self._sort(dim, largest)
+    if self.ndim == 0:
+        return Extremes["topk"](values, indices)
+    if not 0 <= k <= self.shape[dim]:
+        raise RuntimeError("selected index k out of range")
+    index = (slice(None),) * (dim % self.ndim) + (slice(k),)
+    return Extremes["topk"](values[index], indices[index])
+
+
+def tensor_all(self, dim=None, keepdim=False):
+    return (self != 0).to("int64").amin(dim, keepdim) != 0 if self.numel() else rt.tensor(True)
+
+
+def tensor_any(self, dim=None, keepdim=False):
+    return (self != 0).to("int64").amax(dim, keepdim) != 0 if self.numel() else rt.tensor(False)
+
+
+def norm(self, p=2, dim=None, keepdim=False):
+    if p not in (2, 2.0, "fro", 1, float("inf")):
+        raise NotImplementedError(f"norm with p={p} is not supported, only 1, 2 and inf")
+    if p == float("inf"):
+        return self.abs().amax(dim, keepdim)
+    return self.abs().sum(dim, keepdim) if p == 1 else self.square().sum(dim, keepdim).sqrt()
+
+
+def add_(self, other, *, alpha=1):
+    self += other if alpha == 1 else other * alpha
+    return self
+
+
+def sub_(self, other, *, alpha=1):
+    self -= other if alpha == 1 else other * alpha
+    return self
+
+
+def mul_(self, other):
+    self *= other
+    return self
+
+
+def div_(self, other):
+    self /= other
+    return self
+
+
+def fill_(self, value):
+    self[...] = value
+    return self
+
+
+def copy_(self, source, non_blocking=False):
+    self[...] = source
+    return self
+
+
+def clamp_(self, min=None, max=None):
+    return copy_(self, self.detach().clamp(min, max))
+
+
+def random_fill(create):
+    """Fills a tensor with new random numbers."""
+
+    def fill(self, first=0.0, second=1.0, generator=None):
+        if generator is not None:
+            raise NotImplementedError("a generator is not supported here")
+        numbers = create(tuple(self.shape), dtype=self.dtype)
+        return copy_(self, numbers * second + first if create is rt.randn else numbers * (second - first) + first)
+
+    return fill
+
+
+def split(self, size, dim=0):
+    total = self.shape[dim]
+    if isinstance(size, int):
+        size = [min(size, total - start) for start in range(0, total, size)] or [0]
+    if sum(size) != total:
+        raise RuntimeError(f"split_with_sizes expects split_sizes to sum exactly to {total}, but got split_sizes={list(size)}")
+    before = (slice(None),) * (dim % self.ndim)
+    ends = list(itertools.accumulate(size))
+    return tuple(self[before + (slice(end - part, end),)] for end, part in zip(ends, size))
+
+
+def chunk(self, chunks, dim=0):
+    return split(self, max(1, -(-self.shape[dim] // chunks)), dim)
+
+
+def set_data(self, value):
+    self._become(value)
+
+
+def install():
+    rt.manual_seed = manual_seed
+    shape, name, native_softmax = Tensor.shape, Tensor.dtype, {}
+    Tensor.shape = property(lambda self: Size(shape.__get__(self)))
+    Tensor.dtype = property(lambda self: DTYPES[name.__get__(self)])
+    Tensor.device = property(lambda self: CPU)
+    Tensor.data = property(Tensor.detach, set_data)
+    Tensor.is_cuda = property(lambda self: False)
+    for key in ("softmax", "log_softmax"):
+        native_softmax[key] = getattr(Tensor, key)
+
+        def along(self, dim, dtype=None, *, native=native_softmax[key]):
+            return native(self if dtype is None else self.to(dtype), dim)
+
+        setattr(Tensor, key, along)
+    methods = {
+        "size": size, "dim": lambda self: self.ndim, "nelement": Tensor.numel, "numpy": to_numpy, "to": tensor_to,
+        "cpu": lambda self, memory_format=None: self, "cuda": not_available, "max": extremum("max"), "min": extremum("min"), "var": spread(False),
+        "std": spread(True), "sort": tensor_sort, "argsort": lambda self, dim=-1, descending=False: self._sort(dim, descending)[1],
+        "topk": topk, "all": tensor_all, "any": tensor_any, "isnan": lambda self: self != self, "norm": norm,
+        "isinf": lambda self: self.abs() == float("inf"), "isfinite": lambda self: self.abs() < float("inf"),
+        "logical_not": lambda self: self == 0, "logical_and": lambda self, other: (self != 0) & (other != 0),
+        "logical_or": lambda self, other: (self != 0) | (other != 0), "expand_as": lambda self, other: self.expand(other.shape),
+        "view_as": lambda self, other: self.view(other.shape), "reshape_as": lambda self, other: self.reshape(other.shape),
+        "type_as": lambda self, other: self.to(other.dtype), "mm": Tensor.matmul, "bmm": Tensor.matmul, "clip": Tensor.clamp,
+        "reciprocal": lambda self: 1 / self, "add_": add_, "sub_": sub_, "mul_": mul_, "div_": div_, "fill_": fill_, "copy_": copy_,
+        "zero_": lambda self: fill_(self, 0), "clamp_": clamp_, "normal_": random_fill(rt.randn), "uniform_": random_fill(rt.rand),
+        "split": split, "chunk": chunk, "is_floating_point": lambda self: self.dtype.is_floating_point,
+        "new_tensor": lambda self, data, **options: tensor(data, **{"dtype": self.dtype, **options}),
+        "new_zeros": lambda self, *size, **options: rt.zeros(*size, **{"dtype": self.dtype, **options}),
+        "new_ones": lambda self, *size, **options: rt.ones(*size, **{"dtype": self.dtype, **options}),
+    }
+    for key, dtype_name in (("float", "float32"), ("double", "float64"), ("long", "int64"), ("bool", "bool")):
+        methods[key] = lambda self, memory_format=None, dtype_name=dtype_name: self.to(dtype_name)
+    for key, method in methods.items():
+        setattr(Tensor, key, method)
+
+
+FUNCTIONS = """relu sigmoid tanh exp log sqrt abs square neg erf softmax log_softmax flatten squeeze unsqueeze permute transpose t
+reshape matmul mm bmm sum mean prod amax amin max min var std sort argsort topk all any isnan isinf isfinite norm add sub mul div maximum
+minimum clamp clip eq ne lt le gt ge pow gather masked_fill numel clone split chunk logical_not logical_and logical_or bitwise_and bitwise_or
+bitwise_xor bitwise_not is_floating_point reciprocal floor ceil round sin cos detach""".split()
+
+
+def function(name):
+    def call(input, *args, **options):
+        if not isinstance(input, Tensor):
+            raise TypeError(f"{name}(): argument 'input' (position 1) must be Tensor, not {type(input).__name__}")
+        return getattr(input, name)(*args, **options)
+
+    call.__name__ = call.__qualname__ = name
+    return call
+
+
+def equal(input, other):
+    return input.shape == other.shape and bool((input == other).all())
+
+
+def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
+    close = (input == other) | (((input - other).abs() <= atol + rtol * other.abs()) & other.isfinite())
+    return close | (input.isnan() & other.isnan()) if equal_nan else close
+
+
+def allclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
+    return bool(isclose(input, other, rtol, atol, equal_nan).all())
+
+
+native_seed = rt.manual_seed
+SEED = [67280421310721]
+
+
+def manual_seed(seed):
+    native_seed(int(seed))
+    SEED[0] = int(seed) % 2**64
+
+
+def initial_seed():
+    return SEED[0]
+
+
+class GradMode:
+    """Switches the recording of gradients on or off, in a `with` block or around a function."""
+
+    mode = False
+
+    def __init__(self, mode=None):
+        if mode is not None:
+            self.mode = bool(mode)
+        self.before = []
+
+    def __enter__(self):
+        self.before.append(rt._set_grad_enabled(self.mode))
+
+    def __exit__(self, *error):
+        rt._set_grad_enabled(self.before.pop())
+
+    def __call__(self, function):
+        @functools.wraps(function)
+        def call(*args, **options):
+            with type(self)(self.mode):
+                return function(*args, **options)
+
+        return call
+
+
+class set_grad_enabled(GradMode):
+    """Also works without `with`."""
+
+    def __init__(self, mode):
+        super().__init__(mode)
+        self.first = rt._set_grad_enabled(self.mode)
+
+    def __enter__(self):
+        self.before.append(self.first)
+
+    def __call__(self, function):
+        rt._set_grad_enabled(self.first)
+        return GradMode(self.mode)(function)
+
+
+class enable_grad(GradMode):
+    mode = True
+
+
+class no_grad(GradMode):
+    """`with rustorch.no_grad():` stops recording operations for `backward` in this thread."""
+
+    def __new__(cls, function=None):
+        return cls()(function) if callable(function) else super().__new__(cls)
+
+    def __init__(self, function=None):
+        super().__init__()
+
+
+def is_grad_enabled():
+    before = rt._set_grad_enabled(True)
+    rt._set_grad_enabled(before)
+    return before

@@ -61,7 +61,7 @@ def test_special_values(request, function, dtype):
 
 @pytest.mark.parametrize("dtype", FLOATS)
 def test_relu_keeps_negative_zero(dtype):
-    assert str(rustorch.Tensor([-0.0] * 9, [9], dtype=dtype).relu().data) == str([-0.0] * 9)
+    assert str(rustorch.Tensor([-0.0] * 9, [9], dtype=dtype).relu()._values) == str([-0.0] * 9)
 
 
 @pytest.mark.parametrize("function", ELEMENTWISE)

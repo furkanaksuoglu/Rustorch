@@ -103,6 +103,6 @@ def test_operators_follow_the_same_promotion():
     assert (ints + half).dtype == "float64"
     assert (ints * ints).dtype == "int64"
     assert (ints / ints).dtype == "float32"
-    assert (-ints).data == [-1, -2]
+    assert (-ints)._values == [-1, -2]
     with pytest.raises(ValueError, match="with two bool tensors"):
         rustorch.Tensor([True], [1], dtype="bool") - rustorch.Tensor([True], [1], dtype="bool")

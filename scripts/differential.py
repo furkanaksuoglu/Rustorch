@@ -99,11 +99,11 @@ def snapshot(tensor):
     if not isinstance(tensor, rustorch.Tensor):
         raise TypeError(f"Unsupported tensor capture type: {type(tensor).__name__}")
     return {
-        "values": tensor.data,
+        "values": tensor._values,
         "shape": tensor.shape,
         "strides": tensor.strides,
         "numel": tensor.numel(),
-        "ndim": tensor.ndim(),
+        "ndim": tensor.ndim,
         "dtype": tensor.dtype,
         "device": tensor.device,
     }

@@ -88,7 +88,7 @@ def test_default_dtype_and_metadata():
 def test_to_same_dtype_returns_a_copy():
     # torch returns self here; Rustorch has no in-place ops yet, so a copy is unobservable.
     tensor = rustorch.Tensor([1.0, -0.0], [2])
-    assert tensor.to("float32").data == tensor.data
+    assert tensor.to("float32")._values == tensor._values
 
 
 @pytest.mark.parametrize("dtype", ["float16", "torch.float32", "int32", ""])

@@ -62,6 +62,21 @@ def test_special_numbers(request, name, result):
     check(request, f"max_pool2d.special.{name}.{result}", {"values": repr(SPECIAL[name])}, lambda: run(torch), lambda: run(rustorch))
 
 
+@pytest.mark.parametrize("arguments", [(2,), (3, 1, 1), (3, 2, 1)])
+@pytest.mark.parametrize("result", ["value", "gradient"])
+def test_many_special_numbers(request, arguments, result):
+    # Two images, so that ties, NaN and both zeros meet in many windows.
+    data = [[0.0, 1.0, -0.0, 1.0, NAN, -INF, 2.0, -0.0, 0.0, -1.0, INF][(number * 7 + number // 5) % 11] for number in range(2 * 9 * 10)]
+
+    def run(lib):
+        x = make(lib, data, (2, 9, 10), "float32")
+        out = lib.nn.functional.max_pool2d(x, *arguments)
+        out.backward(make(lib, [float(number) for number in range(torch.Size(out.shape).numel())], tuple(out.shape), "float32", False))
+        return out.detach() if result == "value" else x.grad
+
+    check(request, f"max_pool2d.many_special.{arguments}.{result}", {"arguments": arguments}, lambda: run(torch), lambda: run(rustorch))
+
+
 def test_transposed_image(request):
     def run(lib):
         x = make(lib, values(24), (2, 4, 3), "float64")

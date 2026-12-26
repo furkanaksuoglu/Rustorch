@@ -1081,11 +1081,25 @@ impl Windows {
     /// (channels, height, width) and a column for each position.
     fn for_each_row(&self, mut visit: impl FnMut(usize, usize, usize, usize)) {
         let ([channels, height, width], step) = (self.image, self.stride[1]);
-        let mut patch = 0;
+        // The elements of the filter that lie on the image at any position, for each direction.
+        let on_image = |axis: usize, size: usize| {
+            let farthest = (self.output[axis] - 1) * self.stride[axis];
+            let end = (self.padding[axis] + size).min(self.kernel[axis]);
+            self.padding[axis].saturating_sub(farthest)..end
+        };
+        if self.output.contains(&0) {
+            return;
+        }
+        let (kernel_rows, kernel_columns) = (on_image(0, height), on_image(1, width));
         for channel in 0..self.batch * channels {
-            let channel = channel * height * width;
-            for kernel_row in 0..self.kernel[0] {
-                for kernel_column in 0..self.kernel[1] {
+            let (first_element, channel) = (
+                channel * self.kernel[0] * self.kernel[1],
+                channel * height * width,
+            );
+            for kernel_row in kernel_rows.clone() {
+                for kernel_column in kernel_columns.clone() {
+                    let element = first_element + kernel_row * self.kernel[1] + kernel_column;
+                    let mut patch = element * self.output[0] * self.output[1];
                     // The positions at which this element is right of the left padding, and left
                     // of the right padding.
                     let first = self.padding[1].saturating_sub(kernel_column).div_ceil(step);

@@ -110,5 +110,12 @@ fn pooling_with_wrong_or_extreme_sizes() {
     assert!(pool([HUGE, 1], [1, 1], [HUGE / 2, 0]).is_err());
     assert_eq!(pool([2, 2], [HUGE, HUGE], [1, 1]).unwrap().shape, [1, 1, 1]);
     // Half of a window of 2^31 x 2 may be padding, but its elements cannot be counted.
-    assert!(pool([1 << 31, 2], [1, 1], [(1 << 31) - 2, 0]).is_err());
+    assert!(pool([1 << 31, 2], [1, 1], [1 << 30, 0]).is_err());
+    // Only the elements that touch the image cost time.
+    assert_eq!(
+        pool([20_001, 20_001], [1, 1], [10_000, 10_000])
+            .unwrap()
+            .shape,
+        [1, 4, 4]
+    );
 }

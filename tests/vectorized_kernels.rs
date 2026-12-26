@@ -258,3 +258,19 @@ fn dropout_uses_the_same_random_numbers_as_rand() {
         assert_close(&kept, &expected);
     }
 }
+
+#[test]
+fn backward_with_the_gradient_of_another_tensor() {
+    let (a, b) = (leaf(&[1.0, 2.0], &[2]), leaf(&[3.0, 4.0], &[2]));
+    for x in [&a, &b] {
+        x.square().unwrap().sum().unwrap().backward().unwrap();
+    }
+    // `b.grad` is read for both tensors, and changed in between.
+    let gradient = b.grad().unwrap();
+    a.sub(&b)
+        .unwrap()
+        .backward_with(Some(&gradient), false)
+        .unwrap();
+    assert_close(&a.grad().unwrap(), &[8.0, 12.0]);
+    assert_close(&b.grad().unwrap(), &[0.0, 0.0]);
+}

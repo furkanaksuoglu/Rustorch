@@ -2333,12 +2333,16 @@ impl Tensor {
         .recorded(&[&self, other], |_| Ok(Rule::Add))
     }
 
-    /// The values, copied only if adding them would jump through memory, as for flipped tensors.
+    /// The current values, which later writes do not change. Copied only if adding them would
+    /// jump through memory, as for flipped tensors.
     fn easy_to_add(&self) -> Result<Self, TensorError> {
         self.validate()?;
         match self.strides.last() {
             Some(&step) if step > 1 => self.snapshot(),
-            _ => Ok(self.detach()),
+            _ => Ok(Self {
+                storage: self.storage.read().into(),
+                ..self.detach()
+            }),
         }
     }
 

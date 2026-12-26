@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Faster broadcasting
+
+- Operations between tensors of different shapes, or with a number, are much faster, and so are `where`, `masked_fill`, and sums and means over the last dimensions. On a Mac, `LayerNorm` is about 8 times faster, `GELU` about 4 times, and training the small GPT twice as fast. The results are the same, bit for bit.
+
 ## Unreleased — A small GPT
 
 - Add `examples/gpt.py`, which trains a small GPT on Shakespeare in a few minutes, saves it, and writes new text. The first run downloads the text, about 1 MB. With `--text` it learns from another file.

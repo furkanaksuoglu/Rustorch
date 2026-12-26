@@ -2338,7 +2338,6 @@ impl Tensor {
             &right,
             Some(BroadcastLayout {
                 shape: &shape,
-                strides: &strides,
                 left_strides: &left_strides,
                 right_strides: &right_strides,
                 len,

@@ -29,7 +29,9 @@ mod threads;
 mod vecmath;
 use autograd::Rule;
 pub use autograd::no_grad;
-use backend::{BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp, reserve};
+use backend::{
+    BinaryOp, BroadcastLayout, Change, ReduceOp, SharedStorage, Storage, UnaryOp, reserve,
+};
 pub use backend::{Comparison, DType, Device, Element};
 pub use conv::{Conv2d, conv2d, max_pool2d};
 pub use losses::Reduction;
@@ -755,6 +757,21 @@ impl Tensor {
 
     /// Overwrite every element, visibly to all tensors that share the storage.
     /// `result` must be a new tensor of the same shape and dtype.
+    /// Change every element for a step of an optimizer, in place if possible.
+    fn change(&self, first: &Self, second: &Self, change: Change) -> Result<(), TensorError> {
+        let (first, second) = (first.dense()?, second.dense()?);
+        if self.owns_all(self.dtype()) {
+            return self
+                .storage
+                .write(|storage| storage.change(&first, &second, change));
+        }
+        let result = self.snapshot()?;
+        result
+            .storage
+            .write(|storage| storage.change(&first, &second, change))?;
+        self.assign(&IndexTarget::View(self.alias()), &result)
+    }
+
     fn overwrite(&self, result: Self) -> Result<(), TensorError> {
         if self.is_contiguous() && self.numel() == self.storage.len() {
             let data = result.dense()?;

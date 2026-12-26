@@ -38,6 +38,19 @@ def results(dtype):
     for output in outputs:
         (output * output).sum().backward()
     collected += [numbers(leaf.grad) for leaf in (x, y, images, *norm.parameters(), *conv.parameters())]
+    bias = rustorch.randn(700, dtype=dtype).requires_grad_(True)
+    (x.detach() * 2.0 + bias).sum().backward()  # A gradient that is repeated or summed over the rows.
+    collected.append(numbers(bias.grad))
+    for name in ("sum", "mean", "amax", "amin", "prod"):
+        collected += [numbers(getattr(x, name)(*dims)) for dims in ((), (0,), (1,))]
+        collected += [numbers(getattr(images, name)(*dims)) for dims in ((0,), (1,), (2,), (3,))]
+    collected += [numbers(x.argmax(0)), numbers(x.argmin(1)), numbers(images.argmax(2))]
+    for optimizer in (rustorch.optim.AdamW([x], lr=0.1), rustorch.optim.Adam([y], lr=0.1, amsgrad=True), rustorch.optim.SGD([images], lr=0.1, momentum=0.9)):
+        optimizer.step()
+        optimizer.step()
+    collected += [numbers(parameter) for parameter in (x, y, images)]
+    rows = rustorch.cat([rustorch.arange(300), rustorch.arange(300)])
+    collected += [numbers(x[rows]), numbers(x.transpose(0, 1)[rows])]
     integers = rustorch.arange(210_000).reshape(300, 700)
     return [*collected, numbers(x > y), numbers(integers @ integers.transpose(0, 1)), numbers(integers.to(dtype))]
 

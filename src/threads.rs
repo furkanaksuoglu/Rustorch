@@ -144,6 +144,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// More threads than any computer has fast cores for one operation, to protect the system from a
+/// wrong number.
+const MOST_THREADS: usize = 256;
+
 /// The endless loop of a helper.
 fn help() {
     loop {
@@ -176,7 +180,7 @@ fn help() {
 
 /// Call `task` once with every number below `parts`, on several threads if there are any.
 fn run(parts: usize, task: &(dyn Fn(usize) + Sync)) {
-    let threads = get_num_threads().min(parts);
+    let threads = get_num_threads().min(parts).min(MOST_THREADS);
     if threads <= 1 || INSIDE.get() {
         return (0..parts).for_each(task);
     }
@@ -235,7 +239,7 @@ fn run(parts: usize, task: &(dyn Fn(usize) + Sync)) {
 }
 
 /// The number of parts for `len` elements, if fewer than `grain` are not worth a thread.
-fn parts_of(len: usize, grain: usize) -> usize {
+pub fn parts_of(len: usize, grain: usize) -> usize {
     let (useful, threads) = (len / grain.max(1), get_num_threads());
     // Two for each thread, so that a slow core does not hold up the others.
     if useful < 2 || threads == 1 {

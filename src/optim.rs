@@ -1,6 +1,6 @@
 //! Optimizers, which update parameters from the gradients that `backward` collected.
 
-use crate::{Tensor, TensorError, no_grad};
+use crate::{Change, Tensor, TensorError, no_grad};
 
 /// What all optimizers can do.
 pub trait Optimizer {
@@ -262,69 +262,52 @@ fn adam_update(
     parameter: &Tensor,
     state: &mut Option<AdamState>,
 ) -> Result<(), TensorError> {
-    let previous = state.as_ref();
-    let Some(mut gradient) = gradient(parameter, previous.map(|state| &state.average))? else {
+    let average = state.as_ref().map(|state| &state.average);
+    let Some(mut gradient) = gradient(parameter, average)? else {
         return Ok(());
     };
-    let mut start = parameter.alias();
+    let mut keep = 1.0;
     if options.maximize {
         gradient = gradient.neg()?;
     }
     if options.weight_decay != 0.0 {
         if options.decoupled_weight_decay {
-            start = start.mul_scalar(1.0 - options.lr * options.weight_decay)?;
+            keep = 1.0 - options.lr * options.weight_decay;
         } else {
-            gradient = gradient.add(&start.mul_scalar(options.weight_decay)?)?;
+            gradient = gradient.add(&parameter.mul_scalar(options.weight_decay)?)?;
         }
     }
 
-    let zeros;
-    let (steps, average, square) = match previous {
-        Some(state) => (state.steps, &state.average, &state.square),
-        None => {
-            zeros = Tensor::zeros_dtype(parameter.shape.clone(), parameter.dtype())?;
-            (0, &zeros, &zeros)
-        }
+    let zeros = || Tensor::zeros_dtype(parameter.shape.clone(), parameter.dtype());
+    let state = match state {
+        Some(state) => state,
+        None => state.insert(AdamState {
+            steps: 0,
+            average: zeros()?,
+            square: zeros()?,
+            largest: options.amsgrad.then(zeros).transpose()?,
+        }),
     };
-    let steps = steps.saturating_add(1);
+    state.steps = state.steps.saturating_add(1);
     let [beta1, beta2] = options.betas;
-    let average = lerp(average, &gradient, 1.0 - beta1)?;
-    let square = square
-        .mul_scalar(beta2)?
-        .add(&gradient.mul_scalar(1.0 - beta2)?.mul(&gradient)?)?;
-    let largest = match (options.amsgrad, previous.and_then(|s| s.largest.as_ref())) {
-        (false, _) => None,
-        (true, None) => Some(square.alias()),
-        (true, Some(largest)) => Some(largest.maximum(&square)?),
-    };
+    let change = Change::Towards(1.0 - beta1);
+    state.average.change(&gradient, &gradient, change)?;
+    let change = Change::AverageSquare(beta2);
+    state.square.change(&gradient, &gradient, change)?;
+    if let Some(largest) = &mut state.largest {
+        *largest = largest.maximum(&state.square)?;
+    }
 
     // The averages start at 0, so the first ones are too small by these factors.
     // `powf` rounds like PyTorch's `beta ** step`, unlike `powi`.
-    let correction1 = 1.0 - beta1.powf(f64::from(steps));
-    let correction2 = 1.0 - beta2.powf(f64::from(steps));
-    let scale = largest
-        .as_ref()
-        .unwrap_or(&square)
-        .sqrt()?
-        .div_scalar(correction2.sqrt())?
-        .add_scalar(options.eps)?;
-    let change = average.mul_scalar(options.lr / correction1)?.div(&scale)?;
-    parameter.overwrite(start.sub(&change)?)?;
-    *state = Some(AdamState {
-        steps,
-        average,
-        square,
-        largest,
-    });
-    Ok(())
-}
-
-/// `start + weight * (end - start)`, computed from the nearer end as PyTorch does.
-fn lerp(start: &Tensor, end: &Tensor, weight: f64) -> Result<Tensor, TensorError> {
-    let distance = end.sub(start)?;
-    if weight < 0.5 {
-        start.add(&distance.mul_scalar(weight)?)
-    } else {
-        end.sub(&distance.mul_scalar(1.0 - weight)?)
-    }
+    let correction1 = 1.0 - beta1.powf(f64::from(state.steps));
+    let correction2 = 1.0 - beta2.powf(f64::from(state.steps));
+    let change = Change::AdamStep {
+        keep,
+        rate: options.lr / correction1,
+        correction: correction2.sqrt(),
+        eps: options.eps,
+    };
+    let square = state.largest.as_ref().unwrap_or(&state.square);
+    parameter.change(&state.average, square, change)
 }

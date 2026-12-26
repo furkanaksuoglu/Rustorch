@@ -65,6 +65,10 @@ pub(crate) enum Rule {
         log: bool,
         result: Saved,
     },
+    /// `layer_norm` over rows of this length, saving the result and the scale of each row.
+    Normalize(usize, Saved),
+    /// `embedding`: the row of the weights that each row of the result comes from.
+    Rows(Mutex<Option<Arc<Vec<usize>>>>),
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
     Mean(Vec<usize>),
@@ -512,6 +516,27 @@ impl Node {
                 // A caller can change the public `shape` of a view after it was recorded.
                 part.validate()?;
                 result.assign(&IndexTarget::View(part), &gradient)?;
+                vec![Some(result)]
+            }
+            Rule::Normalize(len, saved) => {
+                let [output, scales] = take(saved)?;
+                let (output, scales) = (one(output)?.dense()?, one(scales)?.dense()?);
+                let storage = gradient
+                    .dense()?
+                    .normalize_rows_gradient(&output, &scales, *len)?;
+                vec![Some(Tensor {
+                    storage: storage.into(),
+                    ..gradient.snapshot()?
+                })]
+            }
+            Rule::Rows(rows) => {
+                let rows = take_saved(rows, retain_graph, Arc::clone)?;
+                let input = &self.inputs[0];
+                let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                let values = gradient.dense()?;
+                result.storage = values
+                    .add_rows(&rows, input.shape[1], result.numel())?
+                    .into();
                 vec![Some(result)]
             }
             Rule::Windows(windows) => {

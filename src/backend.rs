@@ -1,6 +1,7 @@
 //! Backend-owned storage and kernel dispatch.
 
 use crate::TensorError;
+use crate::vecmath;
 use std::alloc::{Layout, alloc_zeroed};
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -516,14 +517,14 @@ impl Arith for i64 {
     }
 }
 
-// The C math library, which `std` links too; its own `erf` is not stable yet.
+// The C math library, which `std` links too; its own `erf` is not stable yet. shortcut: one
+// number at a time; write a vector `erf` for f64 if float64 `gelu` must be fast.
 unsafe extern "C" {
     fn erf(x: f64) -> f64;
-    fn erff(x: f32) -> f32;
 }
 
 macro_rules! float_arith {
-    ($($type:ty, $erf:ident);*) => {$(
+    ($($type:ty, $math:ident, $erf:expr);*) => {$(
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -590,7 +591,7 @@ macro_rules! float_arith {
                 unreachable!("bitwise operations on floats are rejected by Tensor")
             }
             fn exp(self) -> Self {
-                <$type>::exp(self)
+                vecmath::$math::exp(self)
             }
             fn ln(self) -> Self {
                 <$type>::ln(self)
@@ -599,17 +600,17 @@ macro_rules! float_arith {
                 <$type>::sqrt(self)
             }
             fn tanh(self) -> Self {
-                <$type>::tanh(self)
+                vecmath::$math::tanh(self)
             }
             fn erf(self) -> Self {
-                // SAFETY: this C function takes and returns plain numbers.
-                unsafe { $erf(self) }
+                $erf(self)
             }
         }
     )*};
 }
 
-float_arith!(f32, erff; f64, erf);
+// SAFETY: this C function takes and returns plain numbers.
+float_arith!(f32, single, vecmath::erf; f64, double, |x| unsafe { erf(x) });
 
 /// Whole-tensor reductions producing one value of the input dtype.
 #[derive(Clone, Copy, Debug)]
@@ -696,6 +697,21 @@ fn pairwise_sum<T: Arith>(values: &[T]) -> T {
         let (left, right) = values.split_at(values.len() / 2);
         pairwise_sum(left).add(pairwise_sum(right))
     }
+}
+
+/// The sum of `left[i] * right[i]`, added in the order of `pairwise_sum`.
+fn sum_of_products<T: Arith>(left: &[T], right: &[T]) -> T {
+    const BLOCK: usize = 16 * SIDE_BY_SIDE;
+    if left.len() > BLOCK {
+        let middle = left.len() / 2;
+        let ((a, b), (c, d)) = (left.split_at(middle), right.split_at(middle));
+        return sum_of_products(a, c).add(sum_of_products(b, d));
+    }
+    let mut products = [T::ZERO; BLOCK];
+    for ((product, &x), &y) in products.iter_mut().zip(left).zip(right) {
+        *product = x.mul(y);
+    }
+    pairwise_sum(&products[..left.len()])
 }
 
 /// Add the rows of `input` that start at `offsets` to `sums`, which must be zeros, in the order
@@ -1649,6 +1665,21 @@ impl Storage {
             }
             let mut exps = reserve(len)?;
             for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
+                if inner == 1 {
+                    // The usual case, without steps so that it vectorizes.
+                    let max = extremum(input, |x, best| x > best, T::maximum);
+                    let exps = output.iter_mut().zip(input);
+                    exps.for_each(|(y, &x)| *y = x.sub(max).exp());
+                    let sum = pairwise_sum(output);
+                    if log {
+                        let sum = sum.ln();
+                        let output = output.iter_mut().zip(input);
+                        output.for_each(|(y, &x)| *y = x.sub(max).sub(sum));
+                    } else {
+                        output.iter_mut().for_each(|y| *y = y.div(sum));
+                    }
+                    continue;
+                }
                 for start in 0..inner {
                     let group = || input[start..].iter().step_by(inner).copied();
                     // Subtracting the largest element keeps `exp` from overflowing.
@@ -1674,6 +1705,113 @@ impl Storage {
             CpuData::Float32(input) => CpuData::Float32(compute(input, len, inner, log)?),
             CpuData::Float64(input) => CpuData::Float64(compute(input, len, inner, log)?),
             _ => return Err(TensorError("softmax needs a float dtype".into())),
+        }))
+    }
+
+    /// Scale each row of `len` elements to mean 0 and variance 1, adding `eps` to the variance.
+    /// Also returns what each row was multiplied by.
+    pub fn normalize_rows(&self, len: usize, eps: f64) -> Result<(Self, Self), TensorError> {
+        fn compute<T: Arith>(
+            input: &[T],
+            len: usize,
+            eps: T,
+        ) -> Result<(Vec<T>, Vec<T>), TensorError> {
+            let mut output = reserve(input.len())?;
+            let mut scales = reserve(input.len() / len)?;
+            for row in input.chunks_exact(len) {
+                let start = output.len();
+                let mean = pairwise_sum(row).div_len(len);
+                output.extend(row.iter().map(|&x| x.sub(mean)));
+                let output = &mut output[start..];
+                // Twice, because the first mean is rounded: equal numbers must become exactly 0.
+                let mean = pairwise_sum(output).div_len(len);
+                output.iter_mut().for_each(|x| *x = x.sub(mean));
+                let variance = sum_of_products(output, output).div_len(len);
+                let scale = T::ONE.div(variance.add(eps).sqrt());
+                output.iter_mut().for_each(|x| *x = x.mul(scale));
+                scales.push(scale);
+            }
+            Ok((output, scales))
+        }
+        let Self::Cpu(input) = self;
+        let (output, scales) = match input {
+            _ if len == 0 || self.len() == 0 => (input.clone(), input.clone()),
+            CpuData::Float32(input) => {
+                let (output, scales) = compute(input, len, eps as f32)?;
+                (CpuData::Float32(output), CpuData::Float32(scales))
+            }
+            CpuData::Float64(input) => {
+                let (output, scales) = compute(input, len, eps)?;
+                (CpuData::Float64(output), CpuData::Float64(scales))
+            }
+            _ => return Err(TensorError("layer_norm needs a float dtype".into())),
+        };
+        Ok((Self::Cpu(output), Self::Cpu(scales)))
+    }
+
+    /// The gradient of the input of `normalize_rows` from the gradient of its output, `self`.
+    pub fn normalize_rows_gradient(
+        &self,
+        output: &Self,
+        scales: &Self,
+        len: usize,
+    ) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(
+            gradient: &[T],
+            output: &[T],
+            scales: &[T],
+            len: usize,
+        ) -> Result<Vec<T>, TensorError> {
+            let mut result = reserve(gradient.len())?;
+            let rows = gradient.chunks_exact(len).zip(output.chunks_exact(len));
+            for ((gradient, output), &scale) in rows.zip(scales) {
+                // Moving or stretching a whole row changes nothing, so remove those parts.
+                let mean = pairwise_sum(gradient).div_len(len);
+                let stretch = sum_of_products(gradient, output).div_len(len);
+                let pairs = gradient.iter().zip(output);
+                result.extend(pairs.map(|(&g, &y)| g.sub(mean).sub(y.mul(stretch)).mul(scale)));
+            }
+            Ok(result)
+        }
+        let (Self::Cpu(gradient), Self::Cpu(output), Self::Cpu(scales)) = (self, output, scales);
+        Ok(Self::Cpu(match (gradient, output, scales) {
+            _ if len == 0 || self.len() == 0 => gradient.clone(),
+            (CpuData::Float32(g), CpuData::Float32(y), CpuData::Float32(s)) => {
+                CpuData::Float32(compute(g, y, s, len)?)
+            }
+            (CpuData::Float64(g), CpuData::Float64(y), CpuData::Float64(s)) => {
+                CpuData::Float64(compute(g, y, s, len)?)
+            }
+            _ => {
+                return Err(TensorError(
+                    "layer_norm gradients must share a dtype".into(),
+                ));
+            }
+        }))
+    }
+
+    /// The rows of `width` elements at the given positions.
+    pub fn take_rows(&self, rows: &[usize], width: usize) -> Result<Self, TensorError> {
+        Ok(keep_dtype!(self, input => {
+            let mut output = reserve(rows.len() * width)?;
+            for &row in rows {
+                output.extend_from_slice(&input[row * width..(row + 1) * width]);
+            }
+            output
+        }))
+    }
+
+    /// The reverse of `take_rows`: add the rows of `self` to `len` zeros.
+    pub fn add_rows(&self, rows: &[usize], width: usize, len: usize) -> Result<Self, TensorError> {
+        Ok(keep_dtype!(self, values => {
+            let mut output = reserve_zeroed(len)?;
+            for (index, &row) in rows.iter().enumerate() {
+                let sums = output[row * width..(row + 1) * width].iter_mut();
+                for (sum, &value) in sums.zip(&values[index * width..(index + 1) * width]) {
+                    *sum = Arith::add(*sum, value);
+                }
+            }
+            output
         }))
     }
 

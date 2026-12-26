@@ -1,6 +1,9 @@
 //! Neural network layers.
 
-use crate::{DType, Tensor, TensorError, TensorIndex};
+use crate::autograd::{self, Rule};
+use crate::backend::Storage;
+use crate::{DType, Tensor, TensorError, layout};
+use std::sync::{Arc, Mutex};
 
 /// `input @ weight.t() + bias`, for an input of shape (..., in).
 pub fn linear(
@@ -18,7 +21,7 @@ pub fn linear(
 /// The rows of `weight` at the int64 positions in `input`, always as a copy. The result has the
 /// shape of `input` followed by the length of a row.
 pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError> {
-    let &[rows, _] = &weight.shape[..] else {
+    let &[rows, width] = &weight.shape[..] else {
         return Err(TensorError("'weight' must be 2-D".into()));
     };
     if input.dtype() != DType::Int64 {
@@ -38,12 +41,22 @@ pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError>
     {
         return Err(TensorError("index out of range in self".into()));
     }
-    let found = weight.index(&[TensorIndex::Tensor(input)])?;
-    // A zero-dimensional index gives a view of the weights.
-    Ok(if input.ndim() == 0 {
-        found.clone()
-    } else {
-        found
+    let rows: Vec<usize> = positions
+        .iter()
+        .map(|&position| position as usize)
+        .collect();
+    let mut shape = input.shape.clone();
+    shape.push(width);
+    let (_, strides) = layout(&shape)?;
+    Tensor {
+        storage: weight.dense()?.take_rows(&rows, width)?.into(),
+        offset: 0,
+        node: None,
+        shape,
+        strides,
+    }
+    .recorded(&[weight], |_| {
+        Ok(Rule::Rows(Mutex::new(Some(Arc::new(rows)))))
     })
 }
 
@@ -114,15 +127,25 @@ pub fn layer_norm(
             input.shape
         )));
     }
-    // shortcut: up to ten steps with a new tensor each; write one kernel if this must be fast.
-    let dims: Vec<isize> = (1..=normalized_shape.len() as isize)
-        .map(|dim| -dim)
-        .collect();
-    let center = |tensor: &Tensor| tensor.sub(&tensor.mean_dims(&dims, true)?);
-    // Twice, because the first mean is rounded: equal numbers must become exactly 0.
-    let centered = center(&center(input)?)?;
-    let variance = centered.square()?.mean_dims(&dims, true)?;
-    let mut output = centered.div(&variance.add_scalar(eps)?.sqrt()?)?;
+    let len = normalized_shape.iter().product();
+    let (output, scales) = input.dense()?.normalize_rows(len, eps)?;
+    let new = |storage: Storage, shape: Vec<usize>| -> Result<Tensor, TensorError> {
+        Ok(Tensor {
+            storage: storage.into(),
+            offset: 0,
+            node: None,
+            strides: layout(&shape)?.1,
+            shape,
+        })
+    };
+    let rows = scales.len();
+    let mut output = new(output, input.shape.clone())?.recorded(&[input], |output| {
+        let scales = new(scales, vec![rows])?;
+        Ok(Rule::Normalize(
+            len,
+            autograd::save_with_result(output, &scales)?,
+        ))
+    })?;
     if let Some(weight) = weight {
         output = output.mul(weight)?;
     }

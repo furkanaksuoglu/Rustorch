@@ -25,6 +25,7 @@ mod nn;
 mod optim;
 mod random;
 mod safetensors;
+mod vecmath;
 use autograd::Rule;
 pub use autograd::no_grad;
 use backend::{BinaryOp, BroadcastLayout, ReduceOp, SharedStorage, Storage, UnaryOp, reserve};

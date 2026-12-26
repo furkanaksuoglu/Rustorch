@@ -696,6 +696,41 @@ fn gather_reduce<T: Arith>(
     Ok(output)
 }
 
+/// A matrix product is computed in tiles of `ROWS` rows and `GROUPS` groups of `LANES` columns,
+/// which fit in CPU registers. Compilers only use vector instructions here if the columns are
+/// grouped; measure the speed of both float dtypes after any change.
+const ROWS: usize = 4;
+const GROUPS: usize = 2;
+const LANES: usize = 4;
+const COLUMNS: usize = GROUPS * LANES;
+/// With fewer rows, copying the columns into panels takes longer than it saves.
+const ROWS_TO_PACK: usize = 12;
+type TileRow<T> = [[T; LANES]; GROUPS];
+
+/// Multiply `R` rows by a panel of columns. Every result adds its products one by one from
+/// +0.0, in order, so the size of the tile does not change the rounding.
+#[inline(never)]
+fn tile<T: Arith, const R: usize>(left: [&[T]; R], panel: &[TileRow<T>]) -> [TileRow<T>; R] {
+    let left = left.map(|row| &row[..panel.len()]);
+    let mut sums = [[[T::ZERO; LANES]; GROUPS]; R];
+    for (index, right) in panel.iter().enumerate() {
+        for (sums, row) in sums.iter_mut().zip(left) {
+            for (sums, right) in sums.iter_mut().zip(right) {
+                *sums = add_scaled(*sums, row[index], right);
+            }
+        }
+    }
+    sums
+}
+
+#[inline(always)]
+fn add_scaled<T: Arith>(mut sums: [T; LANES], scale: T, values: &[T; LANES]) -> [T; LANES] {
+    for (sum, &value) in sums.iter_mut().zip(values) {
+        *sum = sum.add(scale.mul(value));
+    }
+    sums
+}
+
 /// Multiply row-major `m x k` and `k x n` matrices, a pair for each of the `starts` in `left`
 /// and `right`, into `m x n` matrices one after the other.
 fn matmul_values<T: Arith>(
@@ -706,16 +741,43 @@ fn matmul_values<T: Arith>(
 ) -> Result<Vec<T>, TensorError> {
     // Accumulating from +0.0 matches PyTorch's sign for zero results.
     let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
+    // Integer sums may be reordered, so the compiler vectorizes a single column by itself.
+    let in_tiles = m >= ROWS_TO_PACK && (n > 1 || T::DTYPE != DType::Int64);
+    let mut panel: Vec<TileRow<T>> = reserve(if in_tiles { k } else { 0 })?;
     let matrices = output.chunks_exact_mut(m * n);
     for (matrix, &(left_start, right_start)) in matrices.zip(starts) {
         let left = &left[left_start..left_start + m * k];
         let right = &right[right_start..right_start + k * n];
-        // i-p-j order streams contiguous rows of both `right` and `output`.
-        for (row, left_row) in matrix.chunks_exact_mut(n).zip(left.chunks_exact(k)) {
-            for (&scale, right_row) in left_row.iter().zip(right.chunks_exact(n)) {
-                for (out, &value) in row.iter_mut().zip(right_row) {
-                    *out = out.add(scale.mul(value));
+        if !in_tiles {
+            // This order reads and writes whole rows.
+            for (row, left_row) in matrix.chunks_exact_mut(n).zip(left.chunks_exact(k)) {
+                for (&scale, right_row) in left_row.iter().zip(right.chunks_exact(n)) {
+                    for (out, &value) in row.iter_mut().zip(right_row) {
+                        *out = out.add(scale.mul(value));
+                    }
                 }
+            }
+            continue;
+        }
+        for start in (0..n).step_by(COLUMNS) {
+            let width = COLUMNS.min(n - start);
+            panel.clear();
+            panel.extend(right.chunks_exact(n).map(|row| {
+                let mut packed = [[T::ZERO; LANES]; GROUPS];
+                packed.as_flattened_mut()[..width].copy_from_slice(&row[start..start + width]);
+                packed
+            }));
+            let mut write = |row: usize, sums: &TileRow<T>| {
+                matrix[row * n + start..][..width].copy_from_slice(&sums.as_flattened()[..width]);
+            };
+            let left_row = |row: usize| &left[row * k..(row + 1) * k];
+            let tiled = m - m % ROWS;
+            for row in (0..tiled).step_by(ROWS) {
+                let sums = tile::<T, ROWS>(std::array::from_fn(|i| left_row(row + i)), &panel);
+                (0..ROWS).for_each(|i| write(row + i, &sums[i]));
+            }
+            for row in tiled..m {
+                write(row, &tile([left_row(row)], &panel)[0]);
             }
         }
     }
@@ -1416,6 +1478,38 @@ mod tests {
             assert_eq!(visited, expected, "{shape:?} {strides:?}");
             assert_eq!(runs, expected_runs, "{shape:?} {strides:?}");
         }
+    }
+
+    #[test]
+    fn matmul_tiles_equal_adding_the_products_in_order() {
+        fn check<T: Arith + std::fmt::Debug>(number: fn(usize) -> T) {
+            for m in [1, 11, 12, 13, 14, 15, 16] {
+                for (k, n) in [(1, 1), (3, 7), (5, 8), (4, 9), (17, 19)] {
+                    let left: Vec<T> = (0..2 * m * k).map(number).collect();
+                    let right: Vec<T> = (0..2 * k * n).map(|i| number(i + 5)).collect();
+                    let starts = [(m * k, 0), (0, k * n)];
+                    let result = matmul_values(&left, &right, (m, k, n), &starts).unwrap();
+                    let mut expected = Vec::new();
+                    for (left_start, right_start) in starts {
+                        for (row, column) in (0..m).flat_map(|i| (0..n).map(move |j| (i, j))) {
+                            expected.push((0..k).fold(T::ZERO, |sum, p| {
+                                let value = left[left_start + row * k + p];
+                                sum.add(value.mul(right[right_start + p * n + column]))
+                            }));
+                        }
+                    }
+                    // The text also shows the sign of a zero.
+                    let (result, expected) = (format!("{result:?}"), format!("{expected:?}"));
+                    assert_eq!(result, expected, "{m} x {k} x {n}");
+                }
+            }
+        }
+        // Thirds are rounded, so another order of adding would give other results.
+        check(|i| ((i * 7 + 3) % 23) as f32 / 3.0 - 3.0);
+        check(|i| ((i * 7 + 3) % 23) as f64 / 3.0 - 3.0);
+        check(|i| (i as i64 * 7 + 3) % 23 - 11);
+        check(|i| i % 3 == 0);
+        check(|i| if i % 5 == 0 { -0.0 } else { (i % 7) as f32 });
     }
 
     #[test]

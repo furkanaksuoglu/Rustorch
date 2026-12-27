@@ -4,6 +4,7 @@
 //! the inputs' nodes and what the derivative needs. `Tensor::backward` visits the nodes from
 //! the newest to the oldest, so every node has its whole gradient before it passes it on.
 
+use crate::attention::Attention;
 use crate::backend::{Regions, Resizing, Storage, UnaryOp, Windows};
 use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
@@ -55,9 +56,13 @@ pub(crate) enum Rule {
     /// `left ** right`, saving both.
     Pow(Saved),
     Matmul(Saved),
+    /// Saves the queries and keys, then the values and the shares.
+    Attention(Attention, Box<[Saved; 2]>),
     Neg,
     /// Saves the input for `abs`, `square` and `log`, otherwise the result.
     Unary(UnaryOp, Saved),
+    /// A function of each element, saving its slope there.
+    Slope(Saved),
     /// `1 / input`, saving the result.
     Reciprocal(Saved),
     /// `softmax`, or `log_softmax` if `log`.
@@ -269,6 +274,16 @@ pub(crate) fn saved_quotient(left: &Tensor, right: &Tensor) -> Result<Saved, Ten
     Ok(Mutex::new(Some([left, Some(right.snapshot()?)])))
 }
 
+/// Keep two values that no later write can change.
+pub(crate) fn keep(values: [Tensor; 2]) -> Saved {
+    Mutex::new(Some(values.map(Some)))
+}
+
+/// Keep the slope of a function, which nothing else can change.
+pub(crate) fn save_slope(slope: Option<Tensor>) -> Saved {
+    Mutex::new(Some([slope, None]))
+}
+
 /// Save the one value that a derivative needs.
 pub(crate) fn save(tensor: &Tensor) -> Result<Saved, TensorError> {
     Ok(Mutex::new(Some([Some(tensor.snapshot()?), None])))
@@ -377,6 +392,26 @@ fn add_up(earlier: Tensor, gradient: &Tensor) -> Result<Tensor, TensorError> {
     }
 }
 
+/// Add the `gradient` of a part, which `Rule::Slice` describes, to the gradient of the whole input
+/// without going through all of it. False if other tensors use that memory.
+fn add_part(
+    whole: &Tensor,
+    gradient: &Tensor,
+    offset: usize,
+    strides: &[usize],
+) -> Result<bool, TensorError> {
+    let alone = whole.storage.tensors() == 1 && whole.storage.is_unshared();
+    if !alone || !whole.owns_all(gradient.dtype()) {
+        return Ok(false);
+    }
+    let part = whole.view_of(offset, gradient.shape.clone(), strides.to_vec());
+    // A caller can change the public `shape` of a view after it was recorded.
+    part.validate()?;
+    let sum = part.add(gradient)?;
+    whole.assign(&IndexTarget::View(part), &sum)?;
+    Ok(true)
+}
+
 /// A tensor like `gradient`, computed by `kernel` from its values and those of `saved`.
 fn combine(
     gradient: &Tensor,
@@ -451,6 +486,28 @@ fn matmul_gradients(
         }
         let gradient = with_shape(gradient, &shape)?;
         let for_left = |right: Tensor| {
+            // One matrix on the left, as in a convolution: add up the products as they are made.
+            let batch = &b[..b.len() - 2];
+            if let (&[m, k], Some(&n)) = (&a_matrix[..], b.last())
+                && gradient.shape == [batch, &[m, n]].concat()
+                && right.shape == *b
+                && gradient.dtype() == right.dtype()
+                && right.is_contiguous()
+                && ![m, k, n].contains(&0)
+            {
+                let (gradient, right) = (gradient.dense()?, right.dense()?);
+                let count = batch.iter().product();
+                if let Some(sum) = gradient.matmul_sum(&right, (m, n, k), count)? {
+                    let sum = Tensor {
+                        storage: sum.into(),
+                        offset: 0,
+                        node: None,
+                        shape: vec![m, k],
+                        strides: vec![k, 1],
+                    };
+                    return with_shape(&sum, a);
+                }
+            }
             let result = gradient.matmul(&right.transpose(-1, -2)?)?;
             with_shape(&sum_to(result, a_matrix)?, a)
         };
@@ -547,6 +604,12 @@ impl Node {
                 ]
             }
             Rule::Matmul(saved) => matmul_gradients(&gradient, &self.inputs, take(saved)?)?,
+            Rule::Attention(sizes, saved) => {
+                let [first, second] = &**saved;
+                let ([query, key], [value, shares]) = (take(first)?, take(second)?);
+                let saved = [one(query)?, one(key)?, one(value)?, one(shares)?];
+                sizes.input_gradients(&gradient, saved)?.map(Some).into()
+            }
             Rule::Div(saved) => {
                 let [left, right] = take(saved)?;
                 let right = one(right)?;
@@ -743,6 +806,10 @@ impl Node {
                 gradients
             }
             Rule::Neg => vec![Some(gradient.neg()?)],
+            Rule::Slope(saved) => {
+                let [slope, _] = take(saved)?;
+                vec![Some(gradient.mul(&one(slope)?)?)]
+            }
             Rule::Unary(operation, saved) => {
                 let [value, _] = take(saved)?;
                 vec![Some(combine(
@@ -982,6 +1049,13 @@ impl Tensor {
             }
             visit(&node, &gradient)?;
             if matches!(node.rule, Rule::Leaf(_)) || order == oldest {
+                continue;
+            }
+            if let Rule::Slice(offset, strides) = &node.rule
+                && let Some(input) = &node.inputs[0].node
+                && let Some((_, whole)) = pending.get(&input.order)
+                && add_part(whole, &gradient, *offset, strides)?
+            {
                 continue;
             }
             let gradients = node.input_gradients(gradient, retain_graph)?;

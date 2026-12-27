@@ -171,11 +171,11 @@ numeric_cast!(i64, f32, f64);
 /// How many elements are worth another thread: for operations as cheap as an addition, and for
 /// those like `exp` that take several times longer.
 const CHEAP: usize = 32_768;
-const COSTLY: usize = 4_096;
+pub(super) const COSTLY: usize = 4_096;
 /// The same for sums and extremes, which only read.
 const REDUCED: usize = 65_536;
 /// How many multiplications of a matrix product are worth another thread.
-const PRODUCTS: usize = 65_536;
+pub(super) const PRODUCTS: usize = 65_536;
 
 fn convert<S: Element, T: Element>(
     input: &[S],
@@ -277,7 +277,6 @@ impl SharedStorage {
     }
 
     /// How many tensors see writes to this memory: views, and detached tensors.
-    #[cfg(feature = "python")]
     pub fn tensors(&self) -> usize {
         Arc::strong_count(&self.data)
     }
@@ -457,6 +456,17 @@ pub(super) trait Arith: Element + PartialOrd {
     /// The same for each column, joined with `best`. Returns how many columns it has done.
     fn vector_extremes(_best: &mut [Self], _rows: [&[Self]; 4], _largest: bool) -> usize {
         0
+    }
+    /// Add the product that `multiply` describes to `output` with the math library of the system.
+    /// Returns false if there is none.
+    fn library_product(
+        _output: &mut [Self],
+        _left: &[Self],
+        _right: &[Self],
+        _sizes: (usize, usize, usize),
+        _flipped: [bool; 2],
+    ) -> bool {
+        false
     }
 }
 
@@ -673,6 +683,20 @@ macro_rules! float_arith {
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
+            #[cfg(target_os = "macos")]
+            fn library_product(
+                output: &mut [Self],
+                left: &[Self],
+                right: &[Self],
+                (m, k, n): (usize, usize, usize),
+                flipped: [bool; 2],
+            ) -> bool {
+                let (Ok(m), Ok(k), Ok(n)) = (m.try_into(), k.try_into(), n.try_into()) else {
+                    return false;
+                };
+                accelerate::add_product(output, left, right, (m, k, n), flipped);
+                true
+            }
             fn div_len(self, len: usize) -> Self {
                 self / len as $type
             }
@@ -869,7 +893,7 @@ impl ReduceOp {
 const SIDE_BY_SIDE: usize = 32;
 
 /// The largest or smallest of `values`, which must not be empty.
-fn extremum<T: Arith>(values: &[T], largest: bool) -> T {
+pub(super) fn extremum<T: Arith>(values: &[T], largest: bool) -> T {
     match T::vector_extremum(values, largest) {
         // The sign of zero and NaN, which has many forms, need the exact method.
         Some(result) if result != T::ZERO && !is_nan(&result) => result,
@@ -918,7 +942,7 @@ fn fold_halves<T: Copy, const LEN: usize>(mut parts: [T; LEN], join: impl Fn(T, 
 
 /// Pairwise summation: floating-point error grows with log2(n) rather than n.
 /// Wrapping int64 addition is associative, so the order does not matter there.
-fn pairwise_sum<T: Arith>(values: &[T]) -> T {
+pub(super) fn pairwise_sum<T: Arith>(values: &[T]) -> T {
     pairwise_sum_by(values, values, |x, _| x)
 }
 
@@ -997,7 +1021,11 @@ fn shared_sum<T: Arith>(values: &[T]) -> T {
 
 /// The sum of `term(left[i], right[i])` for two slices of one length.
 #[inline(always)]
-fn pairwise_sum_by<T: Arith>(left: &[T], right: &[T], term: impl Fn(T, T) -> T + Copy) -> T {
+pub(super) fn pairwise_sum_by<T: Arith>(
+    left: &[T],
+    right: &[T],
+    term: impl Fn(T, T) -> T + Copy,
+) -> T {
     // Starting from +0.0 makes an all-negative-zero sum +0.0, as in PyTorch.
     let in_order = |left: &[T], right: &[T]| {
         let pairs = left.iter().zip(right);
@@ -1380,6 +1408,80 @@ fn add_scaled<T: Arith>(mut sums: [T; LANES], scale: T, values: &[T; LANES]) -> 
     sums
 }
 
+/// Some rows of a product whose left matrix has `all_rows`. `matrix` must be zeros.
+fn multiply_rows<T: Arith>(
+    matrix: &mut [T],
+    left: &[T],
+    right: &[T],
+    (all_rows, k, n): (usize, usize, usize),
+) {
+    let m = matrix.len() / n;
+    let mut panel: Vec<TileRow<T>> = Vec::new();
+    // Integer sums may be reordered, so the compiler vectorizes a single column by itself.
+    let in_tiles = all_rows >= ROWS_TO_PACK
+        && (n > 1 || T::DTYPE != DType::Int64)
+        && panel.try_reserve_exact(k).is_ok();
+    if !in_tiles {
+        // This order reads and writes whole rows.
+        for (row, left_row) in matrix.chunks_exact_mut(n).zip(left.chunks_exact(k)) {
+            for (&scale, right_row) in left_row.iter().zip(right.chunks_exact(n)) {
+                for (out, &value) in row.iter_mut().zip(right_row) {
+                    *out = out.add(scale.mul(value));
+                }
+            }
+        }
+        return;
+    }
+    for start in (0..n).step_by(COLUMNS) {
+        let width = COLUMNS.min(n - start);
+        panel.clear();
+        panel.extend(right.chunks_exact(n).map(|row| {
+            let mut packed = [[T::ZERO; LANES]; GROUPS];
+            packed.as_flattened_mut()[..width].copy_from_slice(&row[start..start + width]);
+            packed
+        }));
+        let mut write = |row: usize, sums: &TileRow<T>| {
+            matrix[row * n + start..][..width].copy_from_slice(&sums.as_flattened()[..width]);
+        };
+        let left_row = |row: usize| &left[row * k..(row + 1) * k];
+        let tiled = m - m % ROWS;
+        for row in (0..tiled).step_by(ROWS) {
+            let sums = tile::<T, ROWS>(std::array::from_fn(|i| left_row(row + i)), &panel);
+            (0..ROWS).for_each(|i| write(row + i, &sums[i]));
+        }
+        for row in tiled..m {
+            write(row, &tile([left_row(row)], &panel)[0]);
+        }
+    }
+}
+
+/// `left @ right` for an `m x k` and a `k x n` matrix; a flipped one is stored column by column.
+/// `output` must be zeros. Works on one thread.
+pub(super) fn multiply<T: Arith>(
+    output: &mut [T],
+    left: &[T],
+    right: &[T],
+    (m, k, n): (usize, usize, usize),
+    flipped: [bool; 2],
+) -> Result<(), TensorError> {
+    if T::library_product(output, left, right, (m, k, n), flipped) {
+        return Ok(());
+    }
+    let by_rows = |values: &[T], rows: usize| {
+        let mut output = reserve(values.len())?;
+        for row in 0..rows {
+            output.extend(values.iter().skip(row).step_by(rows));
+        }
+        Ok::<_, TensorError>(output)
+    };
+    let left_rows = flipped[0].then(|| by_rows(left, m)).transpose()?;
+    let right_rows = flipped[1].then(|| by_rows(right, k)).transpose()?;
+    let left = left_rows.as_deref().unwrap_or(left);
+    let right = right_rows.as_deref().unwrap_or(right);
+    multiply_rows(output, left, right, (m, k, n));
+    Ok(())
+}
+
 /// Multiply row-major `m x k` and `k x n` matrices, a pair for each of the `starts` in `left`
 /// and `right`, into `m x n` matrices one after the other.
 fn matmul_values<T: Arith>(
@@ -1388,52 +1490,6 @@ fn matmul_values<T: Arith>(
     (m, k, n): (usize, usize, usize),
     starts: &[(usize, usize)],
 ) -> Result<Vec<T>, TensorError> {
-    /// Some rows of a product whose left matrix has `all_rows`.
-    fn product<T: Arith>(
-        matrix: &mut [T],
-        left: &[T],
-        right: &[T],
-        (all_rows, k, n): (usize, usize, usize),
-    ) {
-        let m = matrix.len() / n;
-        let mut panel: Vec<TileRow<T>> = Vec::new();
-        // Integer sums may be reordered, so the compiler vectorizes a single column by itself.
-        let in_tiles = all_rows >= ROWS_TO_PACK
-            && (n > 1 || T::DTYPE != DType::Int64)
-            && panel.try_reserve_exact(k).is_ok();
-        if !in_tiles {
-            // This order reads and writes whole rows.
-            for (row, left_row) in matrix.chunks_exact_mut(n).zip(left.chunks_exact(k)) {
-                for (&scale, right_row) in left_row.iter().zip(right.chunks_exact(n)) {
-                    for (out, &value) in row.iter_mut().zip(right_row) {
-                        *out = out.add(scale.mul(value));
-                    }
-                }
-            }
-            return;
-        }
-        for start in (0..n).step_by(COLUMNS) {
-            let width = COLUMNS.min(n - start);
-            panel.clear();
-            panel.extend(right.chunks_exact(n).map(|row| {
-                let mut packed = [[T::ZERO; LANES]; GROUPS];
-                packed.as_flattened_mut()[..width].copy_from_slice(&row[start..start + width]);
-                packed
-            }));
-            let mut write = |row: usize, sums: &TileRow<T>| {
-                matrix[row * n + start..][..width].copy_from_slice(&sums.as_flattened()[..width]);
-            };
-            let left_row = |row: usize| &left[row * k..(row + 1) * k];
-            let tiled = m - m % ROWS;
-            for row in (0..tiled).step_by(ROWS) {
-                let sums = tile::<T, ROWS>(std::array::from_fn(|i| left_row(row + i)), &panel);
-                (0..ROWS).for_each(|i| write(row + i, &sums[i]));
-            }
-            for row in tiled..m {
-                write(row, &tile([left_row(row)], &panel)[0]);
-            }
-        }
-    }
     // Accumulating from +0.0 matches PyTorch's sign for zero results.
     let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
     // The threads share the matrices, or the rows of a single one.
@@ -1448,7 +1504,7 @@ fn matmul_values<T: Arith>(
             let starts = &starts[first_row / m..];
             for (matrix, &(left_start, right_start)) in output.chunks_mut(m * n).zip(starts) {
                 let left = &left[left_start + first_row % m * k..][..matrix.len() / n * k];
-                product(
+                multiply_rows(
                     matrix,
                     left,
                     &right[right_start..right_start + k * n],
@@ -1464,11 +1520,12 @@ fn matmul_values<T: Arith>(
 /// It reaches the matrix hardware of Apple's chips, which Rust code cannot use directly.
 #[cfg(target_os = "macos")]
 mod accelerate {
-    use super::{CpuData, Element, Storage, TensorError, reserve_zeroed};
+    use super::{CpuData, Element, Storage, TensorError, reserve, reserve_zeroed};
     use std::ffi::c_int;
+    use std::mem::MaybeUninit;
 
     /// `cblas_sgemm` or `cblas_dgemm`: output = alpha * left @ right + beta * output.
-    type Gemm<T> = unsafe extern "C" fn(
+    pub type Gemm<T> = unsafe extern "C" fn(
         order: c_int,
         transpose_left: c_int,
         transpose_right: c_int,
@@ -1540,75 +1597,118 @@ mod accelerate {
         let sizes = (rows, inner, columns);
         let data = match (left, right) {
             (Storage::Cpu(CpuData::Float32(left)), Storage::Cpu(CpuData::Float32(right))) => {
-                CpuData::Float32(products(
-                    cblas_sgemm,
-                    1.0,
-                    left,
-                    right,
-                    sizes,
-                    starts,
-                    flipped,
-                )?)
+                CpuData::Float32(products(left, right, sizes, starts, flipped)?)
             }
             (Storage::Cpu(CpuData::Float64(left)), Storage::Cpu(CpuData::Float64(right))) => {
-                CpuData::Float64(products(
-                    cblas_dgemm,
-                    1.0,
-                    left,
-                    right,
-                    sizes,
-                    starts,
-                    flipped,
-                )?)
+                CpuData::Float64(products(left, right, sizes, starts, flipped)?)
             }
             _ => return Ok(None),
         };
         Ok(Some(Storage::Cpu(data)))
     }
 
-    fn products<T: Element>(
-        gemm: Gemm<T>,
-        one: T,
+    pub trait Library: Element {
+        const ZERO: Self;
+        const ONE: Self;
+        const GEMM: Gemm<Self>;
+    }
+    impl Library for f32 {
+        const ZERO: Self = 0.0;
+        const ONE: Self = 1.0;
+        const GEMM: Gemm<Self> = cblas_sgemm;
+    }
+    impl Library for f64 {
+        const ZERO: Self = 0.0;
+        const ONE: Self = 1.0;
+        const GEMM: Gemm<Self> = cblas_dgemm;
+    }
+
+    fn products<T: Library>(
         left: &[T],
         right: &[T],
         (m, k, n): (c_int, c_int, c_int),
         starts: &[(usize, usize)],
         flipped: [bool; 2],
     ) -> Result<Vec<T>, TensorError> {
+        let [left_len, right_len, len] =
+            [(m, k), (k, n), (m, n)].map(|(a, b)| a as usize * b as usize);
+        let total = starts.len() * len;
+        // Adding to +0.0 keeps sums from becoming -0.0, which happens for small k. For large
+        // results, writing the zeros first takes longer than it is worth.
+        let large = total >= 4096 && k >= 32;
+        let (mut output, keep) = if large {
+            (reserve::<T>(total)?, T::ZERO)
+        } else {
+            let mut zeros = reserve_zeroed::<T>(total)?;
+            zeros.clear();
+            (zeros, T::ONE)
+        };
+        let slots = output.spare_capacity_mut()[..total].chunks_exact_mut(len);
+        for (matrix, &(left_start, right_start)) in slots.zip(starts) {
+            let left = &left[left_start..left_start + left_len];
+            let right = &right[right_start..right_start + right_len];
+            product(matrix, left, right, (m, k, n), flipped, keep);
+        }
+        // SAFETY: there is room for `total` elements, and there is a start for each matrix, so
+        // that `product` has written all of them.
+        unsafe { output.set_len(total) };
+        Ok(output)
+    }
+
+    /// Add `left @ right` to `output`. No size may be 0.
+    pub fn add_product<T: Library>(
+        output: &mut [T],
+        left: &[T],
+        right: &[T],
+        sizes: (c_int, c_int, c_int),
+        flipped: [bool; 2],
+    ) {
+        // SAFETY: `MaybeUninit<T>` has the layout of `T`, and `product` only writes elements.
+        let output = unsafe { &mut *(std::ptr::from_mut(output) as *mut [MaybeUninit<T>]) };
+        product(output, left, right, sizes, flipped, T::ONE);
+    }
+
+    /// `output = left @ right + keep * output`. With 0 for `keep`, the output is not read.
+    fn product<T: Library>(
+        output: &mut [MaybeUninit<T>],
+        left: &[T],
+        right: &[T],
+        (m, k, n): (c_int, c_int, c_int),
+        flipped: [bool; 2],
+        keep: T,
+    ) {
+        assert!(m > 0 && k > 0 && n > 0);
+        let len = |a: c_int, b: c_int| a as usize * b as usize;
+        assert_eq!(
+            [left.len(), right.len(), output.len()],
+            [len(m, k), len(k, n), len(m, n)]
+        );
         let order = flipped.map(|flipped| if flipped { TRANSPOSED } else { NOT_TRANSPOSED });
         // How far apart the stored rows are: a flipped matrix is stored as k x m or n x k.
         let left_row = if flipped[0] { m } else { k };
         let right_row = if flipped[1] { k } else { n };
-        let [left_len, right_len, len] =
-            [(m, k), (k, n), (m, n)].map(|(a, b)| a as usize * b as usize);
-        let mut output = reserve_zeroed::<T>(starts.len() * len)?;
-        for (matrix, &(left_start, right_start)) in output.chunks_exact_mut(len).zip(starts) {
-            let left = &left[left_start..left_start + left_len];
-            let right = &right[right_start..right_start + right_len];
-            // Adding to the +0.0 of the output (beta = 1) keeps a sum from becoming -0.0.
-            // SAFETY: `gemm` has the C signature of CBLAS. The slices hold exactly the m x k,
-            // k x n and m x n elements that it reads or writes, in either order, and the output is
-            // borrowed mutably, so it does not overlap the inputs. No size is 0.
-            unsafe {
-                gemm(
-                    ROW_MAJOR,
-                    order[0],
-                    order[1],
-                    m,
-                    n,
-                    k,
-                    one,
-                    left.as_ptr(),
-                    left_row,
-                    right.as_ptr(),
-                    right_row,
-                    one,
-                    matrix.as_mut_ptr(),
-                    n,
-                );
-            }
+        // SAFETY: `GEMM` has the C signature of CBLAS. The slices hold exactly the m x k,
+        // k x n and m x n elements that it reads or writes, in either order, as checked above,
+        // and the output is borrowed mutably, so it does not overlap the inputs. No size is 0.
+        // CBLAS does not read the output if beta is 0, so that it may be uninitialized.
+        unsafe {
+            T::GEMM(
+                ROW_MAJOR,
+                order[0],
+                order[1],
+                m,
+                n,
+                k,
+                T::ONE,
+                left.as_ptr(),
+                left_row,
+                right.as_ptr(),
+                right_row,
+                keep,
+                output.as_mut_ptr().cast(),
+                n,
+            );
         }
-        Ok(output)
     }
 }
 
@@ -1723,7 +1823,7 @@ impl Windows {
 }
 
 /// `value` in the dtype of a tensor.
-fn rounded<T: Arith>(value: f64) -> T {
+pub(super) fn rounded<T: Arith>(value: f64) -> T {
     T::ZERO.precisely(|_| value)
 }
 
@@ -1769,7 +1869,7 @@ pub(super) fn reserve<T>(len: usize) -> Result<Vec<T>, TensorError> {
 }
 
 /// Allocate initialized positive-zero storage while preserving fallible allocation.
-fn reserve_zeroed<T: Element>(len: usize) -> Result<Vec<T>, TensorError> {
+pub(super) fn reserve_zeroed<T: Element>(len: usize) -> Result<Vec<T>, TensorError> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -2958,6 +3058,90 @@ impl Storage {
         }))
     }
 
+    /// `gelu` of each element in one pass, and its slope there if `with_slope`.
+    pub fn gelu(
+        &self,
+        approximate: bool,
+        with_slope: bool,
+    ) -> Result<(Self, Option<Self>), TensorError> {
+        fn both<T: Arith>(
+            input: &[T],
+            function: impl Fn(T) -> (T, T) + Sync,
+        ) -> Result<(Vec<T>, Vec<T>), TensorError> {
+            let len = input.len();
+            let (mut output, mut slopes) = (reserve(len)?, reserve(len)?);
+            for_rows(
+                (&mut output.spare_capacity_mut()[..len], 1),
+                (&mut slopes.spare_capacity_mut()[..len], 1),
+                COSTLY,
+                |first, output, slopes| {
+                    let pairs = output.iter_mut().zip(slopes);
+                    for ((output, slope), &x) in pairs.zip(&input[first..]) {
+                        let (y, dy) = function(x);
+                        output.write(y);
+                        slope.write(dy);
+                    }
+                },
+            );
+            // SAFETY: there is room for `len` elements in both. `for_rows` has passed on each of
+            // them, and `input` is as long, so that all were written.
+            unsafe {
+                output.set_len(len);
+                slopes.set_len(len);
+            }
+            Ok((output, slopes))
+        }
+        fn compute<T: Arith>(
+            input: &[T],
+            approximate: bool,
+            with_slope: bool,
+        ) -> Result<(Vec<T>, Option<Vec<T>>), TensorError> {
+            use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+            let [one, half] = [1.0, 0.5].map(rounded::<T>);
+            if approximate {
+                let [cubic, scale] = [0.044715, FRAC_2_SQRT_PI * FRAC_1_SQRT_2].map(rounded::<T>);
+                let steeper = rounded::<T>(3.0 * 0.044715);
+                let share = move |x: T| x.add(x.mul(x).mul(x).mul(cubic)).mul(scale).tanh();
+                let value = move |x: T, tanh: T| x.mul(tanh.add(one).mul(half));
+                if !with_slope {
+                    return Ok((convert(input, COSTLY, |x| value(x, share(x)))?, None));
+                }
+                let (output, slopes) = both(input, |x| {
+                    let tanh = share(x);
+                    let inner = one.add(x.mul(x).mul(steeper)).mul(scale);
+                    let change = one.sub(tanh.mul(tanh)).mul(inner).mul(half);
+                    (value(x, tanh), tanh.add(one).mul(half).add(x.mul(change)))
+                })?;
+                return Ok((output, Some(slopes)));
+            }
+            let [scale, density] =
+                [FRAC_1_SQRT_2, FRAC_2_SQRT_PI * FRAC_1_SQRT_2 * 0.5].map(rounded::<T>);
+            let below = move |x: T| x.mul(scale).erf().add(one).mul(half);
+            if !with_slope {
+                return Ok((convert(input, COSTLY, |x| x.mul(below(x)))?, None));
+            }
+            let (output, slopes) = both(input, |x| {
+                let below = below(x);
+                let density = x.mul(x).mul(half).neg().exp().mul(density);
+                (x.mul(below), below.add(x.mul(density)))
+            })?;
+            Ok((output, Some(slopes)))
+        }
+        let Self::Cpu(input) = self;
+        let (output, slopes) = match input {
+            CpuData::Float32(input) => {
+                let (output, slopes) = compute(input, approximate, with_slope)?;
+                (CpuData::Float32(output), slopes.map(CpuData::Float32))
+            }
+            CpuData::Float64(input) => {
+                let (output, slopes) = compute(input, approximate, with_slope)?;
+                (CpuData::Float64(output), slopes.map(CpuData::Float64))
+            }
+            _ => return Err(TensorError("gelu needs a float dtype".into())),
+        };
+        Ok((Self::Cpu(output), slopes.map(Self::Cpu)))
+    }
+
     /// Change the elements in place for a step of an optimizer. `first` and `second` have the
     /// same length and dtype.
     pub fn change(
@@ -3349,6 +3533,46 @@ impl Storage {
             ));
         }
         same_dtype!(self, other, (left, right) => matmul_values(left, right, sizes, starts)?)
+    }
+
+    /// The sum of the products of `count` row-major `m x k` matrices and `n x k` matrices that are
+    /// read as `k x n`, without memory for each product. None if there is no library for this.
+    pub fn matmul_sum(
+        &self,
+        other: &Self,
+        (m, k, n): (usize, usize, usize),
+        count: usize,
+    ) -> Result<Option<Self>, TensorError> {
+        fn compute<T: Arith>(
+            left: &[T],
+            right: &[T],
+            (m, k, n): (usize, usize, usize),
+            count: usize,
+        ) -> Result<Option<Vec<T>>, TensorError> {
+            let mut output = reserve_zeroed(m * n)?;
+            for index in 0..count {
+                let left = &left[index * m * k..(index + 1) * m * k];
+                let right = &right[index * n * k..(index + 1) * n * k];
+                if !T::library_product(&mut output, left, right, (m, k, n), [false, true]) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(output))
+        }
+        let sizes = (m, k, n);
+        if !reads_flipped(self.dtype(), sizes) {
+            return Ok(None);
+        }
+        Ok(match (self, other) {
+            (Self::Cpu(CpuData::Float32(left)), Self::Cpu(CpuData::Float32(right))) => {
+                compute(left, right, sizes, count)?.map(CpuData::Float32)
+            }
+            (Self::Cpu(CpuData::Float64(left)), Self::Cpu(CpuData::Float64(right))) => {
+                compute(left, right, sizes, count)?.map(CpuData::Float64)
+            }
+            _ => None,
+        }
+        .map(Self::Cpu))
     }
 
     /// Rows of `columns` elements that are 0 outside of the range `keep(row)`.

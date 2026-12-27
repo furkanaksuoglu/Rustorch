@@ -321,3 +321,37 @@ fn safetensors_files_keep_names_and_values() {
         rustorch::Scalar::Float(-0.5)
     );
 }
+
+#[test]
+fn gradients_of_parts_do_not_change_shared_gradients() {
+    let mut leaves = [1.0, 2.0].map(|value| Tensor::from_vec(vec![value; 4], vec![4]).unwrap());
+    leaves
+        .iter_mut()
+        .for_each(|leaf| leaf.set_requires_grad(true).unwrap());
+    let [a, b] = leaves.each_ref().map(|leaf| leaf.mul_scalar(1.0).unwrap());
+    let part = |start| {
+        let range = TensorIndex::Slice {
+            start: Some(start),
+            stop: Some(start + 2),
+            step: 1,
+        };
+        a.index(&[range]).unwrap()
+    };
+    // The parts are older than the sum, which gives `a` and `b` the same gradient first.
+    let parts = part(0)
+        .mul_scalar(3.0)
+        .unwrap()
+        .add(&part(1).mul_scalar(5.0).unwrap())
+        .unwrap();
+    let total = a
+        .add(&b)
+        .unwrap()
+        .sum()
+        .unwrap()
+        .add(&parts.sum().unwrap())
+        .unwrap();
+    total.backward().unwrap();
+    let gradient = |leaf: &Tensor| leaf.grad().unwrap().cpu_values::<f64>().unwrap().to_vec();
+    assert_eq!(gradient(&leaves[0]), [4.0, 9.0, 6.0, 1.0]);
+    assert_eq!(gradient(&leaves[1]), [1.0; 4]);
+}

@@ -1066,6 +1066,19 @@ pub(super) fn py_layer_norm(
 }
 
 #[pyfunction]
+pub(super) fn _attention(
+    query: PyRef<'_, Tensor>,
+    key: PyRef<'_, Tensor>,
+    value: PyRef<'_, Tensor>,
+    causal: bool,
+    scale: Option<f64>,
+) -> PyResult<Tensor> {
+    Ok(crate::scaled_dot_product_attention(
+        &query, &key, &value, causal, scale,
+    )?)
+}
+
+#[pyfunction]
 #[pyo3(name = "embedding")]
 pub(super) fn py_embedding(
     input: PyRef<'_, Tensor>,

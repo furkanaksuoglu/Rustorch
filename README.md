@@ -97,7 +97,7 @@ cargo run --release --example edits
 
 | | Works | Missing |
 |---|---|---|
-| Layers | `Linear`, `Conv1d`, `Conv2d` and `ConvTranspose2d` with all their options, batch, layer, group and instance normalization, pooling, padding, `Upsample`, `Embedding`, `LSTM`, `GRU`, `RNN`, `MultiheadAttention`, `TransformerEncoder`, `Dropout`, the usual activations and containers, your own `Module` classes | `Conv3d`, 3-D pooling, `TransformerDecoder`, packed sequences |
+| Layers | `Linear`, `Conv1d`, `Conv2d` and `ConvTranspose2d` with all their options, batch, layer, group and instance normalization, pooling, padding, `Upsample`, `Embedding`, `LSTM`, `GRU`, `RNN`, `MultiheadAttention`, `Transformer` with its encoder and decoder, `Dropout`, the usual activations and containers, your own `Module` classes | `Conv3d`, 3-D pooling, packed sequences |
 | Training | gradients, `SGD`, `Adam`, `AdamW`, `RMSprop`, `Adagrad`, `Adadelta`, `Adamax`, `NAdam`, `RAdam`, learning rate schedules, the usual losses, gradient clipping, `nn.init` | gradients of gradients, `LBFGS`, your own `autograd.Function`, tensor hooks, mixed precision |
 | Data | `Dataset`, `DataLoader`, samplers, `random_split`, NumPy arrays | `torchvision`; `num_workers` is accepted, but the samples are loaded in one process |
 | Tensors | `bool`, `int64`, `float32`, `float64`; about 250 of the usual operations | other dtypes such as `uint8`, `int32` and `float16`; `linalg` except `norm`, `fft`, `distributions` |

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — Transformer
+
+- Add `nn.Transformer`, `nn.TransformerDecoder` and `nn.TransformerDecoderLayer`, with the parameters, starting weights, masks and results of PyTorch.
+- `MultiheadAttention` checks the shapes of its inputs and masks. Some wrong shapes, such as a `key_padding_mask` with its axes swapped, gave a result before.
+- `TransformerEncoderLayer` called with `is_causal=True` but without a mask is an error now, as in PyTorch.
+- Different from PyTorch: an activation that is a module, such as `nn.GELU()`, is kept in the decoder. PyTorch 2.9.1 changes it to ReLU without a message when the layer is copied, also in `nn.Transformer`. For the results of PyTorch, use `activation="relu"` in a `custom_decoder`.
+- Different from PyTorch: in evaluation, without gradients and with `batch_first=True`, PyTorch's encoder can write zeros where `src_key_padding_mask` leaves positions out. Rustorch computes them as in training.
+
 ## Unreleased — Faster attention, GELU, convolution gradients and LSTM
 
 - `scaled_dot_product_attention` without a mask or dropout is computed by one Rust function with its own gradient, if there are at least 4 matrices. New in Rust: `scaled_dot_product_attention`.

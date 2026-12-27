@@ -1,5 +1,6 @@
 """Recurrent layers and attention, with the parameters and results of PyTorch."""
 
+import copy
 import math
 
 import rustorch._native as rt
@@ -195,6 +196,8 @@ class MultiheadAttention(Module):
     ):
         if is_causal and attn_mask is None:
             raise RuntimeError("Need attn_mask if specifying the is_causal hint.")
+        if query.ndim not in (2, 3) or not query.ndim == key.ndim == value.ndim:
+            raise AssertionError(f"query, key and value must all be 2-D or all 3-D, got {query.ndim}-D, {key.ndim}-D and {value.ndim}-D")
         single = query.ndim == 2
         if single:
             query, key, value = (part.unsqueeze(0) for part in (query, key, value))
@@ -202,6 +205,14 @@ class MultiheadAttention(Module):
         elif not self.batch_first:
             query, key, value = (part.transpose(0, 1) for part in (query, key, value))
         batch, length, _ = query.shape
+        places = key.shape[1]
+        if key.shape[0] != batch or key.shape[:2] != value.shape[:2]:
+            raise RuntimeError(f"the batches or lengths of query, key and value do not fit: {batch}, {list(key.shape[:2])}, {list(value.shape[:2])}")
+        if key_padding_mask is not None and tuple(key_padding_mask.shape) != (batch, places):
+            raise AssertionError(f"expecting key_padding_mask shape of {(batch, places)}, but got {list(key_padding_mask.shape)}")
+        shapes = (length, places), (batch * self.num_heads, length, places)
+        if attn_mask is not None and tuple(attn_mask.shape) not in shapes:
+            raise RuntimeError(f"The shape of attn_mask is {list(attn_mask.shape)}, but should be {shapes[0]} or {shapes[1]}.")
         weights = self.in_proj_weight.chunk(3)
         biases = (None,) * 3 if self.in_proj_bias is None else self.in_proj_bias.chunk(3)
         parts = [
@@ -225,66 +236,137 @@ class MultiheadAttention(Module):
         return output if self.batch_first else output.transpose(0, 1), shares
 
 
-class TransformerEncoderLayer(Module):
+class TransformerLayer(Module):
+    """What the layers of the encoder and the decoder share. `attentions` are the names of their attention layers."""
+
+    attentions = ("self_attn",)
+
     def __init__(
         self, d_model, nhead, dim_feedforward=2048, dropout=0.1, activation="relu", layer_norm_eps=1e-5, batch_first=False, norm_first=False,
         bias=True, device=None, dtype=None,
     ):
         super().__init__()
-        self.self_attn = MultiheadAttention(d_model, nhead, dropout, bias, batch_first=batch_first, device=device, dtype=dtype)
+        # The order decides the starting weights and the order of the parameters.
+        for name in self.attentions:
+            setattr(self, name, MultiheadAttention(d_model, nhead, dropout, bias, batch_first=batch_first, device=device, dtype=dtype))
         self.linear1 = nn.Linear(d_model, dim_feedforward, bias, device, dtype)
         self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_feedforward, d_model, bias, device, dtype)
         self.norm_first = norm_first
-        self.norm1, self.norm2 = (nn.LayerNorm(d_model, layer_norm_eps, bias=bias, device=device, dtype=dtype) for _ in range(2))
-        self.dropout1, self.dropout2 = nn.Dropout(dropout), nn.Dropout(dropout)
+        places = range(1, len(self.attentions) + 2)
+        for place in places:
+            setattr(self, f"norm{place}", nn.LayerNorm(d_model, layer_norm_eps, bias=bias, device=device, dtype=dtype))
+        for place in places:
+            setattr(self, f"dropout{place}", nn.Dropout(dropout))
         if isinstance(activation, str):
             if activation not in ("relu", "gelu"):
                 raise RuntimeError(f"activation should be relu/gelu, not {activation}")
             activation = getattr(F, activation)
         self.activation = activation
 
-    def attend(self, x, mask, padding):
-        return self.dropout1(self.self_attn(x, x, x, padding, False, mask)[0])
+    def add(self, place, x, change):
+        """Adds one change to `x`, with the normalization and the dropout of this place."""
+        norm, dropout = getattr(self, f"norm{place}"), getattr(self, f"dropout{place}")
+        return x + dropout(change(norm(x))) if self.norm_first else norm(x + dropout(change(x)))
 
     def feed(self, x):
-        return self.dropout2(self.linear2(self.dropout(self.activation(self.linear1(x)))))
+        return self.linear2(self.dropout(self.activation(self.linear1(x))))
 
+
+class TransformerEncoderLayer(TransformerLayer):
     def forward(self, src, src_mask=None, src_key_padding_mask=None, is_causal=False):
-        if self.norm_first:
-            src = src + self.attend(self.norm1(src), src_mask, src_key_padding_mask)
-            return src + self.feed(self.norm2(src))
-        src = self.norm1(src + self.attend(src, src_mask, src_key_padding_mask))
-        return self.norm2(src + self.feed(src))
+        src = self.add(1, src, lambda x: self.self_attn(x, x, x, src_key_padding_mask, False, src_mask, is_causal=is_causal)[0])
+        return self.add(2, src, self.feed)
+
+
+class TransformerDecoderLayer(TransformerLayer):
+    attentions = ("self_attn", "multihead_attn")
+
+    def forward(
+        self, tgt, memory, tgt_mask=None, memory_mask=None, tgt_key_padding_mask=None, memory_key_padding_mask=None, tgt_is_causal=False,
+        memory_is_causal=False,
+    ):
+        tgt = self.add(1, tgt, lambda x: self.self_attn(x, x, x, tgt_key_padding_mask, False, tgt_mask, is_causal=tgt_is_causal)[0])
+        tgt = self.add(
+            2, tgt, lambda x: self.multihead_attn(x, memory, memory, memory_key_padding_mask, False, memory_mask, is_causal=memory_is_causal)[0]
+        )
+        return self.add(3, tgt, self.feed)
 
 
 class TransformerEncoder(Module):
     def __init__(self, encoder_layer, num_layers, norm=None, enable_nested_tensor=True, mask_check=True):
         super().__init__()
-        import copy
-
         self.layers = nn.ModuleList([copy.deepcopy(encoder_layer) for _ in range(num_layers)])
         self.num_layers, self.norm = num_layers, norm
 
     def forward(self, src, mask=None, src_key_padding_mask=None, is_causal=None):
-        if is_causal and mask is None:
-            raise RuntimeError("Need attn_mask if specifying the is_causal hint.")
         for layer in self.layers:
-            src = layer(src, src_mask=mask, src_key_padding_mask=src_key_padding_mask)
+            src = layer(src, src_mask=mask, src_key_padding_mask=src_key_padding_mask, is_causal=bool(is_causal))
         return src if self.norm is None else self.norm(src)
 
 
-def square_mask(size, device=None, dtype=None):
-    return full((size, size), -math.inf, dtype=dtype or "float32").triu(1)
+class TransformerDecoder(Module):
+    def __init__(self, decoder_layer, num_layers, norm=None):
+        super().__init__()
+        self.layers = nn.ModuleList([copy.deepcopy(decoder_layer) for _ in range(num_layers)])
+        self.num_layers, self.norm = num_layers, norm
+
+    def forward(
+        self, tgt, memory, tgt_mask=None, memory_mask=None, tgt_key_padding_mask=None, memory_key_padding_mask=None, tgt_is_causal=None,
+        memory_is_causal=False,
+    ):
+        for layer in self.layers:
+            tgt = layer(
+                tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask, tgt_key_padding_mask=tgt_key_padding_mask,
+                memory_key_padding_mask=memory_key_padding_mask, tgt_is_causal=bool(tgt_is_causal), memory_is_causal=memory_is_causal,
+            )
+        return tgt if self.norm is None else self.norm(tgt)
+
+
+class Transformer(Module):
+    def __init__(
+        self, d_model=512, nhead=8, num_encoder_layers=6, num_decoder_layers=6, dim_feedforward=2048, dropout=0.1, activation="relu",
+        custom_encoder=None, custom_decoder=None, layer_norm_eps=1e-5, batch_first=False, norm_first=False, bias=True, device=None, dtype=None,
+    ):
+        super().__init__()
+
+        def stack(whole, layer, count):
+            layer = layer(d_model, nhead, dim_feedforward, dropout, activation, layer_norm_eps, batch_first, norm_first, bias, device, dtype)
+            return whole(layer, count, nn.LayerNorm(d_model, layer_norm_eps, bias=bias, device=device, dtype=dtype))
+
+        self.encoder = stack(TransformerEncoder, TransformerEncoderLayer, num_encoder_layers) if custom_encoder is None else custom_encoder
+        self.decoder = stack(TransformerDecoder, TransformerDecoderLayer, num_decoder_layers) if custom_decoder is None else custom_decoder
+        for parameter in self.parameters():
+            if parameter.ndim > 1:
+                nn.init.xavier_uniform_(parameter)
+        self.d_model, self.nhead, self.batch_first = d_model, nhead, batch_first
+
+    def forward(
+        self, src, tgt, src_mask=None, tgt_mask=None, memory_mask=None, src_key_padding_mask=None, tgt_key_padding_mask=None,
+        memory_key_padding_mask=None, src_is_causal=None, tgt_is_causal=None, memory_is_causal=False,
+    ):
+        batch = 0 if self.batch_first else 1
+        if src.ndim == 3 and src.shape[batch] != tgt.shape[batch]:
+            raise RuntimeError("the batch number of src and tgt must be equal")
+        if src.shape[-1] != self.d_model or tgt.shape[-1] != self.d_model:
+            raise RuntimeError("the feature number of src and tgt must be equal to d_model")
+        memory = self.encoder(src, mask=src_mask, src_key_padding_mask=src_key_padding_mask, is_causal=src_is_causal)
+        return self.decoder(
+            tgt, memory, tgt_mask=tgt_mask, memory_mask=memory_mask, tgt_key_padding_mask=tgt_key_padding_mask,
+            memory_key_padding_mask=memory_key_padding_mask, tgt_is_causal=tgt_is_causal, memory_is_causal=memory_is_causal,
+        )
+
+    @staticmethod
+    def generate_square_subsequent_mask(sz, device=None, dtype=None):
+        on_cpu(device)
+        return full((sz, sz), -math.inf, dtype=dtype or "float32").triu(1)
 
 
 def install():
-    for kind in (RNNBase, RNN, LSTM, GRU, MultiheadAttention, TransformerEncoderLayer, TransformerEncoder):
+    for kind in (
+        RNNBase, RNN, LSTM, GRU, MultiheadAttention, TransformerEncoderLayer, TransformerDecoderLayer, TransformerEncoder, TransformerDecoder,
+        Transformer,
+    ):
         kind.__module__ = "rustorch.nn"
         setattr(nn, kind.__name__, kind)
     F.scaled_dot_product_attention = scaled_dot_product_attention
-    nn.Transformer = type("Transformer", (), {"generate_square_subsequent_mask": staticmethod(square_mask), "__init__": no_transformer})
-
-
-def no_transformer(self, *args, **options):
-    raise NotImplementedError("nn.Transformer is not supported, only TransformerEncoder and TransformerEncoderLayer")

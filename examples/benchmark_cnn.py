@@ -3,23 +3,27 @@
 Run in the development environment on each machine:
     python examples/benchmark_cnn.py --threads 1
     python examples/benchmark_cnn.py --threads 4
+    python examples/benchmark_cnn.py --threads 4 --mnist mnist
 
-The fixed synthetic batch has the shape of MNIST images. Each timed step includes
-clearing gradients, forward, loss, backward and Adam. Installation, data conversion,
-warmup and checking the results are outside the reported timings.
+The default mode times a fixed synthetic batch after warmup. MNIST mode times all
+training steps and measures final accuracy on held-out digits. Each timed step
+includes clearing gradients, forward, loss, backward and Adam. Data conversion
+and evaluation take place outside the timer.
 """
 
 import argparse
 import importlib.metadata
 import math
+from pathlib import Path
 import platform
 import statistics
 import time
 
+import numpy as np
 import rustorch
 import torch
 
-from cnn import make_model
+from cnn import BATCH, SIZE, load, make_model
 
 
 def reference_model():
@@ -39,12 +43,90 @@ def train_step(lib, model, optimizer, images, labels):
     return loss
 
 
+def matched_models(seed):
+    torch.manual_seed(seed)
+    reference = reference_model()
+    candidate = make_model()
+    candidate.load_state_dict({
+        name: rustorch.tensor(value.tolist(), dtype=rustorch.float32)
+        for name, value in reference.state_dict().items()
+    })
+    return {torch: reference, rustorch: candidate}
+
+
+def digit_arrays(folder, split, expected):
+    pictures = load(folder, split)
+    if len(pictures) != expected:
+        raise ValueError(f"{split}: expected {expected} MNIST images, found {len(pictures)}")
+    pixels, labels = zip(*pictures)
+    images = np.frombuffer(b"".join(pixels), dtype=np.uint8).reshape(expected, 1, SIZE, SIZE)
+    return images, np.asarray(labels, dtype=np.int64)
+
+
+def mnist_trial(seed, training, test):
+    models = matched_models(seed)
+    optimizers = {lib: lib.optim.Adam(model.parameters(), lr=0.001) for lib, model in models.items()}
+    order = np.random.default_rng(seed)
+    train_seconds = dict.fromkeys(models, 0.0)
+    images, labels = training
+    for epoch in range(3):
+        indices = order.permutation(len(labels))
+        for batch, start in enumerate(range(0, len(labels), BATCH)):
+            selected = indices[start:start + BATCH]
+            pixels = images[selected].astype(np.float32) / np.float32(255)
+            targets = labels[selected]
+            first = (seed + epoch + batch) % 2
+            for lib in ((torch, rustorch) if first else (rustorch, torch)):
+                x, y = lib.from_numpy(pixels), lib.from_numpy(targets)
+                begin = time.perf_counter()
+                loss = train_step(lib, models[lib], optimizers[lib], x, y)
+                train_seconds[lib] += time.perf_counter() - begin
+                if not math.isfinite(loss.item()):
+                    raise ValueError(f"{lib.__name__}: nonfinite loss at epoch {epoch + 1}, batch {batch}")
+                del loss
+
+    images, labels = test
+    results = {}
+    for lib, model in models.items():
+        model.eval()
+        correct = 0
+        with lib.no_grad():
+            for start in range(0, len(labels), BATCH):
+                x = lib.from_numpy(images[start:start + BATCH].astype(np.float32) / np.float32(255))
+                guesses = model(x).argmax(1).tolist()
+                correct += int(np.count_nonzero(guesses == labels[start:start + BATCH]))
+        results[lib] = (train_seconds[lib], 100 * correct / len(labels))
+        print(f"seed {seed}, {lib.__name__}: {train_seconds[lib]:.3f} training seconds, "
+              f"{correct}/{len(labels)} correct", flush=True)
+    return results
+
+
+def compare_mnist(folder):
+    training = digit_arrays(folder, "train", 60_000)
+    test = digit_arrays(folder, "t10k", 10_000)
+    print(f"{platform.platform()}, Python {platform.python_version()}, "
+          f"Rustorch {importlib.metadata.version('rustorch')}, PyTorch {torch.__version__}, "
+          f"{torch.get_num_threads()} threads per library, batch {BATCH}, 3 epochs", flush=True)
+    trials = [mnist_trial(seed, training, test) for seed in (0, 1, 2)]
+    for lib in (rustorch, torch):
+        times, accuracies = zip(*(trial[lib] for trial in trials))
+        print(f"{lib.__name__}: median training {statistics.median(times):.3f} s, "
+              f"mean test accuracy {statistics.mean(accuracies):.3f}%")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=20, help="timed steps per library")
-    parser.add_argument("--warmup", type=int, default=4, help="untimed steps per library")
+    parser.add_argument("--steps", type=int, help="timed steps on synthetic data (default 20)")
+    parser.add_argument("--warmup", type=int, help="untimed steps on synthetic data (default 4)")
+    parser.add_argument("--mnist", type=Path, help="compare three full training runs using this MNIST folder")
     args = parser.parse_args()
+    if args.mnist is not None and (args.steps is not None or args.warmup is not None):
+        parser.error("--steps and --warmup apply only to the synthetic benchmark")
+    if args.steps is None:
+        args.steps = 20
+    if args.warmup is None:
+        args.warmup = 4
     if min(args.threads, args.steps) < 1 or args.warmup < 0:
         parser.error("threads and steps must be positive and warmup must be nonnegative")
     if torch.__version__.split("+")[0] != "2.9.1":
@@ -58,13 +140,12 @@ def main():
     if counts != [args.threads, args.threads]:
         raise RuntimeError(f"requested {args.threads} threads, observed {counts}")
 
-    torch.manual_seed(0)
-    reference = reference_model()
-    candidate = make_model()
-    candidate.load_state_dict({
-        name: rustorch.tensor(value.tolist(), dtype=rustorch.float32)
-        for name, value in reference.state_dict().items()
-    })
+    if args.mnist is not None:
+        compare_mnist(args.mnist)
+        return
+
+    models = matched_models(0)
+    reference, candidate = models[torch], models[rustorch]
     images = torch.rand(64, 1, 28, 28)
     labels = torch.randint(10, (64,))
     runs = {

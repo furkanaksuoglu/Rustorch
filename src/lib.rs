@@ -13,21 +13,24 @@
 //! }
 //! ```
 
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod attention;
 mod autograd;
 mod backend;
 mod conv;
 mod losses;
+#[cfg(feature = "python")]
+mod memory;
 mod nn;
 mod optim;
 mod random;
 mod safetensors;
 mod threads;
 mod vecmath;
+pub use attention::scaled_dot_product_attention;
 use autograd::Rule;
 pub use autograd::no_grad;
 use backend::{
@@ -47,6 +50,10 @@ pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
 use threads::{collect_rows, no_output};
 pub use threads::{get_num_threads, set_num_threads};
+
+#[cfg(feature = "python")]
+#[global_allocator]
+static MEMORY: memory::Recycler = memory::Recycler::new();
 
 #[cfg(feature = "python")]
 mod python;
@@ -982,15 +989,21 @@ impl Tensor {
     /// `tanh`, as GPT-2 does.
     pub fn gelu(&self, approximate: bool) -> Result<Self, TensorError> {
         self.require_float("GeluKernelImpl")?;
-        let inner = if approximate {
-            let cube = self.mul(self)?.mul(self)?;
-            self.add(&cube.mul_scalar(0.044715)?)?
-                .mul_scalar(FRAC_2_SQRT_PI * FRAC_1_SQRT_2)?
-                .tanh()?
-        } else {
-            self.mul_scalar(FRAC_1_SQRT_2)?.erf()?
+        let (output, slopes) = self.dense()?.gelu(approximate, autograd::tracks(&[self]))?;
+        let new = |storage: Storage| -> Result<Self, TensorError> {
+            Ok(Self {
+                storage: storage.into(),
+                offset: 0,
+                node: None,
+                shape: self.shape.clone(),
+                strides: layout(&self.shape)?.1,
+            })
         };
-        self.mul(&inner.add_scalar(1.0)?.mul_scalar(0.5)?)
+        new(output)?.recorded(&[self], |_| {
+            Ok(Rule::Slope(autograd::save_slope(
+                slopes.map(new).transpose()?,
+            )))
+        })
     }
 
     fn require_float(&self, name: &str) -> Result<(), TensorError> {

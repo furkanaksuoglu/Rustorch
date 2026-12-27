@@ -2291,6 +2291,7 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     functional.add_function(wrap_pyfunction!(nn::py_conv2d, &functional)?)?;
     module.add_function(wrap_pyfunction!(nn::_conv_transpose2d, module)?)?;
     module.add_function(wrap_pyfunction!(nn::_interpolate2d, module)?)?;
+    module.add_function(wrap_pyfunction!(nn::_attention, module)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_batch_norm, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_max_pool2d, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_avg_pool2d, &functional)?)?;

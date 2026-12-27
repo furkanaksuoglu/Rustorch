@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Faster attention, GELU, convolution gradients and LSTM
+
+- `scaled_dot_product_attention` without a mask or dropout is computed by one Rust function with its own gradient, if there are at least 4 matrices. New in Rust: `scaled_dot_product_attention`.
+- The gradient of the filters of a convolution no longer needs memory for each image (macOS). `RNN`, `LSTM` and `GRU` multiply the input of all steps at once. Gradients of `split`, `chunk`, `unbind` and slices no longer write zeros for the whole tensor each time. Large matrix products on macOS no longer fill their result with zeros first.
+- `gelu` is computed in one pass that also saves its slope for the gradient.
+- The Python module keeps blocks of 1 to 256 MB that were freed, at most 1 GB in total, and uses them again. Rust programs are not affected.
+- One training step on a Mac with an M4 chip and 4 threads, before and after: VGG-16 278 and 143 ms, ResNet-18 299 and 193 ms, U-Net 179 and 133 ms, a nanoGPT with 10.6 million parameters 184 and 137 ms, a word model with `LSTM` 29 and 23 ms.
+- Different from PyTorch: NaN in a key that `is_causal` hides from a query does not reach that query.
+
 ## Unreleased — Exact updates after an edit
 
 - `examples/edits.rs`: a small GPT in Rust whose letters look back only 16 letters. After an edit it computes only the new letters and at most 45 after them, and the result is bit for bit what the same code gives for the whole text.

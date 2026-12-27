@@ -68,8 +68,7 @@ class RNNBase(Module):
             outputs = []
             for direction, ending in enumerate(self.directions()):
                 place = index * len(self.directions()) + direction
-                steps = list(input.unbind(0))
-                output, final = self.run(steps[::-1] if ending else steps, [state[place] for state in states], f"_l{index}{ending}")
+                output, final = self.run(input, [state[place] for state in states], f"_l{index}{ending}")
                 outputs.append(rt.stack(output[::-1] if ending else output))
                 finals.append(final)
             input = rt.cat(outputs, -1) if len(outputs) > 1 else outputs[0]
@@ -84,12 +83,14 @@ class RNNBase(Module):
 
     states = 1
 
-    def run(self, steps, state, ending):
+    def run(self, input, state, ending):
         of_input, of_hidden = getattr(self, f"weight_ih{ending}"), getattr(self, f"weight_hh{ending}")
         biases = [getattr(self, f"{name}{ending}") if self.bias else None for name in ("bias_ih", "bias_hh")]
         outputs = []
-        for step in steps:
-            state = self.cell(F.linear(step, of_input, biases[0]), lambda hidden: F.linear(hidden, of_hidden, biases[1]), *state)
+        # One product for all steps is faster than one for each.
+        steps = F.linear(input, of_input, biases[0]).unbind(0)
+        for step in steps[::-1] if ending.endswith("_reverse") else steps:
+            state = self.cell(step, lambda hidden: F.linear(hidden, of_hidden, biases[1]), *state)
             outputs.append(state[0])
         return outputs, state
 
@@ -144,6 +145,15 @@ def as_added(mask, dtype):
 
 def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
     not_supported("scaled_dot_product_attention", enable_gqa=(enable_gqa, False))
+    parts = (query, key, value)
+    batch = query.shape[:-2]
+    # The Rust function shares whole matrices between the threads, so it is slower for a few large ones.
+    if (
+        attn_mask is None and not dropout_p and query.ndim > 2 and math.prod(batch) >= 4 and query.is_floating_point()
+        and all(part.numel() and part.dtype == query.dtype and part.shape[:-2] == batch for part in parts)
+        and query.shape[-1] == key.shape[-1] and key.shape[-2] == value.shape[-2]
+    ):
+        return rt._attention(*parts, bool(is_causal), scale)
     if is_causal:
         if attn_mask is not None:
             raise RuntimeError("_scaled_dot_product_attention: Explicit attn_mask should not be set when is_causal=True")

@@ -224,6 +224,102 @@ def test_transformer_encoder(options):
     compare(results, 2e-5)
 
 
+TRANSFORMERS = {
+    "plain": {}, "norm_first": {"norm_first": True, "activation": "gelu"}, "batch_first": {"batch_first": True}, "no_bias": {"bias": False},
+}
+
+
+@pytest.mark.parametrize("masks", ["none", "numbers", "bool"])
+@pytest.mark.parametrize("name", TRANSFORMERS)
+def test_transformer(name, masks):
+    options, results = TRANSFORMERS[name], []
+    for lib in LIBRARIES:
+        lib.manual_seed(1)
+        model = lib.nn.Transformer(4, 2, 2, 2, 8, dropout=0.0, dtype=lib.float64, **options)
+        # Five letters to read, three to write, two examples.
+        src = lib.tensor(SEQUENCE, dtype=lib.float64).reshape(5, 2, 4).requires_grad_()
+        tgt = lib.tensor(SEQUENCE[7:31], dtype=lib.float64).reshape(3, 2, 4).requires_grad_()
+        given = {}
+        if masks != "none":
+            causal = model.generate_square_subsequent_mask(3, dtype=lib.float64)
+            padding = lib.tensor([[False] * 5, [False, False, False, True, True]])
+            tgt_padding = lib.tensor([[False, False, True], [False] * 3])
+            across = lib.tensor([[False, False, False, False, True]] * 3)
+            if masks == "bool":
+                causal = causal < 0
+            else:
+                padding, tgt_padding, across = (lib.zeros(m.shape, dtype=lib.float64).masked_fill(m, -math.inf) for m in (padding, tgt_padding, across))
+            given = {
+                "tgt_mask": causal, "memory_mask": across, "src_key_padding_mask": padding, "tgt_key_padding_mask": tgt_padding,
+                "memory_key_padding_mask": padding, "tgt_is_causal": True,
+            }
+        out = model(*(x.transpose(0, 1) if options.get("batch_first") else x for x in (src, tgt)), **given)
+        out.square().sum().backward()
+        names = [name for name, _ in model.named_parameters()]
+        results.append(([out.detach(), src.grad, tgt.grad, *(p.grad for p in model.parameters())], names))
+    assert results[0][1] == results[1][1]
+    compare([tensors for tensors, _ in results], 1e-10)
+
+
+def test_transformer_parts():
+    results = []
+    for lib in LIBRARIES:
+        nn = lib.nn
+        lib.manual_seed(1)
+        layer = nn.TransformerDecoderLayer(4, 2, 8, dropout=0.0, activation=lib.tanh, dtype=lib.float64)
+        decoder = nn.TransformerDecoder(layer, 2)
+        model = nn.Transformer(4, 2, 1, dim_feedforward=8, dropout=0.0, custom_decoder=decoder, dtype=lib.float64)
+        src = lib.tensor(SEQUENCE, dtype=lib.float64).reshape(5, 2, 4)
+        assert model.decoder is decoder and not isinstance(layer, nn.TransformerEncoderLayer)
+        # One example without a batch gives what it gives in a batch.
+        alone, whole = model(src[:, 0], src[:3, 0]), model(src, src[:3])
+        assert (alone - whole[:, 0]).abs().max().item() < 1e-12
+        results.append([whole.detach(), layer(src[:3], src).detach()])
+        with pytest.raises(RuntimeError, match="batch number"):
+            model(src, src[:, :1])
+        with pytest.raises(RuntimeError, match="feature number"):
+            model(src[..., :3], src)
+        with pytest.raises(RuntimeError, match="Need attn_mask"):
+            model(src, src, tgt_is_causal=True)
+        with pytest.raises(RuntimeError, match="Need attn_mask"):
+            nn.TransformerEncoderLayer(4, 2, 8, dtype=lib.float64)(src, is_causal=True)
+        with pytest.raises(RuntimeError, match="relu/gelu"):
+            nn.TransformerDecoderLayer(4, 2, activation="tanh")
+    compare(results, 1e-10)
+
+
+WRONG_SHAPES = {
+    "memory_batch": ((3, 2, 4), (5, 1, 4), {}), "memory_mixed": ((3, 2, 4), (3, 4, 4), {}), "memory_flat": ((3, 2, 4), (4, 4), {}), "tgt_flat": ((3, 4), (5, 1, 4), {}),
+    "mask_row": ((3, 2, 4), (5, 2, 4), {"memory_mask": (1, 5)}), "mask_flat": ((3, 2, 4), (5, 2, 4), {"memory_mask": (5,)}), "mask_heads": ((3, 2, 4), (5, 2, 4), {"memory_mask": (2, 3, 5)}),
+    "padding_swapped": ((3, 2, 4), (5, 2, 4), {"memory_key_padding_mask": (5, 2)}), "padding_short": ((3, 2, 4), (5, 2, 4), {"memory_key_padding_mask": (1, 5)}),
+    "padding_single": ((3, 4), (5, 4), {"memory_key_padding_mask": (1, 5)}),
+}
+
+
+@pytest.mark.parametrize("name", WRONG_SHAPES)
+def test_transformer_refuses_wrong_shapes(name):
+    tgt, memory, masks = WRONG_SHAPES[name]
+    for lib in LIBRARIES:
+        layer = lib.nn.TransformerDecoderLayer(4, 2, 8)
+        with pytest.raises((AssertionError, RuntimeError)):
+            layer(lib.ones(tgt), lib.ones(memory), **{key: lib.zeros(shape) for key, shape in masks.items()})
+
+
+def test_transformer_keeps_an_activation_layer():
+    # PyTorch 2.9.1 silently changes the activation of a copied decoder layer to ReLU if it is a module.
+    nn = rustorch.nn
+    model = nn.Transformer(4, 2, 1, 2, 8, activation=nn.Tanh())
+    assert all(isinstance(layer.activation, nn.Tanh) for part in (model.encoder, model.decoder) for layer in part.layers)
+
+
+def test_transformer_loads_the_weights_of_pytorch():
+    theirs = torch.nn.Transformer(4, 2, 1, 1, 8, dropout=0.0)
+    ours = rustorch.nn.Transformer(4, 2, 1, 1, 8, dropout=0.0)
+    ours.load_state_dict({name: rustorch.tensor(value.tolist()) for name, value in theirs.state_dict().items()})
+    outs = [model(*(lib.tensor(SEQUENCE).reshape(5, 2, 4),) * 2).detach() for lib, model in ((torch, theirs), (rustorch, ours))]
+    compare([[out] for out in outs], 1e-5)
+
+
 LOSSES = {
     "kl": lambda F, a, b, t: F.kl_div(a.log_softmax(1), b.softmax(1), reduction="batchmean"), "kl_log": lambda F, a, b, t: F.kl_div(a.log_softmax(1), b.log_softmax(1), log_target=True, reduction="sum"),
     "triplet": lambda F, a, b, t: F.triplet_margin_loss(a, b, a * 0.5 + 1), "ranking": lambda F, a, b, t: F.margin_ranking_loss(a[:, 0], b[:, 0], t, margin=0.2),

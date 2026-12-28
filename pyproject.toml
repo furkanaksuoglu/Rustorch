@@ -5,10 +5,27 @@ build-backend = "maturin"
 [project]
 name = "rustorch"
 version = "0.1.0"
-description = "Rust-native tensor library with backend-aware storage and Python bindings"
+description = "A deep learning library written in Rust, used from Python like PyTorch (CPU only)"
+readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+keywords = ["deep learning", "machine learning", "neural networks", "tensor", "autograd"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Repository = "https://github.com/furkanaksuoglu/Rustorch"
+Changelog = "https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 features = ["python", "pyo3/extension-module"]

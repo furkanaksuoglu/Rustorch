@@ -360,7 +360,7 @@ impl Module {
                 plain.del_item(name)?;
             }
             // So would a class attribute, and the parameter could never be read.
-            slf.borrow_mut().buffers.remove(name.to_str()?);
+            slf.borrow_mut().buffers.remove(&*name.to_cow()?);
             let is_new = value.is_instance_of::<Parameter>() && !members.contains(name)?;
             if is_new && slf.hasattr(name)? {
                 return Err(PyKeyError::new_err(format!(
@@ -370,7 +370,7 @@ impl Module {
             return members.set_item(name, value);
         }
         if members.contains(name)? {
-            let is_buffer = slf.borrow().buffers.contains(name.to_str()?);
+            let is_buffer = slf.borrow().buffers.contains(&*name.to_cow()?);
             if value.is_none() || is_buffer && value.is_instance_of::<Tensor>() {
                 return members.set_item(name, value);
             }
@@ -386,7 +386,7 @@ impl Module {
     fn __delattr__(slf: &Bound<'_, Self>, name: &Bound<'_, PyString>) -> PyResult<()> {
         let members = Self::members(slf);
         if members.contains(name)? {
-            slf.borrow_mut().buffers.remove(name.to_str()?);
+            slf.borrow_mut().buffers.remove(&*name.to_cow()?);
             return members.del_item(name);
         }
         set_plain_attribute(slf, name, None)

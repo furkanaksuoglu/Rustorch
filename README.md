@@ -5,18 +5,16 @@ only and covers a part of PyTorch, and that part is tested against PyTorch 2.9.1
 
 ## Getting started
 
-Rustorch is not on PyPI yet. Installing it from source needs Python 3.9 to 3.15 and a current
-[Rust toolchain](https://rustup.rs), on Windows with the MSVC C++ build tools. PyTorch is not
-needed.
-
 ```sh
-git clone https://github.com/furkanaksuoglu/Rustorch.git
-cd Rustorch
 python3 -m venv .venv          # Windows: py -m venv .venv
 source .venv/bin/activate      # Windows: .venv\Scripts\activate
-python -m pip install .
-python examples/classifier.py
+python -m pip install rustorch
 ```
+
+It needs Python 3.9 or later, and neither Rust nor PyTorch. There are ready-made packages for macOS (Apple and Intel),
+Linux (Intel/AMD and ARM, but not Alpine) and Windows (Intel/AMD). On other systems and with free-threaded Python, `pip`
+builds Rustorch from source, which needs a current [Rust toolchain](https://rustup.rs), on Windows with the MSVC C++
+build tools. The Rust crate named `rustorch` on crates.io is a different project.
 
 Most names are the same as in PyTorch, so for many programs it is enough to change the imports:
 `import rustorch as torch`, `from rustorch import nn`.
@@ -44,12 +42,19 @@ save_file(model.state_dict(), "classifier.safetensors")
 model.load_state_dict(load_file("classifier.safetensors"))
 ```
 
-[examples/classifier.py](examples/classifier.py) also measures the accuracy on new points. Rustorch
+[examples/classifier.py](https://github.com/furkanaksuoglu/Rustorch/blob/main/examples/classifier.py) also measures the accuracy on new points. Rustorch
 runs on the CPU only; [below](#what-works-and-what-is-missing) is what is missing.
+
+The examples below are in the repository:
+
+```sh
+git clone https://github.com/furkanaksuoglu/Rustorch.git
+cd Rustorch
+```
 
 ### Train a small GPT
 
-[examples/gpt.py](examples/gpt.py) trains a GPT with 161,537 weights on Shakespeare, letter by letter,
+[examples/gpt.py](https://github.com/furkanaksuoglu/Rustorch/blob/main/examples/gpt.py) trains a GPT with 161,537 weights on Shakespeare, letter by letter,
 and lets it write. This takes less than a minute on a recent Mac:
 
 ```sh
@@ -73,7 +78,7 @@ your own text, and `--load gpt.safetensors --seed 1` to write something else wit
 
 ### Train an image model
 
-[examples/cnn.py](examples/cnn.py) trains a small CNN with 12,810 weights on MNIST, 60,000 pictures of
+[examples/cnn.py](https://github.com/furkanaksuoglu/Rustorch/blob/main/examples/cnn.py) trains a small CNN with 12,810 weights on MNIST, 60,000 pictures of
 handwritten digits, and then tests it on 10,000 new ones. This takes about 5 seconds on a recent Mac:
 
 ```sh
@@ -84,7 +89,7 @@ It gets 98.1% of the new pictures right. The first run downloads the pictures (1
 
 ### Update a GPT after an edit
 
-[examples/edits.rs](examples/edits.rs) is an experiment in Rust. Its GPT has random weights, and each letter looks
+[examples/edits.rs](https://github.com/furkanaksuoglu/Rustorch/blob/main/examples/edits.rs) is an experiment in Rust. Its GPT has random weights, and each letter looks
 back only 16 letters, so an inserted letter can change at most the 45 letters after it. Only those are computed again,
 and the result is bit for bit what the same code gives for the whole text. In a text of 10,000 letters this takes
 0.6 ms with one thread on a recent Mac, and computing everything after the edit takes 69 ms.
@@ -114,7 +119,7 @@ Something that is missing raises an error; it is not left out silently. These th
 - `print` shows tensors in another form.
 - Among equal values, `topk` and `argsort` can choose other positions.
 
-The [changelog](CHANGELOG.md) lists smaller differences.
+The [changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) lists smaller differences.
 
 ## Local development
 
@@ -157,17 +162,17 @@ cargo test --locked --release
 
 For binding-enabled Rust verification, use `--features python` and set `PYO3_PYTHON` to the absolute path of the virtual environment's Python interpreter. Native Rust builds without Python or libtorch.
 
-The [controller manual](scripts/autonomous/README.md) describes the scheduler for local engineering tasks, which is
+The [controller manual](https://github.com/furkanaksuoglu/Rustorch/blob/main/scripts/autonomous/README.md) describes the scheduler for local engineering tasks, which is
 not active.
 
-[Architecture](ARCHITECTURE.md) · [Roadmap](PLAN.md) · [Parity matrix](PARITY_MATRIX.md) · [Stage 2 inventory](parity/torch-2.9.1-stage2/README.md) · [Progress](PROGRESS.md) · [Changelog](CHANGELOG.md) · [Evidence index](logs/README.md)
+[Architecture](https://github.com/furkanaksuoglu/Rustorch/blob/main/ARCHITECTURE.md) · [Roadmap](https://github.com/furkanaksuoglu/Rustorch/blob/main/PLAN.md) · [Parity matrix](https://github.com/furkanaksuoglu/Rustorch/blob/main/PARITY_MATRIX.md) · [Stage 2 inventory](https://github.com/furkanaksuoglu/Rustorch/blob/main/parity/torch-2.9.1-stage2/README.md) · [Progress](https://github.com/furkanaksuoglu/Rustorch/blob/main/PROGRESS.md) · [Changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) · [Evidence index](https://github.com/furkanaksuoglu/Rustorch/blob/main/logs/README.md)
 
 ## License
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/furkanaksuoglu/Rustorch/blob/main/LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](https://github.com/furkanaksuoglu/Rustorch/blob/main/LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
 
 at your option.
 
@@ -176,29 +181,3 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in Rustorch by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
-
-<details>
-<summary>Engineering dashboard (generated)</summary>
-
-<!-- RUSTORCH-DASHBOARD:START -->
-## Local engineering dashboard
-
-- Latest local cycle: **PASS** (stage5-independent-ci-and-guarded-publication).
-- Tests: 177 Python (99 exact PyTorch comparisons; 15 new Stage 5 tests), 8 Rust + 1 doctest.
-- Local baseline: `e6cffc0649f4443fe06c5b5cc787af05f2ead0b00b0555ec1ee72f9e6eeb70cadd`.
-- Latest matched zeros [256, 256]: 1583 ns → 1458 ns (-7.9%).
-- Distinct confirmed published upgrades: 0.
-Reference PyTorch 2.9.1.
-Discovered public/candidate symbol denominator: 307,321; mapped: 24; fully verified: 0.
-Documented/explicit public symbols: 9,276; fully verified: 0.
-- cpu: 17 scoped partial records; 0 verified; 0 reference-blocked.
-- cuda: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
-- mps: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
-- rocm: 0 scoped partial records; 0 verified; 307,321 reference-blocked.
-- Open performance review cases: 0.
-- Retained historical zeros allocation alert: +69.0% in benchmark and regression history.
-- [Latest daily development report](logs/daily_reports/2026-12-21_generated_ca47b85268eb.md)
-- [Roadmap](PLAN.md) · [Compatibility matrix](PARITY_MATRIX.md) · [Evidence index](logs/README.md)
-<!-- RUSTORCH-DASHBOARD:END -->
-
-</details>

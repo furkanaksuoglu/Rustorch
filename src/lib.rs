@@ -26,6 +26,8 @@ mod losses;
 mod memory;
 mod nn;
 mod optim;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod products;
 mod random;
 mod safetensors;
 mod threads;

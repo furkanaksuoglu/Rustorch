@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Faster matrix products on Linux and Windows
+
+- Matrix products of floats have a new implementation in Rust for CPUs that multiply and add in one step: 64-bit ARM chips, and x86 chips with AVX2, which is checked when the program runs. Other CPUs use the old one, and macOS still uses Accelerate. The threads share the work more evenly, and the gradient of the filters of a convolution no longer needs memory for each image.
+- One training step on Linux with 4 threads of an M4 chip, before and after: a small ResNet 155 and 100 ms, a word model with `LSTM` 49 and 27 ms, a Transformer for translation 279 and 177 ms. The speed on x86 chips is not measured yet.
+- On these CPUs, the last digits of matrix products can differ from before, because each step is rounded once instead of twice. They still do not depend on the number of threads.
+
 ## Unreleased — Transformer
 
 - Add `nn.Transformer`, `nn.TransformerDecoder` and `nn.TransformerDecoderLayer`, with the parameters, starting weights, masks and results of PyTorch.

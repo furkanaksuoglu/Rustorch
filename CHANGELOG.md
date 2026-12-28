@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Faster convolutions without gradients on Linux and Windows
+
+- `conv2d` without gradients and `groups` no longer writes all patches of the images to memory first, on the CPUs that use the new matrix products. The results are the same bit for bit. A small ResNet runs in about 26 instead of 35 ms on Linux with 4 threads of an M4 chip.
+
 ## Unreleased — Faster matrix products on Linux and Windows
 
 - Matrix products of floats have a new implementation in Rust for CPUs that multiply and add in one step: 64-bit ARM chips, and x86 chips with AVX2, which is checked when the program runs. Other CPUs use the old one, and macOS still uses Accelerate. The threads share the work more evenly, and the gradient of the filters of a convolution no longer needs memory for each image.

@@ -13,7 +13,7 @@ use std::ops::Range;
 /// A tile is this many rows high and `COLUMNS` columns wide, which fills the registers of the CPU.
 /// The compiler turns the plain loops over a tile into vector instructions; measure the speed of
 /// both dtypes on ARM and x86 after any change.
-const ROWS: usize = 6;
+pub const ROWS: usize = 6;
 /// So many columns of the left matrix are used at a time: a packed tile fits into the L1 cache...
 const DEPTH: usize = 256;
 /// ...so many tiles of rows into the L2 cache...
@@ -34,38 +34,55 @@ pub fn available() -> bool {
 }
 
 pub trait Float: Arith {
+    /// The width of a tile: two AVX2 or four ARM registers.
+    const COLUMNS: usize;
     /// `self * factor + sum`, rounded once.
     fn mul_add(self, factor: Self, sum: Self) -> Self;
-    /// `add_product` with the width of a tile for this type.
-    fn add_product(
+    /// `pack` with tiles of `COLUMNS`.
+    fn pack_right(
+        packed: &mut [Self],
+        values: &[Self],
+        steps: [usize; 2],
+        depths: Range<usize>,
+        columns: Range<usize>,
+    );
+    /// `add_packed` with tiles of `COLUMNS`.
+    fn add_packed(
         output: &mut [Self],
-        left: &[Self],
-        right: &[Self],
+        left: Left<'_, Self>,
         sizes: (usize, usize, usize),
-        flipped: [bool; 2],
+        pack_right: impl Fn(&mut [Self], Range<usize>, Range<usize>) + Sync,
     ) -> Result<(), TensorError>;
 }
 
 macro_rules! float {
     ($type:ident, $columns:literal) => {
         impl Float for $type {
+            const COLUMNS: usize = $columns;
             #[inline(always)]
             fn mul_add(self, factor: Self, sum: Self) -> Self {
                 $type::mul_add(self, factor, sum)
             }
-            fn add_product(
+            fn pack_right(
+                packed: &mut [Self],
+                values: &[Self],
+                steps: [usize; 2],
+                depths: Range<usize>,
+                columns: Range<usize>,
+            ) {
+                pack::<Self, $columns>(packed, values, steps, depths, columns);
+            }
+            fn add_packed(
                 output: &mut [Self],
-                left: &[Self],
-                right: &[Self],
+                left: Left<'_, Self>,
                 sizes: (usize, usize, usize),
-                flipped: [bool; 2],
+                pack_right: impl Fn(&mut [Self], Range<usize>, Range<usize>) + Sync,
             ) -> Result<(), TensorError> {
-                add_product::<Self, $columns>(output, left, right, sizes, flipped)
+                add_packed::<Self, $columns>(output, left, sizes, pack_right)
             }
         }
     };
 }
-// Two AVX2 or four ARM registers.
 float!(f32, 16);
 float!(f64, 8);
 
@@ -173,7 +190,7 @@ fn add_rows<T: Float>(output: &mut [T], n: usize, left: &[T], left_steps: [usize
 /// column by column. The threads share the rows, except inside of another shared operation.
 /// Only for CPUs on which this is `available`.
 #[allow(unused_unsafe)]
-fn add_product<T: Float, const COLUMNS: usize>(
+pub fn add_product<T: Float>(
     output: &mut [T],
     left: &[T],
     right: &[T],
@@ -188,7 +205,7 @@ fn add_product<T: Float, const COLUMNS: usize>(
     if n == 1 && m > 1 {
         // A single column is a single row of the flipped product.
         let flipped = [!flipped[1], !flipped[0]];
-        return add_product::<T, COLUMNS>(output, right, left, (1, k, m), flipped);
+        return add_product(output, right, left, (1, k, m), flipped);
     }
     // How far apart the next column and the next row are on the left...
     let left_steps = if flipped[0] { [m, 1] } else { [1, k] };
@@ -199,48 +216,99 @@ fn add_product<T: Float, const COLUMNS: usize>(
         unsafe { add_rows(output, n, left, left_steps, right) };
         return Ok(());
     }
-    let most = k.min(DEPTH);
-    let mut packed_left = reserve_zeroed::<T>(m.div_ceil(ROWS) * ROWS * most)?;
-    let mut packed_right = reserve_zeroed::<T>(n.min(WIDTH).div_ceil(COLUMNS) * COLUMNS * most)?;
+    let pack = |tiles: &mut [T], depths, columns| {
+        T::pack_right(tiles, right, right_steps, depths, columns);
+    };
+    let (values, steps) = (left, left_steps);
+    T::add_packed(output, Left::Matrix { values, steps }, (m, k, n), pack)
+}
+
+/// The left matrix of a product.
+#[derive(Clone, Copy)]
+pub enum Left<'a, T> {
+    /// `steps` says how far apart the next column and the next row are.
+    Matrix { values: &'a [T], steps: [usize; 2] },
+    /// From `pack_left`. Faster if it is used for many products.
+    Packed(&'a [T]),
+}
+
+/// Pack all of an `m x k` matrix that is stored row by row.
+pub fn pack_left<T: Float>(left: &[T], (m, k): (usize, usize)) -> Result<Vec<T>, TensorError> {
+    let height = m.div_ceil(ROWS) * ROWS;
+    let mut packed = reserve_zeroed::<T>(height * k)?;
+    for (block, packed) in packed.chunks_mut(height * DEPTH).enumerate() {
+        let depths = block * DEPTH..block * DEPTH + packed.len() / height;
+        pack::<T, ROWS>(packed, left, [1, k], depths, 0..m);
+    }
+    Ok(packed)
+}
+
+/// The rest of `add_product`, for any right matrix of which `pack_right(tiles, rows, columns)` can
+/// pack a part.
+#[allow(unused_unsafe)]
+fn add_packed<T: Float, const COLUMNS: usize>(
+    output: &mut [T],
+    left: Left<'_, T>,
+    (m, k, n): (usize, usize, usize),
+    pack_right: impl Fn(&mut [T], Range<usize>, Range<usize>) + Sync,
+) -> Result<(), TensorError> {
+    let height = m.div_ceil(ROWS) * ROWS;
+    assert!(available() && m > 0 && k > 0 && n > 0);
+    let (len, expected, own) = match left {
+        Left::Matrix { values, .. } => (values.len(), m * k, height * k.min(DEPTH)),
+        Left::Packed(values) => (values.len(), height * k, 0),
+    };
+    assert_eq!([len, output.len()], [expected, m * n]);
+    let mut own = reserve_zeroed::<T>(own)?;
+    let width = n.min(WIDTH).div_ceil(COLUMNS) * COLUMNS;
+    let mut packed_right = reserve_zeroed::<T>(width * k.min(DEPTH))?;
     for from in (0..k).step_by(DEPTH) {
         let depths = from..k.min(from + DEPTH);
         let depth = depths.len();
+        // The packed numbers of a row of tiles, if they have to be packed here.
+        let own_tile = if own.is_empty() { 0 } else { ROWS * depth };
         for from in (0..n).step_by(WIDTH) {
             let columns = from..n.min(from + WIDTH);
             let width = COLUMNS * depth;
-            let packed_right = &mut packed_right[..columns.len().div_ceil(COLUMNS) * width];
+            let right = &mut packed_right[..columns.len().div_ceil(COLUMNS) * width];
             for_rows(
-                (&mut *packed_right, width),
+                (&mut *right, width),
                 no_output(),
                 CHEAP,
                 |first, tiles, _| {
                     let first = columns.start + first * COLUMNS;
                     let columns = first..columns.end.min(first + tiles.len() / depth);
-                    pack::<T, COLUMNS>(tiles, right, right_steps, depths.clone(), columns);
+                    pack_right(tiles, depths.clone(), columns);
                 },
             );
-            let packed_right = &*packed_right;
-            let (height, width) = (ROWS * n, ROWS * depth);
+            let right = &*right;
             for_rows(
-                (&mut *output, height),
-                (&mut packed_left[..m.div_ceil(ROWS) * width], width),
+                (&mut *output, ROWS * n),
+                (&mut own[..height / ROWS * own_tile], own_tile),
                 (SHARED / depth).max(1),
-                |first, output, tiles| {
-                    let blocks = output.chunks_mut(TILES * height);
-                    let blocks = blocks.zip(tiles.chunks_mut(TILES * width));
-                    for (block, (output, tiles)) in blocks.enumerate() {
+                |first, output, own| {
+                    for (block, output) in output.chunks_mut(TILES * ROWS * n).enumerate() {
+                        let rows = output.len() / n;
                         let first = (first + block * TILES) * ROWS;
-                        // The left matrix stays packed for the other columns.
-                        if columns.start == 0 {
-                            let rows = first..first + output.len() / n;
-                            pack::<T, ROWS>(tiles, left, left_steps, depths.clone(), rows);
-                        }
+                        let len = rows.div_ceil(ROWS) * ROWS * depth;
+                        let left = match left {
+                            Left::Packed(values) => {
+                                &values[height * depths.start + first * depth..][..len]
+                            }
+                            Left::Matrix { values, steps } => {
+                                let own = &mut own[block * TILES * own_tile..][..len];
+                                // It stays packed for the other columns.
+                                if columns.start == 0 {
+                                    let rows = first..first + rows;
+                                    pack::<T, ROWS>(own, values, steps, depths.clone(), rows);
+                                }
+                                own
+                            }
+                        };
                         let columns = columns.clone();
                         // SAFETY: `available` has found the instructions, as checked above. On
                         // other CPUs than x86, this is a safe function.
-                        unsafe {
-                            add_tiles::<T, COLUMNS>(output, n, columns, tiles, packed_right, depth);
-                        }
+                        unsafe { add_tiles::<T, COLUMNS>(output, n, columns, left, right, depth) };
                     }
                 },
             );
@@ -293,7 +361,7 @@ mod tests {
                             right.clone()
                         };
                         let mut output = before.clone();
-                        T::add_product(&mut output, &left, &right, (m, k, n), flipped).unwrap();
+                        add_product(&mut output, &left, &right, (m, k, n), flipped).unwrap();
                         assert!(output == expected, "{m} x {k} x {n}, {flipped:?}");
                     }
                 }

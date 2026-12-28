@@ -1,4 +1,4 @@
-use rustorch::{Conv2d, DType, Tensor, conv2d, max_pool2d};
+use rustorch::{Conv2d, ConvOptions, DType, Padding, Tensor, conv2d, conv2d_with, max_pool2d};
 
 fn numbers(shape: Vec<usize>, start: usize) -> Tensor {
     let data: Vec<f64> = (0..shape.iter().product())
@@ -154,5 +154,54 @@ fn interpolate2d_mixes_neighbours() {
     );
     for size in [[0, 4], [usize::MAX, 4], [1, usize::MAX]] {
         assert!(rustorch::interpolate2d(&image, size, [None; 2], linear(true)).is_err());
+    }
+}
+
+/// Without gradients, some systems compute a convolution in another way.
+#[test]
+fn recording_gradients_does_not_change_a_bit() {
+    let thirds = |shape: Vec<usize>, start: usize| {
+        let data = (0..shape.iter().product())
+            .map(|index| ((index * 7 + start) % 23) as f32 / 3.0 - 3.5)
+            .collect();
+        Tensor::from_vec(data, shape).unwrap()
+    };
+    // (image, kernel, stride, padding, dilation)
+    let cases = [
+        // A single position.
+        ([3, 8, 8], [8, 8], [1, 1], Padding::Zeros([0, 0]), [1, 1]),
+        ([5, 6, 7], [3, 3], [1, 1], Padding::Zeros([1, 1]), [1, 1]),
+        ([5, 9, 20], [3, 2], [2, 3], Padding::Zeros([1, 0]), [1, 2]),
+        ([4, 7, 5], [2, 4], [1, 1], Padding::Same, [3, 1]),
+        ([2, 40, 40], [5, 5], [1, 1], Padding::Zeros([4, 4]), [1, 1]),
+        // Only the middle of the filter ever lies on the image.
+        (
+            [1, 2, 2],
+            [3, 3],
+            [1, 1],
+            Padding::Same,
+            [i64::MAX as usize; 2],
+        ),
+    ];
+    for (image, kernel, stride, padding, dilation) in cases {
+        let options = ConvOptions {
+            stride,
+            padding,
+            dilation,
+            groups: 1,
+        };
+        for batch in [1, 9] {
+            let input = thirds(vec![batch, image[0], image[1], image[2]], 1);
+            let mut weight = thirds(vec![7, image[0], kernel[0], kernel[1]], 4);
+            let without = conv2d_with(&input, &weight, None, options).unwrap();
+            weight.set_requires_grad(true).unwrap();
+            let with = conv2d_with(&input, &weight, None, options).unwrap();
+            assert_eq!(without.shape, with.shape);
+            assert_eq!(
+                without.cpu_values::<f32>().unwrap(),
+                with.cpu_values::<f32>().unwrap(),
+                "{image:?} {kernel:?} {batch}"
+            );
+        }
     }
 }

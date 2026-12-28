@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Packages for `pip install rustorch`
+
+- One package for each system works with Python 3.9 and all later versions: macOS (Apple and Intel), Linux (Intel/AMD and ARM, glibc 2.17 or later) and Windows (Intel/AMD). A workflow builds them, installs them on systems without using Rust, and runs the examples. It does not publish them.
+- The source package contains only the code, the README and the licenses.
+
 ## Unreleased — Faster convolutions without gradients on Linux and Windows
 
 - `conv2d` without gradients and `groups` no longer writes all patches of the images to memory first, on the CPUs that use the new matrix products. The results are the same bit for bit. A small ResNet runs in about 26 instead of 35 ms on Linux with 4 threads of an M4 chip.

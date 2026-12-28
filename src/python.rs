@@ -623,10 +623,8 @@ impl Tensor {
             None => shape,
         };
         let given = args.get_item(2).ok();
-        let dtype = match &given {
-            Some(dtype) => dtype.extract()?,
-            None => dtype.unwrap_or("float32"),
-        };
+        let given: Option<String> = given.map(|dtype| dtype.extract()).transpose()?;
+        let dtype = given.as_deref().or(dtype).unwrap_or("float32");
         let Some(shape) = shape else {
             // `Tensor([[1.0], [2.0]])` finds the shape itself.
             let tensor = data.py().import("rustorch._tensors")?.getattr("tensor")?;

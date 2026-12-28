@@ -1,0 +1,120 @@
+name: Packages
+
+# Builds and tests the files for PyPI. It does not publish them.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/packages.yml, scripts/ci/packages.py, Cargo.toml, Cargo.lock, pyproject.toml]
+
+permissions:
+  contents: read
+
+# Unlike PowerShell, bash stops at the first command that fails.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    if: github.event.repository.private == false && vars.RUSTORCH_CI_APPROVED == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Zig links against an old C library, so that the packages also work on old Linux systems.
+          - {name: linux-x86_64, os: ubuntu-latest, options: --zig --compatibility manylinux2014}
+          - {name: linux-aarch64, os: ubuntu-24.04-arm, options: --zig --compatibility manylinux2014}
+          - {name: macos-arm64, os: macos-latest}
+          - {name: macos-x86_64, os: macos-15-intel}
+          - {name: windows-x86_64, os: windows-latest}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: python -m pip install maturin==1.16.0 ziglang==0.17.1
+      - name: Test the Rust code on this processor
+        run: cargo test --locked --release
+      - run: python -m maturin build --release --locked --interpreter python --out dist ${{ matrix.options }}
+      - name: Build the source package
+        if: matrix.name == 'linux-x86_64'
+        run: python -m maturin sdist --out dist
+      - run: python -m scripts.ci.packages dist --count ${{ matrix.name == 'linux-x86_64' && 2 || 1 }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: package-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+  install:
+    name: Install (${{ matrix.name }}, Python ${{ matrix.python }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [linux-x86_64, linux-aarch64, macos-arm64, macos-x86_64, windows-x86_64]
+        python: ["3.9", "3.14"]
+        include:
+          - {name: linux-x86_64, os: ubuntu-latest}
+          - {name: linux-aarch64, os: ubuntu-24.04-arm}
+          - {name: macos-arm64, os: macos-latest}
+          - {name: macos-x86_64, os: macos-15-intel}
+          - {name: windows-x86_64, os: windows-latest}
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: package-${{ matrix.name }}
+          path: dist
+      - name: Install the package without building anything
+        run: |
+          python -m pip install --no-index --only-binary=:all: --find-links dist rustorch
+      - name: Run the examples, without PyTorch and NumPy
+        run: |
+          python -c "import importlib.metadata, rustorch; assert rustorch.__version__ == importlib.metadata.version('rustorch')"
+          # The last version for Python 3.9.
+          python -m pip install pytest==8.4.2
+          python -m pytest --noconftest tests/test_examples.py
+  collect:
+    name: All files for PyPI
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - run: python3 -m scripts.ci.packages dist --count 6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pypi
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30

@@ -1,6 +1,6 @@
 //! Two-dimensional convolution and pooling.
 
-use crate::autograd::Rule;
+use crate::autograd::{Rule, tracks};
 use crate::backend::{Mix, Region, Regions, Resizing, Windows, reserve};
 use crate::nn::random_parameters;
 use crate::{DType, Tensor, TensorError, layout};
@@ -170,19 +170,37 @@ pub fn conv2d_with(
         output,
     };
     let images = windows.batch;
-    // A convolution is a linear layer that sees one patch of the image at a time.
-    let mut patches = patches(input, windows)?;
-    // `patches` has checked that these do not overflow.
+    // Checks that no size overflows, even if there are no elements.
+    let shape = [images, filters, output[0], output[1]];
+    layout(&shape)?;
+    layout(&[&shape[..], &[channels], &kernel].concat())?;
     let positions = output[0] * output[1];
     let patch = channels * kernel[0] * kernel[1];
-    let mut result = if groups == 1 {
+    // Only the gradient needs the patches themselves.
+    let result = if groups == 1 && !tracks(&[input, weight]) {
+        input.dense()?.convolve(&*weight.dense()?, &windows)?
+    } else {
+        None
+    };
+    // A convolution is a linear layer that sees one patch of the image at a time.
+    let mut result = if let Some(storage) = result {
+        let shape = vec![images, filters, positions];
+        Tensor {
+            storage: storage.into(),
+            offset: 0,
+            node: None,
+            strides: layout(&shape)?.1,
+            shape,
+        }
+    } else if groups == 1 {
         weight
             .reshape(&[filters as isize, patch as isize])?
-            .matmul(&patches)?
+            .matmul(&patches(input, windows)?)?
     } else {
+        let patches = patches(input, windows)?;
         // The patches of a group are next to each other.
         let sizes = [images, groups, patch, positions].map(|size| size as isize);
-        patches = patches.reshape(&sizes)?;
+        let patches = patches.reshape(&sizes)?;
         let sizes = [groups, filters / groups, patch].map(|size| size as isize);
         let result = weight.reshape(&sizes)?.matmul(&patches)?;
         result.reshape(&[images, filters, positions].map(|size| size as isize))?

@@ -699,7 +699,7 @@ macro_rules! float_arith {
                 #[cfg(target_os = "macos")]
                 accelerate::add_product(output, left, right, (m as _, k as _, n as _), flipped);
                 #[cfg(not(target_os = "macos"))]
-                products::Float::add_product(output, left, right, (m, k, n), flipped)?;
+                products::add_product(output, left, right, (m, k, n), flipped)?;
                 Ok(true)
             }
             fn div_len(self, len: usize) -> Self {
@@ -1523,6 +1523,16 @@ fn matmul_values<T: Arith>(
     Ok(output)
 }
 
+/// The grain of `for_matrices` for `count` products that add up `k` numbers for each result: the
+/// threads share the matrices, or the rows of each if there are only a few.
+fn matrix_grain(count: usize, k: usize) -> usize {
+    if count < get_num_threads() {
+        usize::MAX
+    } else {
+        (PRODUCTS / k).max(1)
+    }
+}
+
 /// The same with `library_product`, for sizes that `reads_flipped` accepts.
 fn library_products<T: Arith>(
     left: &[T],
@@ -1532,17 +1542,10 @@ fn library_products<T: Arith>(
     flipped: [bool; 2],
 ) -> Result<Vec<T>, TensorError> {
     let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
-    // The threads share the matrices, or the rows of each if there are only a few.
-    let few = starts.len() < get_num_threads();
-    let grain = if few {
-        usize::MAX
-    } else {
-        (PRODUCTS / k).max(1)
-    };
     for_matrices(
         (&mut output, m * n),
         no_output(),
-        grain,
+        matrix_grain(starts.len(), k),
         |index, matrix, _| {
             let (left_start, right_start) = starts[index];
             let left = &left[left_start..left_start + m * k];
@@ -1861,6 +1864,112 @@ impl Windows {
                 }
             }
         }
+    }
+
+    /// The rows and columns from the first to the last pixel under the filter at any position.
+    fn span(&self) -> [usize; 2] {
+        [0, 1].map(|axis| {
+            let positions = (self.output[axis] - 1).saturating_mul(self.stride[axis]);
+            let kernel = (self.kernel[axis] - 1).saturating_mul(self.dilation[axis]);
+            positions.saturating_add(kernel).saturating_add(1)
+        })
+    }
+
+    /// One image with the zeros of the padding around it, as large as `span`.
+    fn padded<T: Arith>(&self, image: &[T]) -> Result<Vec<T>, TensorError> {
+        let ([channels, height, width], [rows, columns]) = (self.image, self.span());
+        let [above, before] = self.padding;
+        let mut padded = reserve_zeroed(channels * rows * columns)?;
+        let len = width.min(columns.saturating_sub(before));
+        if len > 0 {
+            for channel in 0..channels {
+                for row in 0..height.min(rows.saturating_sub(above)) {
+                    let to = (channel * rows + above + row) * columns + before;
+                    let from = (channel * height + row) * width;
+                    padded[to..to + len].copy_from_slice(&image[from..from + len]);
+                }
+            }
+        }
+        Ok(padded)
+    }
+
+    /// Pack the given elements of the filter (rows) and positions (columns) of the patches of one
+    /// `padded` image for `products`, without writing the patches first.
+    fn pack<T: products::Float>(
+        &self,
+        tiles: &mut [T],
+        padded: &[T],
+        elements: Range<usize>,
+        positions: Range<usize>,
+    ) {
+        let ([rows, columns], step) = (self.span(), self.stride[1]);
+        let [kernel_rows, kernel_columns] = self.kernel;
+        // The pixel under this element of the filter at the first position.
+        let pixel = |element: usize| {
+            let (element, column) = (element / kernel_columns, element % kernel_columns);
+            let (channel, row) = (element / kernel_rows, element % kernel_rows);
+            (channel * rows + row * self.dilation[0]) * columns + column * self.dilation[1]
+        };
+        let width = T::COLUMNS;
+        let firsts = positions.clone().step_by(width);
+        for (tile, first) in tiles.chunks_exact_mut(elements.len() * width).zip(firsts) {
+            let end = positions.end.min(first + width);
+            let mut place = first;
+            // The positions of a tile can lie in several rows of the image.
+            while place < end {
+                let (row, column) = (place / self.output[1], place % self.output[1]);
+                let len = (self.output[1] - column).min(end - place);
+                let start = row * self.stride[0] * columns + column * step;
+                let to = place - first;
+                for (tile, element) in tile.chunks_exact_mut(width).zip(elements.clone()) {
+                    let pixels = &padded[start + pixel(element)..][..(len - 1) * step + 1];
+                    if step > 1 {
+                        let pixels = pixels.iter().step_by(step);
+                        tile[to..]
+                            .iter_mut()
+                            .zip(pixels)
+                            .for_each(|(to, &x)| *to = x);
+                    } else if len == width {
+                        // A copy of a fixed size is only a few instructions.
+                        tile[..T::COLUMNS].copy_from_slice(&pixels[..T::COLUMNS]);
+                    } else {
+                        tile[to..to + len].copy_from_slice(pixels);
+                    }
+                }
+                place += len;
+            }
+        }
+    }
+
+    /// The convolution of images with filters that see all channels: for each image, the matrix
+    /// product of the filters and the patches.
+    fn convolve<T: products::Float>(
+        &self,
+        input: &[T],
+        filters: &[T],
+    ) -> Result<Vec<T>, TensorError> {
+        let k = self.image[0] * self.kernel[0] * self.kernel[1];
+        let (m, n) = (filters.len() / k, self.output[0] * self.output[1]);
+        let pixels = self.image.iter().product::<usize>();
+        let filters = products::pack_left(filters, (m, k))?;
+        let mut output = reserve_zeroed::<T>(self.batch * m * n)?;
+        for_matrices(
+            (&mut output, m * n),
+            no_output(),
+            matrix_grain(self.batch, k),
+            |index, output, _| {
+                let image = self.padded(&input[index * pixels..(index + 1) * pixels])?;
+                T::add_packed(
+                    output,
+                    products::Left::Packed(&filters),
+                    (m, k, n),
+                    |tiles, elements, positions| {
+                        self.pack(tiles, &image, elements, positions);
+                    },
+                )
+            },
+        )?;
+        Ok(output)
     }
 }
 
@@ -2575,6 +2684,45 @@ impl Storage {
             _ => return Err(TensorError("Added values must share a dtype".into())),
         }
         Ok(())
+    }
+
+    /// The convolution of images with `filters` that see all channels, a matrix (filters, elements)
+    /// stored row by row. None if `take_windows` and `matmul` are the way to do it.
+    pub fn convolve(&self, filters: &Self, windows: &Windows) -> Result<Option<Self>, TensorError> {
+        let elements = windows.image[0] * windows.kernel[0] * windows.kernel[1];
+        let sizes = [
+            windows.batch,
+            elements,
+            windows.output[0],
+            windows.output[1],
+        ];
+        // Accelerate cannot read tiles, and packing is too much work for a few filters. `matmul`
+        // has another way for a single column, which rounds differently.
+        if cfg!(target_os = "macos")
+            || !products::available()
+            || sizes.contains(&0)
+            || windows.output == [1, 1]
+            || filters.len() < products::ROWS * elements
+        {
+            return Ok(None);
+        }
+        // Large steps over a lot of padding: the zeros would need more memory than the patches.
+        let [rows, columns] = windows.span();
+        let [_, height, width] = windows.image;
+        let most = 4 * (height * width + windows.output[0] * windows.output[1]);
+        if rows.checked_mul(columns).is_none_or(|pixels| pixels > most) {
+            return Ok(None);
+        }
+        Ok(match (self, filters) {
+            (Self::Cpu(CpuData::Float32(input)), Self::Cpu(CpuData::Float32(filters))) => {
+                Some(CpuData::Float32(windows.convolve(input, filters)?))
+            }
+            (Self::Cpu(CpuData::Float64(input)), Self::Cpu(CpuData::Float64(filters))) => {
+                Some(CpuData::Float64(windows.convolve(input, filters)?))
+            }
+            _ => None,
+        }
+        .map(Self::Cpu))
     }
 
     /// The patches of the images at all positions of `windows`, with zeros for the padding.
@@ -3818,6 +3966,49 @@ mod tests {
         check(|i| (i as i64 * 7 + 3) % 23 - 11);
         check(|i| i % 3 == 0);
         check(|i| if i % 5 == 0 { -0.0 } else { (i % 7) as f32 });
+    }
+
+    #[test]
+    fn packed_convolutions_equal_products_with_patches() {
+        if !products::available() {
+            return;
+        }
+        let number = |i: usize| ((i * 7 + 3) % 23) as f32 / 7.0 - 1.5;
+        // (image, kernel, stride, dilation, padding, output)
+        let cases = [
+            ([3, 9, 11], [3, 3], [1, 1], [1, 1], [1, 1], [9, 11]),
+            ([2, 40, 40], [3, 3], [1, 1], [1, 1], [0, 0], [38, 38]),
+            ([5, 12, 40], [5, 3], [2, 3], [1, 1], [2, 1], [6, 14]),
+            ([2, 9, 9], [3, 2], [1, 2], [3, 4], [3, 2], [9, 5]),
+            ([40, 4, 4], [3, 3], [1, 1], [1, 1], [1, 1], [4, 4]),
+            // Some elements of the filter never lie on the image.
+            ([1, 2, 1], [5, 5], [1, 1], [1, 1], [4, 4], [6, 5]),
+        ];
+        for (image, kernel, stride, dilation, padding, output) in cases {
+            let windows = Windows {
+                batch: 3,
+                image,
+                kernel,
+                stride,
+                dilation,
+                padding,
+                output,
+            };
+            let (m, k) = (7, image[0] * kernel[0] * kernel[1]);
+            let (n, pixels) = (output[0] * output[1], image.iter().product::<usize>());
+            let input: Vec<f32> = (0..3 * pixels).map(number).collect();
+            let filters: Vec<f32> = (0..m * k).map(|i| number(i + 5)).collect();
+            let result = windows.convolve(&input, &filters).unwrap();
+            let patches = Storage::Cpu(CpuData::Float32(input)).take_windows(&windows);
+            let Storage::Cpu(CpuData::Float32(patches)) = patches.unwrap() else {
+                unreachable!("the dtype is kept");
+            };
+            let mut expected = vec![0.0; 3 * m * n];
+            for (expected, patches) in expected.chunks_mut(m * n).zip(patches.chunks(k * n)) {
+                products::add_product(expected, &filters, patches, (m, k, n), [false; 2]).unwrap();
+            }
+            assert!(result == expected, "{image:?} {kernel:?}");
+        }
     }
 
     #[test]

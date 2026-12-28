@@ -5,9 +5,8 @@ use crate::backend::{
     Arith, COSTLY, CpuData, PRODUCTS, Storage, extremum, multiply, pairwise_sum, pairwise_sum_by,
     reserve_zeroed, rounded,
 };
-use crate::threads::for_rows;
+use crate::threads::for_matrices;
 use crate::{Tensor, TensorError, layout};
-use std::sync::{Mutex, PoisonError};
 
 /// The sizes of an attention. In each of the `matrices`, `queries` are compared with `keys` by
 /// their `width` numbers, and the rows of `values` numbers that belong to the keys are mixed.
@@ -25,34 +24,6 @@ pub(crate) struct Attention {
 /// The matrix number `index` of matrices of `len` elements.
 fn matrix<T>(values: &[T], len: usize, index: usize) -> &[T] {
     &values[index * len..(index + 1) * len]
-}
-
-/// `for_rows` with one row at a time and a `write` that can fail.
-fn for_matrices<T: Send>(
-    (first, width): (&mut [T], usize),
-    (second, other_width): (&mut [T], usize),
-    grain: usize,
-    write: impl Fn(usize, &mut [T], &mut [T]) -> Result<(), TensorError> + Sync,
-) -> Result<(), TensorError> {
-    let failed = Mutex::new(None);
-    for_rows(
-        (first, width),
-        (second, other_width),
-        grain,
-        |start, first, second| {
-            let pairs = first
-                .chunks_exact_mut(width)
-                .zip(second.chunks_exact_mut(other_width));
-            for (index, (first, second)) in (start..).zip(pairs) {
-                if let Err(error) = write(index, first, second) {
-                    *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-                    return;
-                }
-            }
-        },
-    );
-    let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
-    failed.map_or(Ok(()), Err)
 }
 
 impl Attention {

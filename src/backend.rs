@@ -1,7 +1,10 @@
 //! Backend-owned storage and kernel dispatch.
 
 use crate::TensorError;
-use crate::threads::{Slots, collect, collect_rows, for_rows, no_output, parts_of};
+use crate::products;
+use crate::threads::{
+    Slots, collect, collect_rows, for_matrices, for_rows, get_num_threads, no_output, parts_of,
+};
 use crate::vecmath;
 use std::alloc::{Layout, alloc_zeroed};
 use std::fmt;
@@ -170,7 +173,7 @@ numeric_cast!(i64, f32, f64);
 
 /// How many elements are worth another thread: for operations as cheap as an addition, and for
 /// those like `exp` that take several times longer.
-const CHEAP: usize = 32_768;
+pub(super) const CHEAP: usize = 32_768;
 pub(super) const COSTLY: usize = 4_096;
 /// The same for sums and extremes, which only read.
 const REDUCED: usize = 65_536;
@@ -457,16 +460,16 @@ pub(super) trait Arith: Element + PartialOrd {
     fn vector_extremes(_best: &mut [Self], _rows: [&[Self]; 4], _largest: bool) -> usize {
         0
     }
-    /// Add the product that `multiply` describes to `output` with the math library of the system.
-    /// Returns false if there is none.
+    /// Add the product that `multiply` describes to `output`, with Accelerate or `products`.
+    /// Returns false if this type or CPU has neither.
     fn library_product(
         _output: &mut [Self],
         _left: &[Self],
         _right: &[Self],
         _sizes: (usize, usize, usize),
         _flipped: [bool; 2],
-    ) -> bool {
-        false
+    ) -> Result<bool, TensorError> {
+        Ok(false)
     }
 }
 
@@ -683,19 +686,21 @@ macro_rules! float_arith {
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
-            #[cfg(target_os = "macos")]
             fn library_product(
                 output: &mut [Self],
                 left: &[Self],
                 right: &[Self],
                 (m, k, n): (usize, usize, usize),
                 flipped: [bool; 2],
-            ) -> bool {
-                let (Ok(m), Ok(k), Ok(n)) = (m.try_into(), k.try_into(), n.try_into()) else {
-                    return false;
-                };
-                accelerate::add_product(output, left, right, (m, k, n), flipped);
-                true
+            ) -> Result<bool, TensorError> {
+                if !reads_flipped(Self::DTYPE, (m, k, n)) {
+                    return Ok(false);
+                }
+                #[cfg(target_os = "macos")]
+                accelerate::add_product(output, left, right, (m as _, k as _, n as _), flipped);
+                #[cfg(not(target_os = "macos"))]
+                products::Float::add_product(output, left, right, (m, k, n), flipped)?;
+                Ok(true)
             }
             fn div_len(self, len: usize) -> Self {
                 self / len as $type
@@ -1455,6 +1460,15 @@ fn multiply_rows<T: Arith>(
     }
 }
 
+/// A matrix with so many `rows` that is stored column by column, row by row.
+fn by_rows<T: Copy>(values: &[T], rows: usize) -> Result<Vec<T>, TensorError> {
+    let mut output = reserve(values.len())?;
+    for row in 0..rows {
+        output.extend(values.iter().skip(row).step_by(rows));
+    }
+    Ok(output)
+}
+
 /// `left @ right` for an `m x k` and a `k x n` matrix; a flipped one is stored column by column.
 /// `output` must be zeros. Works on one thread.
 pub(super) fn multiply<T: Arith>(
@@ -1464,16 +1478,9 @@ pub(super) fn multiply<T: Arith>(
     (m, k, n): (usize, usize, usize),
     flipped: [bool; 2],
 ) -> Result<(), TensorError> {
-    if T::library_product(output, left, right, (m, k, n), flipped) {
+    if T::library_product(output, left, right, (m, k, n), flipped)? {
         return Ok(());
     }
-    let by_rows = |values: &[T], rows: usize| {
-        let mut output = reserve(values.len())?;
-        for row in 0..rows {
-            output.extend(values.iter().skip(row).step_by(rows));
-        }
-        Ok::<_, TensorError>(output)
-    };
     let left_rows = flipped[0].then(|| by_rows(left, m)).transpose()?;
     let right_rows = flipped[1].then(|| by_rows(right, k)).transpose()?;
     let left = left_rows.as_deref().unwrap_or(left);
@@ -1513,6 +1520,36 @@ fn matmul_values<T: Arith>(
             }
         },
     );
+    Ok(output)
+}
+
+/// The same with `library_product`, for sizes that `reads_flipped` accepts.
+fn library_products<T: Arith>(
+    left: &[T],
+    right: &[T],
+    (m, k, n): (usize, usize, usize),
+    starts: &[(usize, usize)],
+    flipped: [bool; 2],
+) -> Result<Vec<T>, TensorError> {
+    let mut output = reserve_zeroed::<T>(starts.len() * m * n)?;
+    // The threads share the matrices, or the rows of each if there are only a few.
+    let few = starts.len() < get_num_threads();
+    let grain = if few {
+        usize::MAX
+    } else {
+        (PRODUCTS / k).max(1)
+    };
+    for_matrices(
+        (&mut output, m * n),
+        no_output(),
+        grain,
+        |index, matrix, _| {
+            let (left_start, right_start) = starts[index];
+            let left = &left[left_start..left_start + m * k];
+            let right = &right[right_start..right_start + k * n];
+            T::library_product(matrix, left, right, (m, k, n), flipped).map(drop)
+        },
+    )?;
     Ok(output)
 }
 
@@ -1712,11 +1749,16 @@ mod accelerate {
     }
 }
 
-/// Whether `Storage::matmul` can read matrices of these sizes that are stored column by column.
+/// Whether `library_product` works for matrices of these sizes, so that `Storage::matmul` can read
+/// those that are stored column by column.
 pub(crate) fn reads_flipped(dtype: DType, (m, k, n): (usize, usize, usize)) -> bool {
-    cfg!(target_os = "macos")
-        && matches!(dtype, DType::Float32 | DType::Float64)
-        && [m, k, n].iter().all(|&size| size <= i32::MAX as usize)
+    matches!(dtype, DType::Float32 | DType::Float64)
+        && if cfg!(target_os = "macos") {
+            // The limit of Accelerate.
+            [m, k, n].iter().all(|&size| size <= i32::MAX as usize)
+        } else {
+            products::available()
+        }
 }
 
 /// The positions of a filter that slides over images of the shape (channels, height, width).
@@ -3527,6 +3569,12 @@ impl Storage {
         if let Some(result) = accelerate::matmul(self, other, sizes, starts, flipped)? {
             return Ok(result);
         }
+        // A single column is faster without it, as long as the rows are next to each other.
+        if reads_flipped(self.dtype(), sizes) && (sizes.2 > 1 || flipped != [false; 2]) {
+            return same_dtype!(self, other, (left, right) => {
+                library_products(left, right, sizes, starts, flipped)?
+            });
+        }
         if flipped != [false; 2] {
             return Err(TensorError(
                 "internal error: this product cannot be flipped".into(),
@@ -3548,16 +3596,41 @@ impl Storage {
             right: &[T],
             (m, k, n): (usize, usize, usize),
             count: usize,
-        ) -> Result<Option<Vec<T>>, TensorError> {
+        ) -> Result<Vec<T>, TensorError> {
             let mut output = reserve_zeroed(m * n)?;
-            for index in 0..count {
-                let left = &left[index * m * k..(index + 1) * m * k];
-                let right = &right[index * n * k..(index + 1) * n * k];
-                if !T::library_product(&mut output, left, right, (m, k, n), [false, true]) {
-                    return Ok(None);
+            if cfg!(target_os = "macos") {
+                for index in 0..count {
+                    let left = &left[index * m * k..(index + 1) * m * k];
+                    let right = &right[index * n * k..(index + 1) * n * k];
+                    T::library_product(&mut output, left, right, (m, k, n), [false, true])?;
                 }
+                return Ok(output);
             }
-            Ok(Some(output))
+            // Each thread adds up some rows of the sum, or of the flipped sum if it has more.
+            let flip = n > m;
+            let (left, right, m, n) = if flip {
+                (right, left, n, m)
+            } else {
+                (left, right, m, n)
+            };
+            let rows = m.div_ceil(2 * get_num_threads());
+            for_matrices(
+                (&mut output, rows * n),
+                no_output(),
+                (PRODUCTS / k / count.max(1)).max(1),
+                |part, output, _| {
+                    let sizes = (output.len() / n, k, n);
+                    (0..count).try_for_each(|index| {
+                        let left = &left[(index * m + part * rows) * k..][..sizes.0 * k];
+                        let right = &right[index * n * k..(index + 1) * n * k];
+                        T::library_product(output, left, right, sizes, [false, true]).map(drop)
+                    })
+                },
+            )?;
+            if flip {
+                output = by_rows(&output, n)?;
+            }
+            Ok(output)
         }
         let sizes = (m, k, n);
         if !reads_flipped(self.dtype(), sizes) {
@@ -3565,10 +3638,10 @@ impl Storage {
         }
         Ok(match (self, other) {
             (Self::Cpu(CpuData::Float32(left)), Self::Cpu(CpuData::Float32(right))) => {
-                compute(left, right, sizes, count)?.map(CpuData::Float32)
+                Some(CpuData::Float32(compute(left, right, sizes, count)?))
             }
             (Self::Cpu(CpuData::Float64(left)), Self::Cpu(CpuData::Float64(right))) => {
-                compute(left, right, sizes, count)?.map(CpuData::Float64)
+                Some(CpuData::Float64(compute(left, right, sizes, count)?))
             }
             _ => None,
         }
@@ -3745,6 +3818,32 @@ mod tests {
         check(|i| (i as i64 * 7 + 3) % 23 - 11);
         check(|i| i % 3 == 0);
         check(|i| if i % 5 == 0 { -0.0 } else { (i % 7) as f32 });
+    }
+
+    #[test]
+    fn sums_of_products_for_all_shapes() {
+        let numbers = |len: usize| -> Vec<f32> { (0..len).map(|i| (i * 7 % 11) as f32).collect() };
+        let k = 50;
+        for (m, n) in [(40, 300), (300, 40), (1, 7), (7, 1)] {
+            for count in [0, 1, 3] {
+                let (left, right) = (numbers(count * m * k), numbers(count * n * k));
+                let mut expected = vec![0.0; m * n];
+                for (place, sum) in expected.iter_mut().enumerate() {
+                    for index in 0..count {
+                        let left = &left[(index * m + place / n) * k..][..k];
+                        let right = &right[(index * n + place % n) * k..][..k];
+                        // Whole numbers, so that every order of adding gives the same.
+                        *sum += left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>();
+                    }
+                }
+                let [left, right] = [left, right].map(|x| Storage::Cpu(CpuData::Float32(x)));
+                let sum = left.matmul_sum(&right, (m, k, n), count).unwrap();
+                assert_eq!(sum.is_some(), reads_flipped(DType::Float32, (m, k, n)));
+                if let Some(Storage::Cpu(CpuData::Float32(sum))) = sum {
+                    assert!(sum == expected, "{count} times {m} x {k} x {n}");
+                }
+            }
+        }
     }
 
     #[test]

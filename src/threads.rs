@@ -345,6 +345,32 @@ pub fn for_rows<A: Send, B: Send>(
     );
 }
 
+/// `for_rows` with one row at a time and a `write` that can fail. The last row may be shorter.
+pub fn for_matrices<A: Send, B: Send>(
+    (first, width): (&mut [A], usize),
+    (second, other_width): (&mut [B], usize),
+    grain: usize,
+    write: impl Fn(usize, &mut [A], &mut [B]) -> Result<(), TensorError> + Sync,
+) -> Result<(), TensorError> {
+    let failed = Mutex::new(None);
+    for_rows(
+        (first, width),
+        (second, other_width),
+        grain,
+        |start, first, second| {
+            for (row, first) in first.chunks_mut(width).enumerate() {
+                let second = &mut second[row * other_width..(row + 1) * other_width];
+                if let Err(error) = write(start + row, first, second) {
+                    *lock(&failed) = Some(error);
+                    return;
+                }
+            }
+        },
+    );
+    let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    failed.map_or(Ok(()), Err)
+}
+
 /// Cut both slices into `parts` pieces of the given sizes, and call `write` for each pair.
 fn rows<A: Send, B: Send>(
     mut first: &mut [A],

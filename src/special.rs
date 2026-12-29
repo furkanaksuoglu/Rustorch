@@ -9,7 +9,7 @@ use crate::half::{Bf16, F16, next_up};
 use crate::threads::{Slots, collect_rows, no_output};
 use crate::{DType, Device, Tensor, TensorError, autograd, layout, torch_type_name, wrap_dim};
 use std::cmp::Ordering;
-use std::f64::consts::{LN_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI, SQRT_2};
 
 // The C math library, which `std` links too; its own versions are not stable yet.
 unsafe extern "C" {
@@ -22,15 +22,24 @@ unsafe extern "C" {
     /// Takes and returns plain numbers. On Windows, it has no shared variable.
     #[cfg(not(unix))]
     safe fn lgamma(x: f64) -> f64;
+    /// The Bessel functions of the first and second kind. They take and return plain numbers.
+    #[cfg_attr(windows, link_name = "_j0")]
+    safe fn j0(x: f64) -> f64;
+    #[cfg_attr(windows, link_name = "_j1")]
+    safe fn j1(x: f64) -> f64;
+    #[cfg_attr(windows, link_name = "_y0")]
+    safe fn y0(x: f64) -> f64;
+    #[cfg_attr(windows, link_name = "_y1")]
+    safe fn y1(x: f64) -> f64;
 }
 
 #[cfg(unix)]
-fn ln_gamma(x: f64) -> f64 {
+pub(crate) fn ln_gamma(x: f64) -> f64 {
     lgamma_r(x, &mut 0)
 }
 
 #[cfg(not(unix))]
-fn ln_gamma(x: f64) -> f64 {
+pub(crate) fn ln_gamma(x: f64) -> f64 {
     lgamma(x)
 }
 
@@ -59,6 +68,28 @@ pub enum Special {
     /// The modified Bessel functions of the first kind, of order 0 and 1.
     I0,
     I1,
+    /// The same times `exp(-|x|)`.
+    I0e,
+    I1e,
+    /// The modified Bessel functions of the second kind, and the same times `exp(x)`.
+    K0,
+    K1,
+    K0e,
+    K1e,
+    /// The Bessel functions of the first and second kind.
+    J0,
+    J1,
+    Y0,
+    Y1,
+    /// `sin(x) / x`, and 1 at 0.
+    SphericalJ0,
+    AiryAi,
+    /// `exp(x * x) * erfc(x)`, also where that would be infinity times 0.
+    Erfcx,
+    /// The share of the normal distribution below `x`, its logarithm, and the way back.
+    Ndtr,
+    LogNdtr,
+    Ndtri,
 }
 
 impl Special {
@@ -80,8 +111,28 @@ impl Special {
                 let x = PI * x;
                 if x == 0.0 { 1.0 } else { x.sin() / x }
             },
-            Self::I0 => |x| bessel(x.abs(), 0.0),
-            Self::I1 => |x| bessel(x.abs(), 1.0).copysign(x),
+            Self::I0 => |x| bessel(x.abs(), 0.0, false),
+            Self::I1 => |x| bessel(x.abs(), 1.0, false).copysign(x),
+            Self::I0e => |x| bessel(x.abs(), 0.0, true),
+            Self::I1e => |x| bessel(x.abs(), 1.0, true).copysign(x),
+            Self::K0 => |x| bessel_k(x, 0.0) * (-x).exp(),
+            Self::K1 => |x| bessel_k(x, 1.0) * (-x).exp(),
+            Self::K0e => |x| bessel_k(x, 0.0),
+            Self::K1e => |x| bessel_k(x, 1.0),
+            Self::J0 => |x| j0(x),
+            Self::J1 => |x| j1(x),
+            Self::Y0 => |x| y0(x),
+            Self::Y1 => |x| y1(x),
+            Self::SphericalJ0 => |x| match x {
+                0.0 => 1.0,
+                _ if x.is_infinite() => 0.0,
+                _ => x.sin() / x,
+            },
+            Self::AiryAi => airy_ai,
+            Self::Erfcx => erfcx,
+            Self::Ndtr => |x| 0.5 * erfc(-x * FRAC_1_SQRT_2),
+            Self::LogNdtr => log_ndtr,
+            Self::Ndtri => ndtri,
         }
     }
 }
@@ -182,8 +233,138 @@ fn trigamma(mut x: f64) -> f64 {
     sign * (result + (1.0 + 0.5 / x + square * polynomial(square, &SERIES)) / x)
 }
 
-/// The modified Bessel function of the first kind for `x >= 0` and the order 0 or 1.
-fn bessel(x: f64, order: f64) -> f64 {
+/// `exp(x * x) * erfc(x)`
+fn erfcx(x: f64) -> f64 {
+    if x < 2.0 {
+        // The rest of the square matters, because `exp` makes it larger.
+        let square = x * x;
+        if square > 800.0 {
+            return f64::INFINITY;
+        }
+        let rest = x.mul_add(x, -square);
+        return square.exp() * (1.0 + rest) * erfc(x);
+    }
+    // A continued fraction, from its end.
+    let steps = (8.0 + 180.0 / (x * x)) as i32;
+    let below = (1..=steps)
+        .rev()
+        .fold(x, |sum, n| x + f64::from(n) / 2.0 / sum);
+    1.0 / (PI.sqrt() * below)
+}
+
+fn log_ndtr(x: f64) -> f64 {
+    if x < -1.0 {
+        (erfcx(-x * FRAC_1_SQRT_2) / 2.0).ln() - x * x / 2.0
+    } else {
+        (-0.5 * erfc(x * FRAC_1_SQRT_2)).ln_1p()
+    }
+}
+
+/// The number whose `ndtr` is `p`.
+fn ndtri(p: f64) -> f64 {
+    if p == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if !(0.0..=1.0).contains(&p) {
+        return f64::NAN;
+    }
+    if p > 0.5 {
+        return -ndtri(1.0 - p);
+    }
+    if p > 0.1 {
+        return SQRT_2 * erfinv(2.0 * p - 1.0);
+    }
+    // About right to three digits (Abramowitz and Stegun, 26.2.22). Each step doubles them.
+    let wanted = p.ln();
+    let t = (-2.0 * wanted).sqrt();
+    let mut x = (2.30753 + 0.27061 * t) / (1.0 + (0.99229 + 0.04481 * t) * t) - t;
+    for _ in 0..4 {
+        let slope = (2.0 / PI).sqrt() / erfcx(-x * FRAC_1_SQRT_2);
+        x -= (log_ndtr(x) - wanted) / slope;
+    }
+    x
+}
+
+/// The modified Bessel function of the second kind times `exp(x)`: the integral of
+/// `exp(x - x cosh(t)) cosh(order t)` over all `t > 0`. All its terms are positive, and equal steps
+/// are exact for such a function.
+fn bessel_k(x: f64, order: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return 0.0;
+    }
+    if x < 1e-20 {
+        const EULER: f64 = 0.577_215_664_901_532_9;
+        return if order == 0.0 {
+            LN_2 - EULER - x.ln()
+        } else {
+            1.0 / x.abs()
+        };
+    }
+    let step = 0.25 / (1.0 + x / 4.0).sqrt();
+    let (mut sum, mut t) = (0.5, 0.0);
+    loop {
+        t += step;
+        let half = (t / 2.0).sinh();
+        let term = (-2.0 * x * half * half).exp() * (order * t).cosh();
+        sum += term;
+        // The terms can rise at first.
+        if term < sum * f64::EPSILON / 16.0 {
+            return step * sum;
+        }
+    }
+}
+
+fn airy_ai(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    if x > 1.0 {
+        let z = 2.0 / 3.0 * x * x.sqrt();
+        return (x / 3.0).sqrt() / PI * bessel_k(z, 1.0 / 3.0) * (-z).exp();
+    }
+    if x < -10.0 {
+        let z = 2.0 / 3.0 * -x * (-x).sqrt();
+        // The terms of the series for large numbers go to two sums, with the signs + + - -.
+        let (mut sums, mut term) = ([1.0, 0.0], 1.0);
+        for k in 1..24 {
+            let n = f64::from(k);
+            term *= (6.0 * n - 5.0) * (6.0 * n - 3.0) * (6.0 * n - 1.0)
+                / (216.0 * n * (2.0 * n - 1.0) * z);
+            sums[k as usize % 2] += if k % 4 < 2 { term } else { -term };
+        }
+        let (sine, cosine) = (z + PI / 4.0).sin_cos();
+        return (sine * sums[0] - cosine * sums[1]) / (PI * (-x).sqrt()).sqrt();
+    }
+    // From 0 in steps of at most 1, each with the series that follows from `y'' = x y`.
+    let (mut y, mut slope) = (0.355_028_053_887_817_2, -0.258_819_403_792_806_8);
+    let steps = x.abs().ceil();
+    let step = if steps > 0.0 { x / steps } else { 0.0 };
+    for place in 0..steps as i32 {
+        let start = f64::from(place) * step;
+        // The terms of the series, already times the power of `step`.
+        let [mut before, mut now, mut next] = [0.0, y, slope * step];
+        let (mut sum, mut slopes) = (now + next, next);
+        for n in 0..30 {
+            let n = f64::from(n);
+            let new = (start * now + step * before) * step * step / ((n + 1.0) * (n + 2.0));
+            (before, now, next) = (now, next, new);
+            sum += next;
+            slopes += (n + 2.0) * next;
+        }
+        (y, slope) = (sum, slopes / step);
+    }
+    y
+}
+
+/// The modified Bessel function of the first kind for `x >= 0` and the order 0 or 1, or with
+/// `scaled` times `exp(-x)`.
+fn bessel(x: f64, order: f64, scaled: bool) -> f64 {
+    if x.is_infinite() {
+        return if scaled { 0.0 } else { x };
+    }
     if x < 30.0 {
         // All terms are positive, so nothing cancels.
         let square = x * x / 4.0;
@@ -193,6 +374,7 @@ fn bessel(x: f64, order: f64) -> f64 {
             sum += term;
             n += 1.0;
         }
+        let sum = if scaled { sum * (-x).exp() } else { sum };
         return if order == 0.0 { sum } else { sum * x / 2.0 };
     }
     let (mut term, mut sum) = (1.0, 1.0);
@@ -202,7 +384,7 @@ fn bessel(x: f64, order: f64) -> f64 {
         sum += term;
     }
     // In two steps, because `exp(x)` overflows before the result does.
-    let half = (x / 2.0).exp();
+    let half = if scaled { 1.0 } else { (x / 2.0).exp() };
     half / (2.0 * PI * x).sqrt() * sum * half
 }
 
@@ -232,6 +414,156 @@ pub enum SpecialPair {
     Lcm,
     ShiftLeft,
     ShiftRight,
+    /// The derivative of a sample of the gamma distribution, the right number, by its shape.
+    GammaSlope,
+    /// Polynomials of the left number. The right one says which of them.
+    ChebyshevT,
+    ChebyshevU,
+    ChebyshevV,
+    ChebyshevW,
+    /// The same of `2 x - 1`.
+    ShiftedT,
+    ShiftedU,
+    ShiftedV,
+    ShiftedW,
+    HermiteH,
+    HermiteHe,
+    LaguerreL,
+    LegendreP,
+}
+
+/// The polynomial `n` of a family that starts with 1 and `first`. `next` gets k and the
+/// polynomials k and k - 1, and returns the one after them.
+fn polynomial_of(n: f64, first: f64, next: impl Fn(f64, f64, f64) -> f64) -> f64 {
+    if !n.is_finite() {
+        return f64::NAN;
+    }
+    let n = n.trunc();
+    if n < 1.0 {
+        return if n < 0.0 { 0.0 } else { 1.0 };
+    }
+    let (mut before, mut now, mut k) = (1.0, first, 1.0);
+    while k + 1.0 <= n && !now.is_nan() {
+        (before, now) = (now, next(k, now, before));
+        k += 1.0;
+    }
+    now
+}
+
+/// The Chebyshev polynomials that start with 1 and `first`. `closed` computes them from
+/// the degree and the angle whose cosine is x, which is much faster for large degrees.
+fn chebyshev(x: f64, n: f64, first: f64, closed: impl Fn(f64, f64) -> f64) -> f64 {
+    if n < 100.0 || !n.is_finite() || !(-1.0..=1.0).contains(&x) {
+        return polynomial_of(n, first, |_, now, before| 2.0 * x * now - before);
+    }
+    let n = n.trunc();
+    if x.abs() == 1.0 {
+        let sign = if x < 0.0 && n % 2.0 != 0.0 { -1.0 } else { 1.0 };
+        return sign * (1.0 + n * (first * x - 1.0));
+    }
+    closed(n, x.acos())
+}
+
+fn chebyshev_t(x: f64, n: f64) -> f64 {
+    chebyshev(x, n, x, |n, angle| (n * angle).cos())
+}
+
+fn chebyshev_u(x: f64, n: f64) -> f64 {
+    chebyshev(x, n, 2.0 * x, |n, angle| {
+        ((n + 1.0) * angle).sin() / angle.sin()
+    })
+}
+
+fn chebyshev_v(x: f64, n: f64) -> f64 {
+    chebyshev(x, n, 2.0 * x - 1.0, |n, angle| {
+        ((n + 0.5) * angle).cos() / (angle / 2.0).cos()
+    })
+}
+
+fn chebyshev_w(x: f64, n: f64) -> f64 {
+    chebyshev(x, n, 2.0 * x + 1.0, |n, angle| {
+        ((n + 0.5) * angle).sin() / (angle / 2.0).sin()
+    })
+}
+
+/// The integral of `f` over all positive numbers, to about 8 digits. It changes between the sizes
+/// `small` and `width`, and has one peak at most.
+fn integral(small: f64, width: f64, f: impl Fn(f64) -> f64) -> f64 {
+    // Equal steps of the logarithm.
+    const STEP: f64 = 0.2;
+    let ratio = STEP.exp();
+    let mut s = small.min(width) * (-8.0f64).exp();
+    // All steps before the first one, where `f` is a line.
+    let slope = (f(s * ratio) - f(s)) / (s * (ratio - 1.0));
+    let mut sum = (f(s) - slope * s) * s / (ratio - 1.0) + slope * s * s / (ratio * ratio - 1.0);
+    // The end can be far above `width`. The limit is never reached for finite numbers.
+    for _ in 0..10_000 {
+        let part = f(s) * s;
+        sum += part;
+        if s > width && part <= 1e-11 * sum || sum.is_nan() {
+            break;
+        }
+        s *= ratio;
+    }
+    sum * STEP
+}
+
+/// How a sample `x` of the gamma distribution with the shape `a` changes with `a`, if its share of
+/// the distribution stays the same. Each side has an integral of positive numbers only.
+fn gamma_slope(a: f64, x: f64) -> f64 {
+    if !(a > 0.0 && x > 0.0 && a.is_finite() && x.is_finite()) {
+        return if x == 0.0 && a > 0.0 { 0.0 } else { f64::NAN };
+    }
+    if x < 1e-9 {
+        // The share of the distribution is a power of x there.
+        return x * (digamma(a + 1.0) - x.ln()) / a;
+    }
+    let apart = x.ln() - digamma(a);
+    if apart < 0.0 {
+        let width = 1.0 / ((a - x).max(0.0) + x.sqrt());
+        let share = |s: f64| (s - apart) * (-a * s - x * (-s).exp_m1()).exp();
+        return x * integral(width, width, share);
+    }
+    let more = (a - 1.0).max(0.0);
+    let width = 1.0 / ((1.0 - more / x).max(0.0) + more.sqrt() / x);
+    integral(x, width, |v| {
+        let ratio = (v / x).ln_1p();
+        (apart + ratio) * ((a - 1.0) * ratio - v).exp()
+    })
+}
+
+/// The same for a sample `x` of the beta distribution with the shapes `a` and `total - a`, by `a`
+/// and divided by `1 - x`.
+fn beta_slope(x: f64, a: f64, total: f64) -> f64 {
+    let b = total - a;
+    if !(a > 0.0 && b >= 0.0 && (0.0..=1.0).contains(&x)) {
+        return f64::NAN;
+    }
+    if b == 0.0 {
+        return 0.0; // All samples are 1.
+    }
+    // A sample can be rounded to the end.
+    let x = x.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON / 2.0);
+    if x * b.max(1.0) < 1e-9 {
+        return x * (digamma(a + 1.0) - digamma(total) - x.ln()) / a;
+    }
+    let odds = x / (1.0 - x);
+    let apart = x.ln() - digamma(a) + digamma(total);
+    if apart < 0.0 {
+        let more = (b - 1.0).max(0.0) * odds;
+        let width = 1.0 / ((a - more).max(0.0) + (more / (1.0 - x)).sqrt() + a.min(1.0));
+        return odds
+            * integral(width.min(1.0 / odds), width, |s| {
+                let ratio = (-odds * (-s).exp_m1()).ln_1p();
+                (s - apart) * ((b - 1.0) * ratio - a * s).exp()
+            });
+    }
+    let more = (a - 1.0).max(0.0) / odds;
+    let width = 1.0 / ((b - more).max(0.0) + (more / x).sqrt() + b.min(1.0));
+    integral(width.min(odds), width, |s| {
+        let ratio = (-(-s).exp_m1() / odds).ln_1p();
+        (apart + ratio) * ((a - 1.0) * ratio - b * s).exp()
+    })
 }
 
 fn logaddexp(x: f64, y: f64) -> f64 {
@@ -381,7 +713,7 @@ fn zeta(x: f64, q: f64) -> f64 {
         a += 1.0;
         term = a.powf(-x);
         sum += term;
-        if term < f64::EPSILON / 2.0 * sum {
+        if term <= f64::EPSILON / 2.0 * sum {
             return sum;
         }
     }
@@ -505,7 +837,7 @@ impl Tensor {
         let whole = matches!(function, Gcd | Lcm | ShiftLeft | ShiftRight);
         let only_floats = matches!(
             function,
-            Hypot | Nextafter | Logaddexp | Logaddexp2 | Igamma | Igammac
+            Hypot | Nextafter | Logaddexp | Logaddexp2 | Igamma | Igammac | GammaSlope
         );
         let is_float = dtype.is_float();
         let is_whole = crate::category(dtype) == 1 && !dtype.is_barebones();
@@ -553,6 +885,31 @@ impl Tensor {
                 Zeta => floats(zeta),
                 Igamma => floats(|a, x| incomplete_gamma(a, x, false)),
                 Igammac => floats(|a, x| incomplete_gamma(a, x, true)),
+                GammaSlope => floats(gamma_slope),
+                ChebyshevT => floats(chebyshev_t),
+                ChebyshevU => floats(chebyshev_u),
+                ChebyshevV => floats(chebyshev_v),
+                ChebyshevW => floats(chebyshev_w),
+                ShiftedT => floats(|x, n| chebyshev_t(2.0 * x - 1.0, n)),
+                ShiftedU => floats(|x, n| chebyshev_u(2.0 * x - 1.0, n)),
+                ShiftedV => floats(|x, n| chebyshev_v(2.0 * x - 1.0, n)),
+                ShiftedW => floats(|x, n| chebyshev_w(2.0 * x - 1.0, n)),
+                HermiteH => floats(|x, n| {
+                    polynomial_of(n, 2.0 * x, |k, now, before| 2.0 * (x * now - k * before))
+                }),
+                HermiteHe => {
+                    floats(|x, n| polynomial_of(n, x, |k, now, before| x * now - k * before))
+                }
+                LaguerreL => floats(|x, n| {
+                    polynomial_of(n, 1.0 - x, |k, now, before| {
+                        ((2.0 * k + 1.0 - x) * now - k * before) / (k + 1.0)
+                    })
+                }),
+                LegendreP => floats(|x, n| {
+                    polynomial_of(n, x, |k, now, before| {
+                        ((2.0 * k + 1.0) * x * now - k * before) / (k + 1.0)
+                    })
+                }),
                 Nextafter => {
                     // The steps depend on the dtype.
                     macro_rules! next {
@@ -604,6 +961,29 @@ impl Tensor {
                 }),
             }
         })
+    }
+
+    /// The slope of samples of the Dirichlet distribution, as PyTorch's `_dirichlet_grad`: of `self`
+    /// by `shape`, where `total` is the sum of all shapes. All are float64 and have the same shape.
+    pub fn dirichlet_slope(&self, shape: &Self, total: &Self) -> Result<Self, TensorError> {
+        let inputs = [self, shape, total];
+        autograd::reject("a special function", &inputs)?;
+        if inputs
+            .iter()
+            .any(|x| x.shape != self.shape || x.dtype() != DType::Float64)
+        {
+            return Err(TensorError(
+                "the inputs need the same shape and float64".into(),
+            ));
+        }
+        let [x, a, total] = [self.dense()?, shape.dense()?, total.dense()?];
+        let (x, a, total) = (values_of(&x)?, values_of(&a)?, values_of::<f64>(&total)?);
+        let rows = |first: usize, output: &mut Slots<'_, f64>, _: &mut [()]| {
+            let places = first..first + output.len();
+            output.extend(places.map(|i| beta_slope(x[i], a[i], total[i])));
+        };
+        // Each element is an integral.
+        self.like(new(collect_rows((x.len(), 1), no_output(), 64, rows)?))
     }
 
     /// Joins each of `values` with the element at its position, which may repeat, in a new tensor.
@@ -932,12 +1312,12 @@ mod tests {
         close(zeta(2.0, 1.0), PI * PI / 6.0);
         // 1 / 2.5^2 + 1 / 1.5^2 + 1 / 0.5^2 + pi^2 / 2
         close(zeta(2.0, -2.5), 0.16 + 4.0 / 9.0 + 4.0 + PI * PI / 2.0);
-        close(bessel(1.0, 0.0), 1.266_065_877_752_008_4);
-        close(bessel(1.0, 1.0), 0.565_159_103_992_485);
+        close(bessel(1.0, 0.0, false), 1.266_065_877_752_008_4);
+        close(bessel(1.0, 1.0, false), 0.565_159_103_992_485);
         for order in [0.0, 1.0] {
             // Both formulas meet here.
-            let below = bessel(30.0 - 1e-12, order);
-            assert!((bessel(30.0, order) / below - 1.0).abs() < 1e-11);
+            let below = bessel(30.0 - 1e-12, order, false);
+            assert!((bessel(30.0, order, false) / below - 1.0).abs() < 1e-11);
         }
         for x in [-0.999, -0.3, 0.0, 1e-9, 0.7, 0.999_999] {
             assert!((erf(erfinv(x)) - x).abs() < 1e-15);

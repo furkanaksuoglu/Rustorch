@@ -827,7 +827,7 @@ def hardswish(input, inplace=False):
 @in_single
 def softplus(input, beta=1.0, threshold=20.0):
     scaled = input * beta
-    return rt.where(scaled > threshold, input, (1 + scaled.clamp(max=threshold).exp()).log() / beta)
+    return rt.where(scaled > threshold, input, scaled.clamp(max=threshold).exp().log1p() / beta)
 
 
 @in_single

@@ -1332,27 +1332,10 @@ window("kaiser_window", lambda places, beta=12.0: FUNCTIONS["i0"](beta * (1 - (2
 # Random numbers. Except for `random_`, they are not the same ones as in PyTorch.
 
 
-def attempts(shape, propose):
-    """Rejection sampling: proposes numbers for all places until each one has an accepted one."""
-    result, missing = rt.zeros(shape, dtype="float64"), rt.ones(shape, dtype="bool")
-    while bool(missing.any()):
-        uniform, second = rt.rand(shape, dtype="float64") - 0.5, rt.rand(shape, dtype="float64")
-        values, accepted = propose(uniform, second, 0.5 - uniform.abs())
-        accepted = accepted & missing
-        result, missing = rt.where(accepted, values, result), missing & ~accepted
-    return result
-
-
-def counted(shape, first, ratio):
-    """Inverts the distribution of small counts, from the probability of 0 and those of one more."""
-    uniform, chance = rt.rand(shape, dtype="float64"), first
-    result, below = rt.zeros(shape, dtype="float64"), first
-    for count in itertools.count():
-        above = (uniform >= below) & (chance > 0)
-        if not bool(above.any()):
-            return result
-        result, chance = result + above, chance * ratio(count)
-        below = below + chance
+def in_range(accepted, message):
+    """An error unless all numbers are; nan is not."""
+    if not bool(accepted.all()):
+        raise RuntimeError(message)
 
 
 @only_function
@@ -1360,65 +1343,39 @@ def poisson(input, generator=None):
     if not input.is_floating_point():
         raise RuntimeError(f"\"poisson_cpu\" not implemented for '{input.dtype}'")
     rate = input.detach().double()
-    if not bool((rate >= 0).all()):
-        raise RuntimeError("invalid Poisson rate, expected rate to be non-negative")
-
-    def draw():
-        small = counted(tuple(rate.shape), (-rate.clamp(max=10)).exp(), lambda count: rate.clamp(max=10) / (count + 1))
-        if not bool((rate >= 10).any()):
-            return small
-        # Hörmann's transformed rejection (PTRS).
-        large = rate.clamp(min=10)
-        b = 0.931 + 2.53 * large.sqrt()
-        a = -0.059 + 0.02483 * b
-
-        def propose(u, v, us):
-            k = ((2 * a / us + b) * u + large + 0.43).floor()
-            quick = (us >= 0.07) & (v <= 0.9277 - 3.6224 / (b - 2))
-            possible = (k >= 0) & ((us >= 0.013) | (v <= us))
-            height = (v * (1.1239 + 1.1328 / (b - 3.4)) / (a / (us * us) + b)).log()
-            return k, quick | possible & (height <= k * large.log() - large - (k.clamp(min=0) + 1).lgamma())
-
-        return rt.where(rate >= 10, attempts(tuple(rate.shape), propose), small)
-
-    result = drawn(generator, draw).to(input.dtype)
+    in_range(rate >= 0, "invalid Poisson rate, expected rate to be non-negative")
+    result = drawn(generator, rt._draw, "poisson", rate).to(input.dtype)
     return with_slopes(result, (input, lambda: result * 0))
 
 
 @only_function
 def binomial(count, prob, generator=None):
     n, p = rt.broadcast_tensors(count.detach().double(), prob.detach().double())
-    if not bool(((p >= 0) & (p <= 1)).all()) or not bool((n >= 0).all()):
-        raise RuntimeError("binomial needs counts that are not negative and probabilities from 0 to 1")
-    flipped = p > 0.5
-    q = rt.where(flipped, 1 - p, p)
-    many = n * q >= 10
+    in_range((n >= 0) & (p >= 0) & (p <= 1), "binomial needs counts that are not negative and probabilities from 0 to 1")
+    result = drawn(generator, rt._draw, "binomial", n, p).to(rt.promote_types(count.dtype, prob.dtype))
+    return with_slopes(result, (count, lambda: result * 0), (prob, lambda: result * 0))
 
-    def draw():
-        few = rt.where(many, 1.0, n)
-        small = counted(tuple(n.shape), (few * (-q).log1p()).exp(), lambda index: (few - index).clamp(min=0) / (index + 1) * q / (1 - q))
-        if not bool(many.any()):
-            return small
-        # Hörmann's transformed rejection (BTRS).
-        total, share = rt.where(many, n, 40.0), rt.where(many, q, 0.5)
-        spread = (total * share * (1 - share)).sqrt()
-        b = 1.15 + 2.53 * spread
-        a = -0.0873 + 0.0248 * b + 0.01 * share
-        middle = ((total + 1) * share).floor()
-        ways = lambda k: (k + 1).lgamma() + (total - k + 1).lgamma()  # noqa: E731
 
-        def propose(u, v, us):
-            k = ((2 * a / us + b) * u + total * share + 0.5).floor()
-            possible = (k >= 0) & (k <= total)
-            height = (v * (2.83 + 5.1 / b) * spread / (a / (us * us) + b)).log()
-            inside = k.maximum(total * 0).minimum(total)
-            limit = ways(middle) - ways(inside) + (inside - middle) * (share / (1 - share)).log()
-            return k, possible & ((us >= 0.07) & (v <= 0.92 - 4.2 / b) | (height <= limit))
+def standard_gamma(input, generator=None):
+    """Samples of the gamma distribution with the scale 1. Their gradient says how they move with the shape."""
+    a = input.detach()
+    result = drawn(generator, rt._draw, "gamma", a.double()).to(a.dtype).clamp(min=rt.finfo(a.dtype).tiny)
+    return with_slopes(result, (input, lambda: a._special_with(result, "gamma_slope")))
 
-        return rt.where(many, attempts(tuple(n.shape), propose), small)
 
-    result = drawn(generator, draw)
-    return rt.where(flipped, n - result, result).to(rt.promote_types(count.dtype, prob.dtype))
+def sample_dirichlet(input, generator=None):
+    """Positive numbers in the last dimension with the sum 1."""
+    a = input.detach().double()
+    # Without the smallest numbers, small shapes would give 0 / 0.
+    result = drawn(generator, rt._draw, "gamma", a).clamp(min=rt.finfo(a.dtype).tiny)
+    result = (result / result.sum(-1, True)).to(input.dtype).clamp(min=rt.finfo(input.dtype).tiny)
+    if not tracked(input):
+        return result
+    x = result.double()
+    slope = x._dirichlet_slope(a, a.sum(-1, True).expand(*a.shape).contiguous())
+    parts = input.double() * slope
+    # A change of one share takes from all others.
+    return result._with_gradient_of((parts - x * parts.sum(-1, True)).to(result.dtype))
 
 
 def random_method(name, check, create):
@@ -1447,7 +1404,7 @@ def check_share(p):
 
 
 random_method("exponential_", check_positive("lambd", "exponential_ expects lambda > 0.0, but found lambda={}"), lambda uniform, lambd=1: -(-uniform).log1p() / lambd)
-random_method("geometric_", check_share, lambda uniform, p: ((-uniform).log1p() / math.log1p(-p)).ceil().clamp(min=1))
+random_method("geometric_", check_share, lambda uniform, p: (uniform.log() / math.log1p(-p)).ceil().clamp(min=1))
 random_method("cauchy_", check_positive("sigma", "cauchy_ expects sigma > 0.0, but found sigma={}"), lambda uniform, median=0, sigma=1: median + sigma * (math.pi * (uniform - 0.5)).tan())
 
 
@@ -1455,7 +1412,8 @@ random_method("cauchy_", check_positive("sigma", "cauchy_ expects sigma > 0.0, b
 def log_normal_(self, mean=1, std=2, *, generator=None):
     if not std > 0:
         raise RuntimeError(f"log_normal_ expects std > 0.0, but found std={std}")
-    return self.copy_((drawn(generator, rt.randn, tuple(self.shape), dtype=self.dtype) * std + mean).exp())
+    zeros = rt.zeros(tuple(self.shape), dtype="float64")
+    return self.copy_(drawn(generator, rt._draw, "normal", zeros + mean, zeros + std).exp())
 
 
 @only_method
@@ -1693,6 +1651,7 @@ def install():
     )
     rt.ModuleDict, rt.ParameterDict = nn.ModuleDict, nn.ParameterDict
     rt.GradScaler, rt.OutOfMemoryError = rt.amp.GradScaler, type("OutOfMemoryError", (RuntimeError,), {"__module__": "rustorch"})
+    rt._standard_gamma, rt._sample_dirichlet = standard_gamma, sample_dirichlet
     rt.newaxis, rt.constant_pad_nd = None, lambda input, pad, value=0: F.pad(input, pad, "constant", value)
     rt.get_device = lambda input: -1
     rt.layout = rt.memory_format = str

@@ -56,7 +56,7 @@ pub use nn::{
     linear,
 };
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
-pub use random::manual_seed;
+pub use random::{Draw, manual_seed};
 pub use safetensors::{load_safetensors, save_safetensors};
 pub use special::{Accumulation, Special, SpecialPair};
 use threads::{collect_rows, for_matrices, for_rows, no_output};

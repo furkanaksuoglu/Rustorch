@@ -3,13 +3,14 @@
 use crate::backend::{BinaryOp, Bytes, for_dtype};
 use crate::optim::NamedTensors;
 use crate::{
-    Accumulation, Adam, AdamOptions, Comparison, DType, MatrixOperation, Optimizer, Reduction,
-    Scalar, Sgd, SgdOptions, Special, SpecialPair, Tensor, TensorError, TensorIndex,
+    Accumulation, Adam, AdamOptions, Comparison, DType, Draw, MatrixOperation, Optimizer,
+    Reduction, Scalar, Sgd, SgdOptions, Special, SpecialPair, Tensor, TensorError, TensorIndex,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{
-    PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError, PyUserWarning, PyValueError,
+    PyIndexError, PyNotImplementedError, PyOverflowError, PyRuntimeError, PyTypeError,
+    PyUserWarning, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -22,9 +23,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 mod nn;
 
+/// How the errors for missing derivatives start.
+const MISSING: &str = "the derivative for ";
+
 impl From<TensorError> for PyErr {
     fn from(error: TensorError) -> Self {
-        PyValueError::new_err(error.to_string())
+        let message = error.to_string();
+        if message.starts_with(MISSING) {
+            return PyNotImplementedError::new_err(message);
+        }
+        PyValueError::new_err(message)
     }
 }
 
@@ -1042,7 +1050,10 @@ impl Tensor {
     ) -> PyResult<Vec<Option<Self>>> {
         let inputs: Vec<&Self> = inputs.iter().map(|input| &**input).collect();
         self.gradients(&inputs, gradient.as_deref(), retain_graph)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+            .map_err(|error| match error.to_string() {
+                message if message.starts_with(MISSING) => PyNotImplementedError::new_err(message),
+                message => PyRuntimeError::new_err(message),
+            })
     }
 
     fn _extremum(
@@ -1394,6 +1405,22 @@ impl Tensor {
             "sinc" => Special::Sinc,
             "i0" => Special::I0,
             "i1" => Special::I1,
+            "i0e" => Special::I0e,
+            "i1e" => Special::I1e,
+            "modified_bessel_k0" => Special::K0,
+            "modified_bessel_k1" => Special::K1,
+            "scaled_modified_bessel_k0" => Special::K0e,
+            "scaled_modified_bessel_k1" => Special::K1e,
+            "bessel_j0" => Special::J0,
+            "bessel_j1" => Special::J1,
+            "bessel_y0" => Special::Y0,
+            "bessel_y1" => Special::Y1,
+            "spherical_bessel_j0" => Special::SphericalJ0,
+            "airy_ai" => Special::AiryAi,
+            "erfcx" => Special::Erfcx,
+            "ndtr" => Special::Ndtr,
+            "log_ndtr" => Special::LogNdtr,
+            "ndtri" => Special::Ndtri,
             _ => return Err(PyValueError::new_err(format!("no function {name}"))),
         };
         Ok(self.special(function)?)
@@ -1416,9 +1443,26 @@ impl Tensor {
             "lcm" => SpecialPair::Lcm,
             "shift_left" => SpecialPair::ShiftLeft,
             "shift_right" => SpecialPair::ShiftRight,
+            "gamma_slope" => SpecialPair::GammaSlope,
+            "chebyshev_polynomial_t" => SpecialPair::ChebyshevT,
+            "chebyshev_polynomial_u" => SpecialPair::ChebyshevU,
+            "chebyshev_polynomial_v" => SpecialPair::ChebyshevV,
+            "chebyshev_polynomial_w" => SpecialPair::ChebyshevW,
+            "shifted_chebyshev_polynomial_t" => SpecialPair::ShiftedT,
+            "shifted_chebyshev_polynomial_u" => SpecialPair::ShiftedU,
+            "shifted_chebyshev_polynomial_v" => SpecialPair::ShiftedV,
+            "shifted_chebyshev_polynomial_w" => SpecialPair::ShiftedW,
+            "hermite_polynomial_h" => SpecialPair::HermiteH,
+            "hermite_polynomial_he" => SpecialPair::HermiteHe,
+            "laguerre_polynomial_l" => SpecialPair::LaguerreL,
+            "legendre_polynomial_p" => SpecialPair::LegendreP,
             _ => return Err(PyValueError::new_err(format!("no function {name}"))),
         };
         Ok(self.special_with(other, function)?)
+    }
+
+    fn _dirichlet_slope(&self, shape: &Self, total: &Self) -> PyResult<Self> {
+        Ok(self.dirichlet_slope(shape, total)?)
     }
 
     /// `join` is "sum", "prod", "amax" or "amin".
@@ -2202,6 +2246,20 @@ fn _matrix_operation(
     Ok(Tensor::matrix_operation(operation, &inputs)?)
 }
 
+/// Samples of "gamma", "poisson", "binomial" or "normal", as float64.
+#[pyfunction]
+#[pyo3(signature = (name, first, second=None))]
+fn _draw(name: &str, first: &Tensor, second: Option<&Tensor>) -> PyResult<Tensor> {
+    let kind = match name {
+        "gamma" => Draw::Gamma,
+        "poisson" => Draw::Poisson,
+        "binomial" => Draw::Binomial,
+        "normal" => Draw::Normal,
+        _ => return Err(PyValueError::new_err(format!("no distribution {name}"))),
+    };
+    Ok(Tensor::draw(kind, first, second)?)
+}
+
 /// Random numbers up to the largest one of int64, or of int32.
 #[pyfunction]
 fn _random_bits(long: bool, shape: Vec<usize>) -> Result<Tensor, TensorError> {
@@ -2582,6 +2640,7 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_argmin, module)?)?;
     module.add_function(wrap_pyfunction!(_matrix_operation, module)?)?;
     module.add_function(wrap_pyfunction!(_random_bits, module)?)?;
+    module.add_function(wrap_pyfunction!(_draw, module)?)?;
     module.add_function(wrap_pyfunction!(_randperm, module)?)?;
     module.add_function(wrap_pyfunction!(_default_dtype, module)?)?;
     module.add_function(wrap_pyfunction!(_set_default_dtype, module)?)?;
@@ -2605,6 +2664,9 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
         ("operations", include_str!("python/operations.py")),
         ("functions", include_str!("python/functions.py")),
         ("linalg", include_str!("python/linalg.py")),
+        ("special", include_str!("python/special.py")),
+        ("transforms", include_str!("python/transforms.py")),
+        ("distributions", include_str!("python/distributions.py")),
         ("layers", include_str!("python/layers.py")),
         ("blocks", include_str!("python/blocks.py")),
         ("sequences", include_str!("python/sequences.py")),

@@ -183,6 +183,7 @@ def test_divergences(first):
             continue
         np.testing.assert_array_equal(np.isfinite(numbers(expected[0])), np.isfinite(numbers(actual[0])))
         close(expected[0], actual[0], 1e-8)
+        assert len(expected[1]) == len(actual[1]), second[0]
         for left, right in zip(expected[1], actual[1]):
             if left is not None:
                 np.testing.assert_allclose(np.zeros(1) if right is None else numbers(right), numbers(left), rtol=1e-7, atol=1e-7, err_msg=second[0])

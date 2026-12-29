@@ -87,7 +87,8 @@ def test_large_degrees(name):
 @pytest.mark.parametrize("name", EXACT)
 def test_exact_values(name):
     x = rustorch.tensor(list(EXACT[name]), dtype=rustorch.float64)
-    np.testing.assert_allclose(getattr(rustorch.special, name)(x).numpy(), list(EXACT[name].values()), rtol=1e-12, atol=1e-15)
+    limit = 2e-14 if name == "bessel_y0" else 1e-15  # Next to a zero, `y0` of the Windows math library is 6e-15 away.
+    np.testing.assert_allclose(getattr(rustorch.special, name)(x).numpy(), list(EXACT[name].values()), rtol=1e-12, atol=limit)
 
 
 def test_unusual_degrees():

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Safer files
+
+- `rustorch.load` refuses harmful files that it read before. Small files could crash Python with very many tuples inside of each other, hang it with tuples that share others, with huge keys or with many keys of the same hash, or need very much memory: with compressed parts, parts that share the same bytes, a false size, or many copies of a long shape, a dict or a set. Instructions that change lists, dicts and sets no longer work on tensors. A `Size` in a file can only have whole numbers.
+- `SECURITY.md` explains how to report a security problem privately, and what counts as one.
+- Packages with the folder of a person in them are refused before publishing, and every `unsafe` block in the Rust code has to explain why it is safe.
+
 ## Unreleased — Many faster operations
 
 - `topk`, `sort`, `argsort`, `gather`, `cumsum`, selecting with a mask, `sin`, `cos`, `gelu`, `x ** 3`, `leaky_relu`, `hardswish`, `cat` and `stack` of whole tensors, global average pooling, sums over the image dimensions, and convolutions with `groups` and few channels in each are several times faster. `topk` of 1024 rows of 1024 numbers was 49 times slower than PyTorch on a Mac with 4 threads and is now faster than PyTorch.

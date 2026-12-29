@@ -473,6 +473,7 @@ mod tests {
         // ends it if it waits for the lock, of which its copy stays locked.
         let child = unsafe { fork() };
         if child == 0 {
+            // SAFETY: both take plain numbers, and the child does not need to clean up.
             unsafe {
                 alarm(10);
                 _exit((sum() != 4950).into());

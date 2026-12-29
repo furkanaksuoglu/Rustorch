@@ -74,16 +74,15 @@ def floor_divide(input, other):
 
 @both
 def remainder(input, other):
-    if tracked(input, other):
-        return input - other * divide("floor_divide", input, other)
-    return divide("remainder", input, other)
+    result = divide("remainder", input, other)
+    # The values are exact, which the difference is not for large numbers.
+    return result._with_gradient_of(input - other * divide("floor_divide", input, other)) if tracked(input, other) else result
 
 
 @both
 def fmod(input, other):
-    if tracked(input, other):
-        return input - other * trunc(plain(input) / plain(other))
-    return divide("fmod", input, other)
+    result = divide("fmod", input, other)
+    return result._with_gradient_of(input - other * trunc(plain(input) / plain(other))) if tracked(input, other) else result
 
 
 @both
@@ -150,8 +149,9 @@ def frac(input):
 def sign(input):
     if input.dtype == "bool":
         return input.clone()
-    signs = (input > 0).to(input.dtype) - (input < 0).to(input.dtype)
-    return signs + input * 0 if tracked(input) else signs
+    x = input.detach()
+    result = (x > 0).to(x.dtype) - (x < 0).to(x.dtype)
+    return result._with_gradient_of(input.masked_fill(~x.isfinite(), 0) * 0) if tracked(input) else result
 
 
 @both
@@ -169,11 +169,13 @@ def rsqrt(input):
 
 @both
 def sinh(input):
+    input = input if input.is_floating_point() else input.float()
     return (input.exp() - (-input).exp()) / 2
 
 
 @both
 def cosh(input):
+    input = input if input.is_floating_point() else input.float()
     return (input.exp() + (-input).exp()) / 2
 
 
@@ -235,16 +237,6 @@ def mv(input, vec):
 @both
 def outer(input, vec2):
     return input.unsqueeze(1) * vec2
-
-
-@both
-def addmm(input, mat1, mat2, *, beta=1, alpha=1):
-    return beta * input + alpha * (mat1 @ mat2)
-
-
-@both
-def baddbmm(input, batch1, batch2, *, beta=1, alpha=1):
-    return beta * input + alpha * (batch1 @ batch2)
 
 
 def one_term(term, operand, dots):
@@ -328,7 +320,7 @@ def movedim(input, source, destination):
     order = [dim for dim in range(input.ndim) if dim not in sources]
     for place, dim in sorted(zip(places, sources)):
         order.insert(place, dim)
-    return input.permute(*order)
+    return input.permute(tuple(order))
 
 
 @both
@@ -344,32 +336,30 @@ def swapdims(input, dim0, dim1):
 @both
 def unflatten(input, dim, sizes):
     dim = position(dim, input.ndim)
-    return input.reshape(*input.shape[:dim], *sizes, *input.shape[dim + 1 :])
+    return input.reshape((*input.shape[:dim], *sizes, *input.shape[dim + 1 :]))
 
 
 @both
-def tile(input, *dims):
-    dims = dims[0] if len(dims) == 1 and isinstance(dims[0], (tuple, list)) else dims
-    return input.repeat(*(1,) * (input.ndim - len(dims)), *dims)
+def tile(input, *args, dims=None):
+    dims = listed(args, dims)
+    return input.repeat((1,) * (input.ndim - len(dims)) + tuple(dims)) if dims or input.ndim else input.clone()
 
 
 @both
 def broadcast_to(input, size):
-    return input.expand(*size)
+    return input.expand(tuple(size))
 
 
 @only_function
 def broadcast_tensors(*tensors):
+    tensors = listed(tensors)
     size = broadcast_shapes(*(tensor.shape for tensor in tensors))
-    return tuple(tensor.expand(*size) for tensor in tensors)
+    return tuple(tensor.expand(tuple(size)) for tensor in tensors)
 
 
 @only_function
 def broadcast_shapes(*shapes):
-    result = rt.zeros(())
-    for shape in shapes:
-        result = result + rt.zeros(tuple(1 if size == 1 else 0 for size in shape)) if 0 in result.shape else result
-    sizes = []
+    shapes, sizes = [(shape,) if isinstance(shape, int) else shape for shape in shapes], []
     for index in range(1, max(map(len, shapes), default=0) + 1):
         found = {shape[-index] for shape in shapes if len(shape) >= index} - {1}
         if len(found) > 1:
@@ -397,12 +387,21 @@ def narrow(input, dim, start, length):
     return input[along(dim, input.ndim, slice(start, start + length))]
 
 
+def listed(values, named=None):
+    """The numbers of `f(1, 2)`, `f((1, 2))` or `f(dims=(1, 2))`."""
+    values = values if named is None else (named,)
+    return tuple(values[0]) if len(values) == 1 and isinstance(values[0], (tuple, list)) else values
+
+
 @both
-def flip(input, *dims):
-    dims = dims[0] if len(dims) == 1 and isinstance(dims[0], (tuple, list)) else dims
+def flip(input, *args, dims=None):
+    dims = listed(args, dims)
+    if len({position(dim, input.ndim) for dim in dims}) < len(dims):
+        raise RuntimeError("a dim appears multiple times in the list of dims")
     for dim in dims:
-        input = input[along(dim, input.ndim, rt.arange(input.shape[dim] - 1, -1, -1))]
-    return input if dims else input.clone()
+        if input.ndim:
+            input = input[along(dim, input.ndim, rt.arange(input.shape[dim] - 1, -1, -1))]
+    return input if dims and input.ndim else input.clone()
 
 
 @both
@@ -425,34 +424,54 @@ def rot90(input, k=1, dims=(0, 1)):
 
 @both
 def roll(input, shifts, dims=None):
-    if dims is None:
-        return roll(input.flatten(), shifts, 0).reshape(*input.shape)
-    for shift, dim in zip(*([value] if isinstance(value, int) else value for value in (shifts, dims))):
+    if not input.ndim:
+        if dims not in (None, ()):
+            raise IndexError(f"Dimension specified as {dims} but tensor has no dimensions")
+        return input.clone()
+    if dims is None or dims == ():
+        return roll(input.flatten(), shifts, 0).reshape(tuple(input.shape))
+    shifts, dims = ([value] if isinstance(value, int) else value for value in (shifts, dims))
+    if len(shifts) != len(dims):
+        raise RuntimeError(f"shifts and dimensions must align. shifts: {len(shifts)}, dims:{len(dims)}")
+    for shift, dim in zip(shifts, dims):
         size = input.shape[dim]
         if size:
-            order = (rt.arange(size) - shift)._divide(size, "remainder", False)
-            input = input[along(dim, input.ndim, order)]
+            cut = size - shift % size
+            input = rt.cat([input[along(dim, input.ndim, part)] for part in (slice(cut, None), slice(0, cut))], dim)
     return input
 
 
 @both
-def repeat_interleave(input, repeats, dim=None):
-    if dim is None:
-        input, dim = input.flatten(), 0
+def repeat_interleave(input, repeats=None, dim=None, *, output_size=None):
+    if repeats is None:  # Then `input` has the repeats of 0, 1, 2 ...
+        return repeat_interleave(rt.arange(input.shape[0]), input, 0, output_size=output_size)
+    if dim is None or not input.ndim:
+        position(dim or 0, 0)
+        input, dim = input.reshape(-1), 0
     size = input.shape[dim]
-    counts = repeats.tolist() if isinstance(repeats, Tensor) else repeats
-    counts = [counts] * size if isinstance(counts, int) else counts * size if len(counts) == 1 else counts
-    if len(counts) != size:
+    counts = repeats.detach().reshape(-1) if isinstance(repeats, Tensor) else tensor([repeats] if isinstance(repeats, int) else list(repeats), dtype="int64")
+    counts = counts.expand(size) if counts.numel() == 1 else counts
+    if counts.numel() != size:
         raise RuntimeError("repeats must have the same size as input along dim")
-    order = [index for index, count in enumerate(counts) for _ in range(count)]
-    return input[along(dim, input.ndim, tensor(order, dtype="int64"))]
+    if size and int(counts.min()) < 0:
+        raise RuntimeError("repeats can not be negative")
+    ends = counts.contiguous().cumsum(0)
+    total = int(ends[-1]) if size else 0
+    if output_size not in (None, total):
+        raise RuntimeError(f"allocated size does not match required size: {output_size} instead of {total}")
+    return input[along(dim, input.ndim, ends._searchsorted(rt.arange(total), True))]
 
 
 @both
 def unfold_dimension(input, dimension, size, step):
     dim = position(dimension, input.ndim)
+    if not input.ndim:
+        input = input.reshape(1)
+        return unfold_dimension(input, 0, size, step).reshape(size)
     if size > input.shape[dim] or step <= 0:
         raise RuntimeError(f"maximum size for tensor at dimension {dim} is {input.shape[dim]} but size is {size}")
+    if not size:
+        return input.new_zeros((*input.shape[:dim], input.shape[dim] // step + 1, *input.shape[dim + 1 :], 0))
     starts = rt.arange(0, input.shape[dim] - size + 1, step)
     windows = input[along(dim, input.ndim, starts.unsqueeze(1) + rt.arange(size))]
     return movedim(windows, dim + 1, -1)
@@ -463,13 +482,19 @@ del FUNCTIONS["unfold_dimension"]
 
 
 @both
-def tensor_split(input, indices_or_sections, dim=0):
+def tensor_split(input, indices_or_sections=None, dim=0, *, indices=None, sections=None):
+    given = next((value for value in (indices_or_sections, indices, sections) if value is not None), None)
+    given = given.tolist() if isinstance(given, Tensor) else given
+    if not input.ndim:
+        raise RuntimeError("tensor_split expected at least a 1-dimensional tensor, but got a tensor with 0 dims")
     size = input.shape[dim]
-    if isinstance(indices_or_sections, int):
-        small, larger = divmod(size, indices_or_sections)
-        ends = [small * index + min(index, larger) for index in range(1, indices_or_sections)]
+    if isinstance(given, int):
+        if given <= 0:
+            raise RuntimeError(f"number of sections must be larger than 0, got {given}")
+        small, larger = divmod(size, given)
+        ends = [small * index + builtins.min(index, larger) for index in range(1, given)]
     else:
-        ends = list(indices_or_sections)
+        ends = list(given)
     return tuple(input[along(dim, input.ndim, slice(start, end))] for start, end in zip([None, *ends], [*ends, None]))
 
 
@@ -482,14 +507,18 @@ def at_least(count):
     return grow
 
 
-@only_function
-def atleast_1d(input):
-    return at_least(1)(input)
+def grown(name, count):
+    def grow(*tensors):
+        several = len(tensors) != 1 or isinstance(tensors[0], (tuple, list))
+        results = tuple(at_least(count)(item) for item in listed(tensors))
+        return results if several else results[0]
+
+    FUNCTIONS[name] = grow
 
 
-@only_function
-def atleast_2d(input):
-    return at_least(2)(input)
+grown("atleast_1d", 1)
+grown("atleast_2d", 2)
+grown("atleast_3d", 3)
 
 
 @only_function
@@ -528,17 +557,24 @@ def meshgrid(*tensors, indexing="ij"):
 
 @both
 def diagonal(input, offset=0, dim1=0, dim2=1):
-    input = movedim(input, (dim1, dim2), (0, 1))
-    rows, columns = input.shape[:2]
-    count = max(0, min(rows + min(offset, 0), columns - max(offset, 0)))
-    index = rt.arange(count)
-    return movedim(input[index - min(offset, 0), index + max(offset, 0)], 0, -1)
+    """A view of the diagonals, as the last dimension."""
+    first, second = position(dim1, input.ndim), position(dim2, input.ndim)
+    if first == second:
+        raise RuntimeError(f"diagonal dimensions cannot be identical {dim1}, {dim2}")
+    others = [dim for dim in range(input.ndim) if dim not in (first, second)]
+    count = max(0, min(input.shape[first] + min(offset, 0), input.shape[second] - max(offset, 0)))
+    start = [0] * input.ndim
+    if count:
+        start[first], start[second] = -min(offset, 0), max(offset, 0)
+    steps = [[int(dim == other) for dim in range(input.ndim)] for other in others]
+    steps.append([int(dim in (first, second)) for dim in range(input.ndim)])
+    return input._combined_view(start, [*(input.shape[dim] for dim in others), count], steps)
 
 
 @both
 def diag(input, diagonal=0):
     if input.ndim == 2:
-        return FUNCTIONS["diagonal"](input, diagonal)
+        return FUNCTIONS["diagonal"](input, diagonal).clone()
     if input.ndim != 1:
         raise RuntimeError("diag(): Supports 1D or 2D tensors. Got a different number of dimensions")
     size = input.shape[0] + abs(diagonal)
@@ -573,17 +609,25 @@ FUNCTIONS["triu_indices"] = triangle(lambda ones, offset: rt.triu(ones, offset))
 def index_select(input, dim, index):
     if index.ndim > 1:
         raise IndexError("index_select(): Index is supposed to be a vector")
+    if not input.ndim:
+        position(dim, 0)
+        return input.reshape(1)[index.reshape(-1)].reshape(())
     return input[along(dim, input.ndim, index.reshape(-1))]
 
 
 @both
 def masked_select(input, mask):
-    shape = broadcast_shapes(input.shape, mask.shape)
-    return input.expand(*shape)[mask.expand(*shape)]
+    if mask.dtype != "bool":
+        raise RuntimeError("masked_select: expected BoolTensor for mask")
+    shape = tuple(broadcast_shapes(input.shape, mask.shape))
+    return input.expand(shape)[mask.expand(shape)].reshape(-1)
 
 
 @both
 def nonzero(input, *, as_tuple=False):
+    if not input.numel():
+        parts = [rt.zeros(0, dtype="int64")] * input.ndim
+        return tuple(parts) if as_tuple else rt.zeros(0, input.ndim, dtype="int64")
     flat = (input != 0).reshape(-1)
     places, parts = rt.arange(flat.numel())[flat], []
     for size in reversed(input.shape):
@@ -628,16 +672,29 @@ def grid(index, dim):
 
 @only_method
 def scatter_(self, dim, index, src=None, *, value=None, reduce=None):
-    if reduce is not None:
-        raise NotImplementedError("scatter with reduce is not supported")
     src = value if src is None else src
-    if isinstance(src, Tensor) and src.ndim:
+    if index.dtype != "int64":
+        raise RuntimeError("scatter(): Expected dtype int64 for index")
+    if isinstance(src, Tensor) and src.dtype != self.dtype:
+        raise RuntimeError("scatter(): Expected self.dtype to be equal to src.dtype")
+    dim = position(dim, self.ndim)
+    if reduce is not None:
+        if reduce not in ("add", "multiply"):
+            raise RuntimeError("reduce argument must be either add or multiply.")
+        src = src if isinstance(src, Tensor) else full(tuple(index.shape), src, dtype=self.dtype)
+        return update(self, FUNCTIONS["scatter_reduce"](self, dim, index, src, {"add": "sum", "multiply": "prod"}[reduce]))
+    if not index.numel():
+        return self
+    if isinstance(src, Tensor) and src.ndim and index.ndim:
         src = src[tuple(slice(size) for size in index.shape)]
-    if index.numel():
-        size = self.shape[dim]
-        if int(index.min()) < 0 or int(index.max()) >= size:
-            raise RuntimeError(f"index out of bounds for dimension {dim} with size {size}")
-        self[grid(index, position(dim, self.ndim))] = src
+    size = self.shape[dim] if self.ndim else 1
+    if int(index.min()) < 0 or int(index.max()) >= size:
+        raise RuntimeError(f"index out of bounds for dimension {dim} with size {size}")
+    if not self.ndim:
+        self[...] = src.reshape(-1)[-1] if isinstance(src, Tensor) else src
+        return self
+    index = index if index.ndim else index.reshape(1)
+    self[grid(index, dim)] = src
     return self
 
 
@@ -653,14 +710,45 @@ def masked_fill_(self, mask, value):
 
 @only_method
 def index_fill_(self, dim, index, value):
-    self[along(dim, self.ndim, index)] = value
+    if isinstance(value, Tensor) and value.ndim:
+        raise RuntimeError(f"index_fill_ only supports a 0-dimensional value tensor, but got tensor with {value.ndim} dimension(s).")
+    if index.ndim > 1 or index.dtype != "int64":
+        raise IndexError("index_fill_(): Expected dtype int64 for index.")
+    key = along(dim, self.ndim, index.reshape(-1))
+    if self.ndim:
+        # The gradient of `value` counts each place once.
+        self[along(dim, self.ndim, unique(index)) if tracked(value) else key] = value
+    elif index.numel():
+        self[...] = value
     return self
+
+
+@both
+def index_fill(input, dim, index, value):
+    return index_fill_(input.clone(), dim, index, value)
 
 
 @only_method
 def index_copy_(self, dim, index, source):
-    self[along(dim, self.ndim, index)] = source
+    if source.dtype != self.dtype:
+        raise RuntimeError(f"index_copy_(): self and source expected to have the same dtype, but got (self) {self.dtype} and (source) {source.dtype}")
+    if index.ndim > 1 or index.dtype != "int64":
+        raise IndexError("index_copy_(): Expected a long vector for index")
+    dim = position(dim, self.ndim)
+    if source.ndim and self.ndim:
+        wanted = (*self.shape[:dim], index.numel(), *self.shape[dim + 1 :])
+        if tuple(source.shape) != wanted:
+            raise RuntimeError(f"index_copy_(): expected a source of the shape {list(wanted)}, but got {list(source.shape)}")
+    if self.ndim:
+        self[along(dim, self.ndim, index.reshape(-1))] = source
+    elif index.numel():
+        self[...] = source.reshape(-1)[-1]
     return self
+
+
+@both
+def index_copy(input, dim, index, source):
+    return index_copy_(input.clone(), dim, index, source)
 
 
 # Reductions
@@ -699,6 +787,9 @@ def cumprod(input, dim, *, dtype=None):
 
 @both
 def logsumexp(input, dim, keepdim=False):
+    input = input if input.is_floating_point() else input.float()
+    if not input.numel():
+        return input.exp().sum(dim, keepdim).log()
     highest = input.detach().amax(dim, True)
     highest = highest.masked_fill(highest.isfinite().logical_not(), 0)
     result = (input - highest).exp().sum(dim, True).log() + highest
@@ -706,23 +797,29 @@ def logsumexp(input, dim, keepdim=False):
 
 
 def squeezed(tensor, dim):
-    dims = [dim] if isinstance(dim, int) else dim
+    if not tensor.ndim:
+        return tensor
+    dims = [dim] if isinstance(dim, int) else dim if dim else range(tensor.ndim)
     for place in sorted((position(place, tensor.ndim) for place in dims), reverse=True):
         tensor = tensor.squeeze(place)
     return tensor
 
 
 @both
-def var_mean(input, dim=None, **options):
-    return input.var(dim, **options), input.mean(dim, options.get("keepdim", False))
+def var_mean(input, dim=None, unbiased=None, keepdim=False, *, correction=None):
+    if isinstance(dim, bool):
+        dim, unbiased = None, dim
+    return input.var(dim, unbiased, keepdim, correction=correction), input.mean(dim, keepdim)
 
 
 @both
-def std_mean(input, dim=None, **options):
-    return input.std(dim, **options), input.mean(dim, options.get("keepdim", False))
+def std_mean(input, dim=None, unbiased=None, keepdim=False, *, correction=None):
+    if isinstance(dim, bool):
+        dim, unbiased = None, dim
+    return input.std(dim, unbiased, keepdim, correction=correction), input.mean(dim, keepdim)
 
 
-Pairs = {name: namedtuple(name, ("values", "indices")) for name in ("median", "kthvalue", "mode")}
+Pairs = {name: namedtuple(name, ("values", "indices")) for name in ("median", "nanmedian", "kthvalue", "mode")}
 
 
 def at_rank(name, input, k, dim, keepdim):
@@ -740,93 +837,163 @@ def kthvalue(input, k, dim=-1, keepdim=False):
     return at_rank("kthvalue", input, k - 1, dim, keepdim)
 
 
-@both
-def median(input, dim=None, keepdim=False):
-    """The lower of the two in the middle. NaN if there is one, which sorts to the end."""
+def middle(name, input, dim, keepdim, skip_nan=False):
+    """The lower of the two in the middle. If there is a NaN that counts, then the first NaN."""
     if dim is None:
         flat = input.reshape(-1)
-        return flat.sum() if bool((flat != flat).any()) else at_rank("median", flat, (flat.numel() - 1) // 2, 0, False).values
-    if bool((input != input).any()):
-        raise NotImplementedError("median with dim and NaN is not supported")
-    return at_rank("median", input, (input.shape[dim] - 1) // 2 if input.ndim else 0, dim, keepdim)
+        if not flat.numel():
+            return flat.sum() * math.nan if input.is_floating_point() else tensor(0)
+        value = middle(name, flat.detach(), 0, False, skip_nan).values
+        if not tracked(input):
+            return value
+        # Equal numbers share the gradient.
+        same = (flat != flat if bool(value != value) else flat == value).to(input.dtype)
+        return value._with_gradient_of((flat * (same / same.sum())).sum())
+    if not input.ndim:
+        position(dim, 0)
+        return Pairs[name](input.clone(), rt.zeros((), dtype="int64"))
+    if not input.shape[dim]:
+        raise IndexError(f"{name}(): Expected reduction dim {dim} to have non-zero size.")
+    x = input.detach()
+    order, valid = x._sort(dim, False)[1], (x == x).sum(dim, True)
+    index = order.gather(dim, floor_divide((valid - 1).clamp(min=0), 2))
+    if not skip_nan:
+        index = rt.where(valid < x.shape[dim], (x != x).to("int64").argmax(dim, True), index)
+    value = input.gather(dim, index)
+    return Pairs[name](*(part if keepdim else part.squeeze(dim) for part in (value, index)))
+
+
+@both
+def median(input, dim=None, keepdim=False):
+    return middle("median", input, dim, keepdim)
 
 
 @both
 def mode(input, dim=-1, keepdim=False):
     """The most frequent number, the smallest of several, and the last place where it is."""
-    values, order = input.sort(dim, stable=True)
-    counts = (input.unsqueeze(dim if dim < 0 else dim + 1) == input.unsqueeze(dim - 1 if dim < 0 else dim)).sum(dim)
-    counts = counts.gather(dim, order)
-    best = (counts == counts.amax(dim, True)).to("int64").argmax(dim, True)
-    value = values.gather(dim, best)
-    size = input.shape[dim]
-    index = size - 1 - flip((input == value).to("int64"), dim).argmax(dim, True)
-    return Pairs["mode"](*(part if keepdim else part.squeeze(dim) for part in (value, index)))
+    if not input.ndim:
+        position(dim, 0)
+        return Pairs["mode"](input.clone(), rt.zeros((), dtype="int64"))
+    dim = position(dim, input.ndim)
+    values, order = input.detach()._sort(dim, False)
+    places = rt.arange(input.shape[dim]).reshape((-1,) + (1,) * (input.ndim - dim - 1)).expand(tuple(input.shape))
+    # Where the run of equal numbers begins, for each place.
+    before = values[along(dim, input.ndim, slice(0, input.shape[dim] - 1))]
+    same = values[along(dim, input.ndim, slice(1, None))] == before
+    first = rt.ones_like(places[along(dim, input.ndim, slice(0, 1))], dtype="bool")
+    starts = places.masked_fill(rt.cat([~first, same], dim), 0)
+    starts = starts.gather(dim, starts._cumulative_extremum(dim, True))
+    index = order.gather(dim, (places - starts).argmax(dim, True))
+    return Pairs["mode"](*(part if keepdim else part.squeeze(dim) for part in (input.gather(dim, index), index)))
+
+
+def ranked(name, input, q, dim, keepdim, interpolation):
+    """The numbers at the shares `q` of the sorted rows. `quantile` gives NaN for a row that has one, `nanquantile` skips it."""
+    if interpolation not in ("linear", "lower", "higher", "midpoint", "nearest"):
+        raise RuntimeError(f"{name}() interpolation must be one of linear, lower, higher, midpoint or nearest, but got {interpolation}")
+    if not input.is_floating_point():
+        raise RuntimeError(f"{name}() input tensor must be either float or double dtype")
+    if isinstance(q, Tensor) and (q.ndim > 1 or q.dtype != input.dtype):
+        raise RuntimeError(f"{name}() q must be a scalar or 1D tensor of the same dtype as the input tensor")
+    if not input.numel():
+        raise RuntimeError(f"{name}() input tensor must be non-empty")
+    q = q if isinstance(q, Tensor) else tensor(q, dtype=input.dtype)
+    if not bool(((q >= 0) & (q <= 1)).all()):
+        raise RuntimeError(f"{name}() q values must be in the range [0, 1]")
+    kept = (1,) * input.ndim
+    if dim is None:
+        x = input.reshape(-1)
+    else:
+        dim = position(dim, input.ndim)
+        kept = tuple(1 if place == dim else size for place, size in enumerate(input.shape))
+        x = movedim(input, dim, -1) if input.ndim else input.reshape(1)
+    rows, last = tuple(x.shape[:-1]), x.shape[-1] - 1
+    values = x._sort(-1, False)[0]
+    valid = (values.detach() == values.detach()).sum(-1, True)
+    ranks = q.reshape(-1) * (valid - 1).clamp(min=0).to(input.dtype)
+    if name == "quantile":
+        ranks = ranks.masked_fill(valid <= last, last)  # NaN is sorted to the end.
+    if interpolation in ("lower", "higher", "nearest"):
+        ranks = {"lower": ranks.floor, "higher": ranks.ceil, "nearest": ranks.round}[interpolation]()
+    low = ranks.detach().floor()
+    result = values.gather(-1, low.to("int64"))
+    if interpolation in ("linear", "midpoint"):
+        weight = ranks - low if interpolation == "linear" else full(tuple(ranks.shape), 0.5, dtype=input.dtype)
+        result = lerp(result, values.gather(-1, ranks.detach().ceil().to("int64")), weight)
+    result = movedim(result, -1, 0)
+    return result.reshape((*q.shape, *(kept if keepdim else rows)))
 
 
 @both
 def quantile(input, q, dim=None, keepdim=False, *, interpolation="linear"):
-    if interpolation != "linear":
-        raise NotImplementedError(f"quantile with interpolation='{interpolation}' is not supported, only 'linear'")
-    if bool((input != input).any()):
-        raise NotImplementedError("quantile of NaN is not supported")
+    return ranked("quantile", input, q, dim, keepdim, interpolation)
+
+
+def groups(input, rows, order, dim, return_inverse, return_counts):
+    """The first of equal neighbours among `rows`, which are the parts of `input` along `dim`, taken in this order."""
+    count, ordered = rows.shape[0], rows[order]
+    changed = ordered[1:] != ordered[:-1] if count else rt.zeros(0, dtype="bool")
+    changed = changed.to("int64").sum(1) > 0 if changed.ndim > 1 else changed
+    starts = rt.cat([rt.ones(builtins.min(count, 1), dtype="bool"), changed])
+    input, firsts = input.detach(), order[starts]
+    results = [input.reshape(-1)[firsts] if dim is None else index_select(input, dim, firsts)]
+    if return_inverse:
+        inverse = rt.zeros(count, dtype="int64")
+        inverse[order] = cumsum(starts, 0) - 1
+        results.append(inverse.reshape(tuple(input.shape)) if dim is None else inverse)
+    if return_counts:
+        places = rt.cat([nonzero(starts).reshape(-1), tensor([count])])
+        results.append(places[1:] - places[:-1])
+    return tuple(results) if len(results) > 1 else results[0]
+
+
+def rows_along(input, dim):
+    """The parts of `input` along `dim`, each as a row."""
     if dim is None:
-        result = quantile(input.reshape(-1), q, 0)
-        shape = tuple(result.shape) + (1,) * input.ndim
-        return result.reshape(*shape) if keepdim else result
-    shares = q.reshape(-1).tolist() if isinstance(q, Tensor) else [q]
-    if any(not 0 <= share <= 1 for share in shares):
-        raise RuntimeError("quantile() q values must be in the range [0, 1]")
-    values, last, results = input.sort(dim)[0], input.shape[dim] - 1, []
-    for share in shares:
-        low = math.floor(share * last)
-        lower, upper = (values[along(dim, input.ndim, slice(place, place + 1))] for place in (low, min(low + 1, last)))
-        result = lower + (upper - lower) * (share * last - low)
-        results.append(result if keepdim else result.squeeze(dim))
-    return rt.stack(results) if isinstance(q, Tensor) and q.ndim else results[0]
+        return input.detach().reshape(-1)
+    if not input.ndim:
+        raise IndexError(f"Dimension specified as {dim} but tensor has no dimensions")
+    rows = movedim(input.detach(), dim, 0)
+    if not input.numel() and rows.shape[0]:
+        raise RuntimeError("There are 0 sized dimensions, and they aren't selected, so unique cannot be applied")
+    return rows.reshape(rows.shape[0], math.prod(rows.shape[1:]))
 
 
 @both
 def unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None):
-    if dim is not None:
-        raise NotImplementedError("unique with dim is not supported")
-    values, order = input.detach().reshape(-1).sort()
-    if values.numel():
-        starts = rt.cat([tensor([True]), values[1:] != values[:-1]])
+    rows = rows_along(input, dim)
+    if rows.ndim == 1:
+        order = rows._sort(0, False)[1]
     else:
-        starts = rt.zeros(0, dtype="bool")
-    results = [values[starts]]
-    if return_inverse:
-        inverse = rt.zeros(values.numel(), dtype="int64")
-        inverse[order] = cumsum(starts, 0) - 1
-        results.append(inverse.reshape(*input.shape))
-    if return_counts:
-        places = rt.cat([nonzero(starts).reshape(-1), tensor([values.numel()])])
-        results.append(places[1:] - places[:-1])
-    return tuple(results) if len(results) > 1 else results[0]
+        numbers = rows.tolist()
+        order = tensor(builtins.sorted(range(len(numbers)), key=numbers.__getitem__), dtype="int64")
+    return groups(input, rows, order, dim, return_inverse, return_counts)
 
 
 @both
 def bincount(input, weights=None, minlength=0):
     if input.ndim != 1 or input.dtype != "int64" or input.numel() and int(input.min()) < 0:
         raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
+    if minlength < 0:
+        raise RuntimeError("minlength should be >= 0")
+    if weights is not None and weights.shape != input.shape:
+        raise RuntimeError("weights should be 1-d and have the same length as input")
     size = builtins.max(minlength, int(input.max()) + 1 if input.numel() else 0)
-    totals = [0] * size
-    for place, weight in zip(input.tolist(), [1] * input.numel() if weights is None else weights.tolist()):
-        totals[place] += weight
-    return tensor(totals, dtype="int64" if weights is None else "float64" if weights.dtype != "float32" else "float32")
+    if weights is None:
+        weights = rt.ones(input.shape[0], dtype="int64")
+    elif weights.dtype != "float32":
+        weights = weights.detach().to("float64")
+    return rt.zeros(size, dtype=weights.dtype)._accumulate(input, weights.detach(), "sum")
 
 
 @only_function
-def cdist(x1, x2, p=2.0):
+def cdist(x1, x2, p=2.0, compute_mode=None):
+    if p < 0:
+        raise RuntimeError("cdist only supports non-negative p values")
+    if x1.shape[-1] != x2.shape[-1]:
+        raise RuntimeError(f"X1 and X2 must have the same number of columns. X1: {x1.shape[-1]} X2: {x2.shape[-1]}")
     difference = x1.unsqueeze(-2) - x2.unsqueeze(-3)
-    if p == 1:
-        return difference.abs().sum(-1)
-    if p != 2:
-        raise NotImplementedError(f"cdist with p={p} is not supported, only 1 and 2")
-    squares = difference.square().sum(-1)
-    same = squares == 0  # The square root has no derivative there.
-    return squares.masked_fill(same, 1).sqrt().masked_fill(same, 0)
+    return difference.norm(p, -1) if x1.shape[-1] else difference.sum(-1)
 
 
 @both
@@ -865,32 +1032,40 @@ def seed():
 
 
 @only_function
-def normal(mean=0.0, std=1.0, size=None, *, generator=None, dtype=None, device=None, requires_grad=False):
-    if generator is not None:
-        raise NotImplementedError("a generator is not supported here")
+def normal(mean=0.0, std=1.0, size=None, *, generator=None, dtype=None, layout=None, device=None, pin_memory=False, requires_grad=False):
     if size is None:
         shape = broadcast_shapes(*(item.shape for item in (mean, std) if isinstance(item, Tensor)))
         dtype = dtype or (mean if isinstance(mean, Tensor) else std).dtype
     else:
         shape = size
-    return rt.randn(tuple(shape), dtype=dtype or "float32", device=device) * std + mean
+    if bool(std < 0) if not isinstance(std, Tensor) else std.numel() and bool((std < 0).any()):
+        raise RuntimeError(f"normal expects std >= 0.0, but found std {std}")
+    noise = rt.randn(tuple(shape), dtype=dtype or "float32", device=device, generator=generator)
+    result = noise * plain(std) + plain(mean)
+    return result.requires_grad_() if requires_grad else result
 
 
 @both
 def bernoulli(input, p=None, *, generator=None):
     """Random zeros and ones, but not the same ones as in PyTorch."""
-    if generator is not None:
-        raise NotImplementedError("a generator is not supported here")
-    chance = input.detach() if p is None else full(tuple(input.shape), p, dtype=input.dtype)
+    if isinstance(p, Tensor):
+        input = p.detach().expand(tuple(input.shape)).to(input.dtype if input.is_floating_point() else p.dtype)
+        p = None
+    dtype = input.dtype
+    chance = input.detach() if p is None else full(tuple(input.shape), float(p), dtype=dtype if input.is_floating_point() else "float32")
     if not bool(((chance >= 0) & (chance <= 1)).all()):
         raise RuntimeError("Expected p_in >= 0 && p_in <= 1 to be true")
-    return (rt.rand(tuple(input.shape), dtype=input.dtype) < chance).to(input.dtype)
+    return (rt.rand(tuple(input.shape), dtype=chance.dtype, generator=generator) < chance).to(dtype)
 
 
 @only_function
 def logspace(start, end, steps, base=10.0, *, dtype=None, device=None, requires_grad=False):
+    if steps < 0:
+        raise RuntimeError("number of steps must be non-negative")
+    if dtype == "int64":
+        start, end = int(start), int(end)
     powers = [base**value for value in rt.linspace(start, end, steps, dtype="float64").tolist()]
-    return tensor(powers, dtype=dtype or "float32", device=device, requires_grad=requires_grad)
+    return tensor([int(power) for power in powers] if dtype == "int64" else powers, dtype=dtype or "float32", device=device, requires_grad=requires_grad)
 
 
 # In place
@@ -911,7 +1086,9 @@ def written(name):
     def run(self, *args, **options):
         result = getattr(self, name)(*args, **options)
         if result.dtype != self.dtype:
-            raise RuntimeError(f"result type {result.dtype} can't be cast to the desired output type {self.dtype}")
+            if result.is_floating_point() and not self.is_floating_point() or self.dtype == "bool":
+                raise RuntimeError(f"result type {result.dtype} can't be cast to the desired output type {self.dtype}")
+            result = result.to(self.dtype)
         if result.shape != self.shape:
             raise RuntimeError(f"output with shape {list(self.shape)} doesn't match the broadcast shape {list(result.shape)}")
         return update(self, result)
@@ -920,10 +1097,10 @@ def written(name):
 
 
 def reshaped(name):
-    def run(self, *args):
+    def run(self, *args, **options):
         # The graph of a result must know its new shape, also under `no_grad`.
         with set_grad_enabled(is_grad_enabled() or not self.is_leaf):
-            result = getattr(self, name)(*args)
+            result = getattr(self, name)(*args, **options)
         self._replace(result, False)
         return self
 
@@ -931,12 +1108,24 @@ def reshaped(name):
 
 
 IN_PLACE = """relu sigmoid tanh exp log log2 log10 log1p expm1 sqrt rsqrt abs square neg reciprocal floor ceil round trunc frac sin cos tan
-atan erf sign clamp clip clamp_min clamp_max pow remainder fmod floor_divide lerp addcmul addcdiv addmm tril triu cumsum nan_to_num""".split()
+atan erf sign clamp clip clamp_min clamp_max pow remainder fmod floor_divide lerp addcmul addcdiv addmm tril triu cumsum nan_to_num
+igamma igammac eq ne lt le gt ge logical_and logical_or logical_xor logical_not bitwise_and bitwise_or bitwise_xor bitwise_not true_divide sinh cosh exp2 cumprod
+asin acos asinh acosh atanh erfc erfinv lgamma digamma sinc i0 atan2 hypot copysign nextafter xlogy gcd lcm bitwise_left_shift
+bitwise_right_shift polygamma mvlgamma logit heaviside ldexp rad2deg deg2rad conj_physical sgn renorm baddbmm addbmm addmv addr
+scatter_add scatter_reduce index_add index_reduce index_put put masked_scatter""".split()
 
 
 @only_method
 def bernoulli_(self, p=0.5, *, generator=None):
-    return self.copy_(bernoulli(self, p, generator=generator))
+    return self.copy_(bernoulli(self, p, generator=generator).to(self.dtype))
+
+
+@only_method
+def div_(self, other, *, rounding_mode=None):
+    if rounding_mode is not None:
+        return written("div")(self, other, rounding_mode=rounding_mode)
+    self /= other
+    return self
 
 
 @only_method
@@ -1051,10 +1240,13 @@ def with_axis(name, native):
     """Also takes `axis` for `dim`, and for sums and products a `dtype`."""
 
     @functools.wraps(native)
-    def call(self, *args, axis=None, dtype=None, **options):
+    def call(self, *args, axis=None, keepdims=None, dtype=None, **options):
         if axis is not None:
             options["dim"] = axis
-        return native(self if dtype is None else self.to(dtype), *args, **options)
+        if keepdims is not None:
+            options["keepdim"] = keepdims
+        result = native(self if dtype is None else self.to(dtype), *args, **options)
+        return result if dtype is None or name in ("softmax", "log_softmax") else result.to(dtype)
 
     call.__name__ = name
     return call
@@ -1067,7 +1259,7 @@ def install():
         setattr(Tensor, name, method)
     for name in IN_PLACE:
         setattr(Tensor, f"{name}_", written(name))
-    for name in ("squeeze", "unsqueeze", "t", "transpose"):
+    for name in ("squeeze", "unsqueeze", "t", "transpose", "swapaxes", "swapdims", "as_strided"):
         setattr(Tensor, f"{name}_", reshaped(name))
     extra = {
         "__floordiv__": floor_divide, "__rfloordiv__": lambda self, other: divide("floor_divide", other, self), "__mod__": remainder,
@@ -1080,7 +1272,7 @@ def install():
         "nbytes": property(lambda self: self.dtype.itemsize * self.numel()), "mT": property(lambda self: self.transpose(-2, -1)),
         "H": property(lambda self: self.t()), "stride": lambda self, dim=None: tuple(self.strides) if dim is None else self.strides[dim],
         "equal": rt.equal, "allclose": rt.allclose, "isclose": rt.isclose, "is_complex": lambda self: False, "pin_memory": lambda self, device=None: self,
-        "resize_": no_support("resize_"), "retain_grad": retain_grad, "register_hook": no_support("register_hook"), "is_pinned": lambda self: False, "is_sparse": False, "layout": property(lambda self: "torch.strided"),
+        "retain_grad": retain_grad, "register_hook": no_support("register_hook"), "is_pinned": lambda self: False, "is_sparse": False, "layout": property(lambda self: "torch.strided"),
     }
     for name, value in extra.items():
         setattr(Tensor, name, value)

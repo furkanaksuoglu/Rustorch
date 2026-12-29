@@ -31,6 +31,7 @@ mod order;
 mod products;
 mod random;
 mod safetensors;
+mod special;
 mod threads;
 mod vecmath;
 pub use attention::scaled_dot_product_attention;
@@ -53,6 +54,7 @@ pub use nn::{
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
+pub use special::{Accumulation, Special, SpecialPair};
 use threads::{collect_rows, for_matrices, for_rows, no_output};
 pub use threads::{get_num_threads, set_num_threads};
 

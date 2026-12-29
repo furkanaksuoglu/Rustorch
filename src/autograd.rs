@@ -94,6 +94,8 @@ pub(crate) enum Rule {
     Slice(usize, Vec<usize>),
     /// `conv2d` with this many groups, saving the filters and the images.
     Convolution(Windows, usize, Saved),
+    /// The function with this name has no derivative, which only matters for `backward`.
+    Missing(String),
     /// Cutting images into patches for `conv2d`.
     Windows(Windows),
     /// Adding up patches to images for `conv_transpose2d`.
@@ -107,6 +109,8 @@ pub(crate) enum Rule {
     Assign(Region),
     /// Index tensors: the position of each result element in a contiguous input.
     Elements(Mutex<Option<Arc<Vec<usize>>>>),
+    /// `accumulate`: the position in the result that each added element belongs to.
+    Accumulate(Mutex<Option<Arc<Vec<usize>>>>),
     /// `where`, `clamp`, `maximum` and `minimum`: each result element comes from one input.
     Select(Mutex<Option<Selection>>),
     /// `cat`, or `stack` if `dim` is new.
@@ -145,6 +149,10 @@ impl Rule {
 
     pub(crate) fn rows(rows: Vec<usize>) -> Self {
         Self::Rows(Mutex::new(Some(Arc::new(rows))))
+    }
+
+    pub(crate) fn accumulate(offsets: Vec<usize>) -> Self {
+        Self::Accumulate(Mutex::new(Some(Arc::new(offsets))))
     }
 
     pub(crate) fn elements(offsets: Vec<usize>) -> Self {
@@ -730,6 +738,11 @@ impl Node {
                 }
                 vec![Some(gradient.permute(&inverse)?)]
             }
+            Rule::Missing(name) => {
+                return Err(TensorError(format!(
+                    "the derivative for '{name}' is not implemented"
+                )));
+            }
             Rule::Slice(offset, strides) => {
                 let input = &self.inputs[0];
                 let result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
@@ -886,6 +899,20 @@ impl Node {
                     .storage
                     .write(|output| output.scatter_add(&offsets, &values))?;
                 vec![Some(result)]
+            }
+            Rule::Accumulate(offsets) => {
+                let offsets = take_saved(offsets, retain_graph, Arc::clone)?;
+                let shape = &self.inputs[1].shape;
+                let for_values = self.inputs[1].node.is_some().then(|| {
+                    Ok(Tensor {
+                        storage: gradient.dense()?.gather(&offsets)?.into(),
+                        offset: 0,
+                        node: None,
+                        strides: layout(shape)?.1,
+                        shape: shape.clone(),
+                    })
+                });
+                vec![Some(gradient), for_values.transpose()?]
             }
             Rule::Select(selection) => {
                 let Selection { masks, ties } =

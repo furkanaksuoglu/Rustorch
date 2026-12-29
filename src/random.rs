@@ -86,13 +86,48 @@ impl Generator {
             state[i] = state[i + M - N] ^ twist(state[i], state[i + 1]);
         }
         state[N - 1] = state[M - 1] ^ twist(state[N - 1], state[0]);
+        self.temper();
+        self.next = 0;
+    }
+
+    /// Make the numbers that are ready from the state.
+    fn temper(&mut self) {
         for (ready, &bits) in self.ready.iter_mut().zip(&self.state) {
             let bits = bits ^ (bits >> 11);
             let bits = bits ^ ((bits << 7) & 0x9d2c_5680);
             let bits = bits ^ ((bits << 15) & 0xefc6_0000);
             *ready = bits ^ (bits >> 18);
         }
-        self.next = 0;
+    }
+
+    /// Everything that decides the next numbers, as whole numbers.
+    #[cfg(feature = "python")]
+    fn state(&self) -> Vec<i64> {
+        let mut state: Vec<i64> = self.state.iter().map(|&bits| i64::from(bits)).collect();
+        let spare = self.spare_normal.unwrap_or_default().to_bits() as i64;
+        state.extend([
+            self.next as i64,
+            i64::from(self.spare_normal.is_some()),
+            spare,
+        ]);
+        state
+    }
+
+    /// The generator with this `state`; None if it is not one.
+    #[cfg(feature = "python")]
+    fn from_state(state: &[i64]) -> Option<Self> {
+        let (bits, rest) = state.split_at_checked(N)?;
+        let &[next, has_spare, spare] = rest else {
+            return None;
+        };
+        let mut result = Self::new(0);
+        for (to, &bits) in result.state.iter_mut().zip(bits) {
+            *to = u32::try_from(bits).ok()?;
+        }
+        result.temper();
+        result.next = usize::try_from(next).ok().filter(|&next| next <= N)?;
+        result.spare_normal = (has_spare != 0).then_some(f64::from_bits(spare as u64));
+        Some(result)
     }
 
     /// Uniform in [0, 1), with the 24 bits that a float32 holds exactly.
@@ -195,6 +230,21 @@ fn with_generator<R>(body: impl FnOnce(&mut Generator) -> R) -> R {
         return body(&mut own.lock().unwrap_or_else(PoisonError::into_inner));
     }
     body(lock().get_or_insert_with(|| Generator::new(RandomState::new().build_hasher().finish())))
+}
+
+/// The state of the generator that this thread uses.
+#[cfg(feature = "python")]
+pub(crate) fn generator_state() -> Vec<i64> {
+    with_generator(|generator| generator.state())
+}
+
+/// Continue with a state from `generator_state`.
+#[cfg(feature = "python")]
+pub(crate) fn set_generator_state(state: &[i64]) -> Result<(), TensorError> {
+    let new = Generator::from_state(state)
+        .ok_or_else(|| TensorError("this is not the state of a random generator".into()))?;
+    with_generator(|generator| *generator = new);
+    Ok(())
 }
 
 /// Restart the random numbers of `rand` and `randn` from `seed`.

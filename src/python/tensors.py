@@ -269,11 +269,21 @@ def eye(n, m=None, *, dtype="float32", device=None, requires_grad=False):
 def linspace(start, end, steps, *, dtype=None, device=None, requires_grad=False):
     if steps < 0:
         raise RuntimeError("number of steps must be non-negative")
+    if dtype == "int64":
+        start, end = int(start), int(end)
     start, end = float(start), float(end)
     step = (end - start) / (steps - 1) if steps > 1 else 0.0
     half = steps // 2
     values = [start + step * i if i < half or steps == 1 else end - step * (steps - i - 1) for i in range(steps)]
+    values = [int(value) for value in values] if dtype == "int64" else values
     return tensor(values, dtype=dtype or "float32", device=device, requires_grad=requires_grad)
+
+
+native_randint = rt.randint
+
+
+def randint(*args, dtype="int64", **options):
+    return native_randint(*args, **options).to(dtype)
 
 
 def randperm(
@@ -347,21 +357,42 @@ def topk(self, k, dim=-1, largest=True, sorted=True):
 
 
 def tensor_all(self, dim=None, keepdim=False):
-    return (self != 0).to("int64").amin(dim, keepdim) != 0 if self.numel() else rt.tensor(True)
+    if not self.numel():
+        found = (self == 0).to("int64").sum(dim, keepdim)
+        return found == 0
+    return (self != 0).to("int64").amin(dim, keepdim) != 0
 
 
 def tensor_any(self, dim=None, keepdim=False):
-    return (self != 0).to("int64").amax(dim, keepdim) != 0 if self.numel() else rt.tensor(False)
+    if not self.numel():
+        found = (self != 0).to("int64").sum(dim, keepdim)
+        return found != 0
+    return (self != 0).to("int64").amax(dim, keepdim) != 0
 
 
-def norm(self, p=2, dim=None, keepdim=False):
-    if p not in (2, 2.0, "fro", 1, float("inf")):
-        raise NotImplementedError(f"norm with p={p} is not supported, only 1, 2 and inf")
-    if p == float("inf"):
-        return self.abs().amax(dim, keepdim)
+def norm(self, p=2, dim=None, keepdim=False, *, dtype=None):
+    x = self if dtype is None else self.to(dtype)
+    if p == "nuc":
+        raise NotImplementedError("the nuclear norm needs singular values, which Rustorch does not have yet")
+    p = 2 if p in (None, "fro") else p
+    if not x.is_floating_point():
+        raise RuntimeError(f"linalg.vector_norm: Expected a floating point or complex tensor as input. Got {x.dtype}")
+    if p in (math.inf, -math.inf):
+        return x.abs().amax(dim, keepdim) if p > 0 else x.abs().amin(dim, keepdim)
     if p == 1:
-        return self.abs().sum(dim, keepdim)
-    squares = self.square().sum(dim, keepdim)
+        return x.abs().sum(dim, keepdim)
+    if p == 0:
+        return (x != 0).to(x.dtype).sum(dim, keepdim) + (x.masked_fill(~x.isfinite(), 0) * 0).sum(dim, keepdim)
+    if p != 2:
+        size = x.detach().abs()
+        total = (size**p).sum(dim, True) ** (1 / p)
+        result = total if keepdim or not x.ndim else (size**p).sum(dim) ** (1 / p)
+        if not x.requires_grad:
+            return result
+        slope = size ** (p - 1) if p >= 1 else (size ** (p - 1)).masked_fill(size == 0, 0)
+        slope = (x.detach().sign() * slope / total ** (p - 1)).masked_fill(total == 0, 0)
+        return result._with_gradient_of((x * slope).sum(dim, keepdim))
+    squares = x.square().sum(dim, keepdim)
     zero = squares == 0
     if not (squares.requires_grad and zero.any()):
         return squares.sqrt()
@@ -402,12 +433,12 @@ def clamp_(self, min=None, max=None):
     return copy_(self, self.detach().clamp(min, max))
 
 
-def random_fill(create):
+def random_fill(create, normal):
     """Fills a tensor with new random numbers."""
 
     def fill(self, first=0.0, second=1.0, generator=None):
         numbers = create(tuple(self.shape), dtype=self.dtype, generator=generator)
-        return copy_(self, numbers * second + first if create is rt.randn else numbers * (second - first) + first)
+        return copy_(self, numbers * second + first if normal else numbers * (second - first) + first)
 
     return fill
 
@@ -449,15 +480,16 @@ def install():
     methods = {
         "size": size, "dim": lambda self: self.ndim, "nelement": Tensor.numel, "numpy": to_numpy, "to": tensor_to,
         "cpu": lambda self, memory_format=None: self, "cuda": not_available, "max": extremum("max"), "min": extremum("min"), "var": spread(False),
-        "std": spread(True), "sort": tensor_sort, "argsort": lambda self, dim=-1, descending=False: self._sort(dim, descending)[1],
+        "std": spread(True), "sort": tensor_sort, "argsort": lambda self, dim=-1, descending=False, stable=False: self._sort(dim, descending)[1],
         "topk": topk, "all": tensor_all, "any": tensor_any, "isnan": lambda self: self != self, "norm": norm,
-        "isinf": lambda self: self.abs() == float("inf"), "isfinite": lambda self: self.abs() < float("inf"),
+        "isinf": lambda self: self.abs() == math.inf if self.is_floating_point() else rt.zeros_like(self, dtype="bool"),
+        "isfinite": lambda self: self.abs() < math.inf if self.is_floating_point() else rt.ones_like(self, dtype="bool"),
         "logical_not": lambda self: self == 0, "logical_and": lambda self, other: (self != 0) & (other != 0),
         "logical_or": lambda self, other: (self != 0) | (other != 0), "expand_as": lambda self, other: self.expand(other.shape),
         "view_as": lambda self, other: self.view(other.shape), "reshape_as": lambda self, other: self.reshape(other.shape),
         "type_as": lambda self, other: self.to(other.dtype), "mm": Tensor.matmul, "bmm": Tensor.matmul, "clip": Tensor.clamp,
         "reciprocal": lambda self: 1 / self, "add_": add_, "sub_": sub_, "mul_": mul_, "div_": div_, "fill_": fill_, "copy_": copy_,
-        "zero_": lambda self: fill_(self, 0), "clamp_": clamp_, "normal_": random_fill(rt.randn), "uniform_": random_fill(rt.rand),
+        "zero_": lambda self: fill_(self, 0), "clamp_": clamp_, "normal_": random_fill(rt.randn, True), "uniform_": random_fill(rt.rand, False),
         "split": split, "chunk": chunk, "is_floating_point": lambda self: self.dtype.is_floating_point,
         "new_tensor": lambda self, data, **options: tensor(data, **{"dtype": self.dtype, **options}),
         "new_zeros": lambda self, *size, **options: rt.zeros(*size, **{"dtype": self.dtype, **options}),
@@ -490,7 +522,13 @@ def equal(input, other):
 
 
 def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
-    close = (input == other) | (((input - other).abs() <= atol + rtol * other.abs()) & other.isfinite())
+    if input.dtype != other.dtype:
+        raise RuntimeError(f"{input.dtype} did not match {other.dtype}")
+    if rtol < 0 or atol < 0:
+        raise RuntimeError("rtol and atol must be greater than or equal to zero")
+    if input.dtype == "bool":
+        return input == other
+    close = (input == other) | (((input - other).abs() <= atol + (rtol * other).abs()) & other.isfinite())
     return close | (input.isnan() & other.isnan()) if equal_nan else close
 
 

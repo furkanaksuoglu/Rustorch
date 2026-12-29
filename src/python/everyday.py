@@ -6,7 +6,7 @@ import sys
 import warnings
 
 import rustorch._native as rt
-from rustorch import _blocks, _data, _layers, _operations, _optim, _sequences, _tensors
+from rustorch import _blocks, _data, _functions, _layers, _operations, _optim, _sequences, _tensors
 from rustorch._files import load, save
 from rustorch._tensors import no_grad, submodule
 
@@ -109,8 +109,9 @@ def install():
     rt.float, rt.double, rt.long = (_tensors.DTYPES[name] for name in ("float32", "float64", "int64"))
     for name, value in _tensors.DTYPES.items():
         setattr(rt, name, value)
-    for name in ("zeros", "ones", "rand", "randn", "arange", "randint"):
+    for name in ("zeros", "ones", "rand", "randn", "arange"):
         setattr(rt, name, _tensors.creator(getattr(rt, name)))
+    rt.randint = _tensors.creator(_tensors.randint)
     _tensors.install()
     names = """Size dtype device tensor as_tensor from_numpy full randint_like eye linspace randperm inference_mode equal isclose allclose
     set_grad_enabled enable_grad no_grad is_grad_enabled"""
@@ -180,6 +181,7 @@ def install():
     for name, dtype in (("FloatTensor", "float32"), ("DoubleTensor", "float64"), ("LongTensor", "int64"), ("BoolTensor", "bool")):
         setattr(rt, name, tensor_type(name, dtype))
     rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
+    _functions.install()
     # `rustorch.nothing` then says where to look.
     rt.__getattr__ = missing("rustorch")
     rt.nn.__getattr__, rt.nn.functional.__getattr__ = missing("rustorch.nn"), missing("rustorch.nn.functional")

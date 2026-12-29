@@ -356,10 +356,15 @@ class AdamW(Adam):
         return super().build(group)
 
 
+def scalar(value):
+    """For counters: the small float dtypes cannot count far enough."""
+    return rt.tensor(value, dtype="float64" if rt.get_default_dtype() == "float64" else "float32")
+
+
 def count(state, param, *names):
     """Starts the state of a parameter with zeros, and returns the number of this step."""
     if not state:
-        state["step"] = rt.zeros(())
+        state["step"] = scalar(0.0)
         state.update({name: rt.zeros_like(param) for name in names})
     state["step"] = state["step"] + 1
     return int(state["step"])
@@ -403,7 +408,7 @@ class Adagrad(Optimizer):
         super().__init__(params, chosen(locals()))
         for group in self.param_groups:
             for param in group["params"]:
-                self.state[param] = {"step": rt.zeros(()), "sum": rt.full_like(param.detach(), initial_accumulator_value)}
+                self.state[param] = {"step": scalar(0.0), "sum": rt.full_like(param.detach(), initial_accumulator_value)}
 
     def update(self, param, grad, state, group):
         step = count(state, param, "sum")
@@ -456,7 +461,7 @@ class NAdam(Optimizer):
 
     def update(self, param, grad, state, group):
         if not state:
-            state.update({"mu_product": rt.ones(()), "step": rt.zeros(()), "exp_avg": rt.zeros_like(param), "exp_avg_sq": rt.zeros_like(param)})
+            state.update({"mu_product": scalar(1.0), "step": scalar(0.0), "exp_avg": rt.zeros_like(param), "exp_avg_sq": rt.zeros_like(param)})
         step, (first, second) = count(state, param), group["betas"]
         grad = shrink(param, grad, group)
         now, after = (first * (1 - 0.5 * 0.96 ** (place * group["momentum_decay"])) for place in (step, step + 1))
@@ -498,7 +503,7 @@ class ASGD(Optimizer):
 
     def update(self, param, grad, state, group):
         if not state:
-            state.update(step=rt.zeros(()), eta=rt.tensor(float(group["lr"])), mu=rt.ones(()), ax=rt.zeros_like(param))
+            state.update(step=scalar(0.0), eta=scalar(float(group["lr"])), mu=scalar(1.0), ax=rt.zeros_like(param))
         step, grad, rate = count(state, param), decayed(param, grad, group), float(state["eta"])
         param.mul_(1 - group["lambd"] * rate)
         param.sub_(grad, alpha=rate)
@@ -519,7 +524,7 @@ class Rprop(Optimizer):
 
     def update(self, param, grad, state, group):
         if not state:
-            state.update(step=rt.zeros(()), prev=rt.zeros_like(param), step_size=rt.full_like(param.detach(), float(group["lr"])))
+            state.update(step=scalar(0.0), prev=rt.zeros_like(param), step_size=rt.full_like(param.detach(), float(group["lr"])))
         count(state, param)
         grad = -grad if group["maximize"] else grad
         same = grad * state["prev"]
@@ -551,7 +556,7 @@ class Adafactor(Optimizer):
 
     def update(self, param, grad, state, group):
         if not state:
-            state["step"] = rt.zeros(())
+            state["step"] = scalar(0.0)
             if grad.ndim > 1:
                 state["row_var"], state["col_var"] = grad.new_zeros(*grad.shape[:-1], 1), grad.new_zeros(*grad.shape[:-2], 1, grad.shape[-1])
             else:

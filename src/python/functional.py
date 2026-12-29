@@ -15,7 +15,7 @@ from rustorch._layers import hardtanh as usual_hardtanh
 from rustorch._layers import pad as constant_pad
 from rustorch._layers import reduced, several
 from rustorch._operations import tracked, update
-from rustorch._tensors import Tensor, full, tensor
+from rustorch._tensors import Tensor, full, in_single, tensor
 
 nn = rt.nn
 F = nn.functional
@@ -43,6 +43,7 @@ def same_padding(padding, kernel, dilation, stride):
     return tuple((total // 2, total - total // 2) for total in around)
 
 
+@in_single
 def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     """A convolution of images, whose channels also contain the depth of the filters."""
     input, single = batched(input, 3, "conv3d")
@@ -78,6 +79,7 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     return result.squeeze(0) if single else result
 
 
+@in_single
 def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
     input, single = batched(input, 3, "conv_transpose3d")
     stride, padding, extra, dilation = (
@@ -105,6 +107,7 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     return result.squeeze(0) if single else result
 
 
+@in_single
 def conv_tbc(input, weight, bias, pad=0):
     """A convolution of a sequence with the order time, batch, channels."""
     return F.conv1d(input.permute(1, 2, 0), weight.permute(2, 1, 0), bias, padding=pad).permute(2, 0, 1)
@@ -241,15 +244,16 @@ def avg_pool(dims):
             shape = (*x.shape[: len(outer) + axis], counts[axis], *x.shape[len(outer) + axis + 1 :])
             x = (native_avg_pool2d(lines, (kernel[axis], 1), (stride[axis], 1)) * kernel[axis]).reshape(shape)
         result = x / (shares.to(x.dtype) if divisor_override is None else divisor_override)
-        return result.round().long() if whole and divisor_override == 1 else result.trunc().long() if whole else result
+        return result if not whole else (result.round() if divisor_override == 1 else result.trunc()).to(input.dtype)
 
     pool.__name__ = f"avg_pool{dims}d"
-    return pool
+    return in_single(pool)
 
 
 avg_pool2d, avg_pool3d = avg_pool(2), avg_pool(3)
 
 
+@in_single
 def avg_pool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True):
     return avg_pool(1)(input, kernel_size, stride, padding, ceil_mode, count_include_pad)
 
@@ -262,7 +266,7 @@ def lp_pool(dims):
         return (pool_average(input**norm_type, kernel_size, stride, 0, ceil_mode) * count) ** (1.0 / norm_type)
 
     pool.__name__ = f"lp_pool{dims}d"
-    return pool
+    return in_single(pool)
 
 
 lp_pool1d, lp_pool2d, lp_pool3d = map(lp_pool, (1, 2, 3))
@@ -378,22 +382,38 @@ def resize_matrix(size, wanted, factor, kind, align_corners, antialias, dtype):
         weights = cubic(distances, -0.5) if kind == "bicubic" else (1 - distances.abs()).clamp(min=0)
         return (weights / weights.sum(1, True)).to(dtype)
     first = centers.floor()
-    near = first.unsqueeze(1) + rt.arange(-1, 3)
-    weights = cubic(centers.unsqueeze(1) - near, -0.75)
+    near = first.unsqueeze(1) + (rt.arange(-1, 3) if kind == "bicubic" else rt.arange(2))
+    distances = centers.unsqueeze(1) - near
+    weights = cubic(distances, -0.75) if kind == "bicubic" else 1 - distances.abs()
     # Outside of the image, the pixels of the border repeat.
     return rt.zeros(wanted, size, dtype="float64").scatter_add(1, near.long().clamp(0, size - 1), weights).to(dtype)
 
 
+def resize_bytes(image, weights):
+    """One direction of a uint8 image: PyTorch computes with weights that fit in int16, and rounds after each direction."""
+    bits, highest = 0, float(weights.max())
+    while bits < 22 and int(0.5 + highest * 2 ** (bits + 1)) < 2**15:
+        bits += 1
+    whole = (weights * 2**bits + weights.sign() * 0.5).trunc() / 2**bits
+    return (image @ whole.t() + 0.5).floor().clamp(0, 255)
+
+
+@in_single
 def resize(input, size=None, scale_factor=None, mode="nearest", align_corners=None, recompute_scale_factor=None, antialias=False):
+    small = input.dtype == "uint8"
+    if small and mode not in ("bilinear", "bicubic"):
+        if mode not in ("nearest", "nearest-exact"):
+            raise NotImplementedError(f"interpolate with mode='{mode}' is not implemented for uint8")
+        return resize(input.float(), size, scale_factor, mode, align_corners, recompute_scale_factor, antialias).byte()
     if mode == "area" and input.ndim == 5 and (size is None) != (scale_factor is None):
         factors = several("scale_factor", scale_factor, 3) if size is None else ()
         return adaptive_avg_pool3d(input, tuple(math.floor(old * more) for old, more in zip(input.shape[2:], factors)) if size is None else size)
-    if mode != "bicubic" and not antialias:
+    if mode != "bicubic" and not antialias and not small:
         return interpolate(input, size, scale_factor, mode, align_corners, recompute_scale_factor)
     if antialias and not (mode in ("bilinear", "bicubic") and input.ndim == 4):
         raise ValueError("Anti-alias option is restricted to bilinear and bicubic modes and requires a 4-D tensor as input")
     if input.ndim != 4:
-        raise NotImplementedError(f"Got {input.ndim}D input, but bicubic mode needs 4D input")
+        raise NotImplementedError(f"Got {input.ndim}D input, but {mode} mode needs 4D input")
     if (size is None) == (scale_factor is None):
         raise ValueError("only one of size or scale_factor should be defined")
     factors = (None, None) if scale_factor is None else several("scale_factor", scale_factor, 2)
@@ -402,8 +422,13 @@ def resize(input, size=None, scale_factor=None, mode="nearest", align_corners=No
         raise RuntimeError(f"Input and output sizes should be greater than 0, but got input {list(input.shape[2:])} output {list(sizes)}")
     factors = (None, None) if recompute_scale_factor else factors
     rows, columns = (
-        resize_matrix(old, new, factor, mode, bool(align_corners), antialias, input.dtype) for old, new, factor in zip(input.shape[2:], sizes, factors)
+        resize_matrix(old, new, factor, mode, bool(align_corners), antialias, "float64" if small else input.dtype) for old, new, factor in zip(input.shape[2:], sizes, factors)
     )
+    if small:
+        image = input.double()
+        image = image if sizes[1] == input.shape[3] else resize_bytes(image, columns)
+        image = image if sizes[0] == input.shape[2] else resize_bytes(image.transpose(2, 3), rows).transpose(2, 3)
+        return image.byte()
     return rows @ (input @ columns.t())
 
 
@@ -435,6 +460,7 @@ def reflected(places, low, high):
     return rt.where((distance.detach() / width).floor() % 2 == 0, rest + low, high - rest)
 
 
+@in_single
 def grid_sample(input, grid, mode="bilinear", padding_mode="zeros", align_corners=None):
     """The colors of the image at the places in `grid`, where -1 and 1 are its borders."""
     if mode not in ("bilinear", "nearest", "bicubic"):
@@ -456,7 +482,10 @@ def grid_sample(input, grid, mode="bilinear", padding_mode="zeros", align_corner
         """The place on the image with its borders."""
         if padding_mode == "reflection":
             place = reflected(place, 0.0, size - 1.0) if align_corners else reflected(place, -0.5, size - 0.5)
-        return place if padding_mode == "zeros" else place.clamp(0, size - 1)
+        if padding_mode == "zeros":
+            return place
+        # Unlike with `clamp`, places exactly on the border have the gradient 0.
+        return rt.where((place > 0) & (place < size - 1), place, place.detach().clamp(0, size - 1))
 
     # The last dimension of the grid begins with the width.
     choices = []
@@ -480,7 +509,7 @@ def grid_sample(input, grid, mode="bilinear", padding_mode="zeros", align_corner
             place = rt.where((place >= 0) & (place <= size - 1), place, 0.0).long()
             index, weight = index * size + place, weight * share
         colors = flat.gather(2, index.reshape(input.shape[0], 1, -1).expand(-1, input.shape[1], -1))
-        weight = valid.to(input.dtype) * weight
+        weight = rt.where(valid, weight, 0.0) if isinstance(weight, Tensor) else valid.to(input.dtype)
         total = total + colors * weight.reshape(input.shape[0], 1, -1)
     if mode == "nearest" and grid.requires_grad:
         total = total + grid.masked_fill(rt.ones_like(grid, dtype="bool"), 0).sum()  # The gradient of the grid is zero.
@@ -515,6 +544,7 @@ def instance_norm(input, running_mean=None, running_var=None, weight=None, bias=
     return group_norm(input, input.shape[1], weight, bias, eps)
 
 
+@in_single
 def local_response_norm(input, size, alpha=1e-4, beta=0.75, k=1.0):
     """Divides each number by the size of its neighbours in the channels."""
     if input.ndim < 3:
@@ -532,9 +562,10 @@ def rms_norm(input, normalized_shape, weight=None, eps=None):
         raise RuntimeError(f"Given normalized_shape={list(shape)}, expected input with shape [*, {', '.join(map(str, shape))}], but got input of size{list(input.shape)}")
     if weight is not None and tuple(weight.shape) != shape:
         raise RuntimeError(f"Expected weight to be of same shape as normalized_shape, but got weight of shape {list(weight.shape)}")
-    eps = rt.finfo(input.dtype).eps if eps is None else eps
-    result = input * (input.square().mean(tuple(range(-len(shape), 0)), True) + eps).rsqrt()
-    return result if weight is None else result * weight
+    x = input.float() if input.dtype in ("float16", "bfloat16") else input
+    eps = rt.finfo(x.dtype).eps if eps is None else eps
+    result = x * (x.square().mean(tuple(range(-len(shape), 0)), True) + eps).rsqrt()
+    return (result if weight is None else result * weight).to(input.dtype)
 
 
 # Random functions, not with the same numbers as in PyTorch
@@ -549,7 +580,7 @@ def alpha_dropout(input, p=0.5, training=False, inplace=False, shape=None):
     if p == 1:
         return input * 0
     dropped = -1.7580993408473766
-    kept = rt.rand(tuple(input.shape) if shape is None else shape, dtype=input.dtype) >= p
+    kept = rt.rand(tuple(input.shape) if shape is None else shape, dtype="float32") >= p
     scale = ((1 - p) * (1 + p * dropped * dropped)) ** -0.5
     return rt.where(kept, input, tensor(dropped, dtype=input.dtype)) * scale - scale * p * dropped
 
@@ -652,7 +683,11 @@ def bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mod
         kept = input != padding_idx % weight.shape[0]
         input, owners = input[kept], owners[kept]
         per_sample_weights = None if per_sample_weights is None else per_sample_weights[kept]
-    rows = embedding(input, weight, None, max_norm, norm_type, scale_grad_by_freq)
+    rows, dtype = embedding(input, weight, None, max_norm, norm_type, scale_grad_by_freq), weight.dtype
+    if dtype in ("float16", "bfloat16"):
+        # Only the results round.
+        rows, weight = rows.float(), weight.float()
+        per_sample_weights = None if per_sample_weights is None else per_sample_weights.float()
     rows = rows if per_sample_weights is None else rows * per_sample_weights.unsqueeze(-1)
     empty, sizes = rt.zeros(bags, weight.shape[1], dtype=weight.dtype), owners.bincount(minlength=bags)
     if mode == "max":
@@ -663,13 +698,14 @@ def bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mod
         places = rt.cat([input, rt.zeros(1, dtype="int64")])[first]
         if tracked(rows):
             found = found._with_gradient_of(empty.index_add(0, owners, rows * (order == first[owners])))
-        return found, all_owners, sizes, places
+        return found.to(dtype), all_owners, sizes, places
     total = empty.index_add(0, owners, rows)
     if mode == "sum":
-        return total, all_owners, sizes * 0, sizes * 0
-    return total / sizes.clamp(min=1).to(weight.dtype).unsqueeze(1), all_owners, sizes, sizes
+        return total.to(dtype), all_owners, sizes * 0, sizes * 0
+    return (total / sizes.clamp(min=1).to(weight.dtype).unsqueeze(1)).to(dtype), all_owners, sizes, sizes
 
 
+@in_single
 def bilinear(input1, input2, weight, bias=None):
     """One number for each pair of vectors and each matrix in `weight`."""
     if input1.shape[:-1] != input2.shape[:-1]:
@@ -685,6 +721,7 @@ def bilinear(input1, input2, weight, bias=None):
 # Losses
 
 
+@in_single
 def pdist(input, p=2.0):
     """The distances between all rows."""
     if input.ndim != 2:
@@ -695,6 +732,7 @@ def pdist(input, p=2.0):
     return (input[first] - input[second]).norm(p, -1) if input.shape[1] else rt.zeros(first.numel(), dtype=input.dtype)
 
 
+@in_single
 def poisson_nll_loss(input, target, log_input=True, full=False, size_average=None, eps=1e-8, reduce=None, reduction="mean"):
     losses = input.exp() - target * input if log_input else input - target * (input + eps).log()
     if full:
@@ -703,6 +741,7 @@ def poisson_nll_loss(input, target, log_input=True, full=False, size_average=Non
     return reduced(losses, reduction)
 
 
+@in_single
 def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"):
     if not isinstance(var, Tensor):
         if var < 0:
@@ -721,6 +760,7 @@ def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"
     return reduced(losses + 0.5 * math.log(2 * math.pi) if full else losses, reduction)
 
 
+@in_single
 def multi_margin_loss(input, target, p=1, margin=1.0, weight=None, size_average=None, reduce=None, reduction="mean"):
     if p not in (1, 2):
         raise ValueError("only p == 1 and p == 2 supported")
@@ -733,6 +773,7 @@ def multi_margin_loss(input, target, p=1, margin=1.0, weight=None, size_average=
     return reduced(losses.reshape(()) if input.ndim < 2 else losses, reduction)
 
 
+@in_single
 def multilabel_margin_loss(input, target, size_average=None, reduce=None, reduction="mean"):
     """`target` has the classes of each row, up to the first -1."""
     if input.shape != target.shape:
@@ -746,6 +787,7 @@ def multilabel_margin_loss(input, target, size_average=None, reduce=None, reduct
     return reduced(losses.reshape(()) if input.ndim < 2 else losses, reduction)
 
 
+@in_single
 def multilabel_soft_margin_loss(input, target, weight=None, size_average=None, reduce=None, reduction="mean"):
     losses = -(target * F.logsigmoid(input) + (1 - target) * F.logsigmoid(-input))
     losses = losses if weight is None else losses * weight
@@ -768,6 +810,7 @@ def add_logs(first, second):
     return first._special_with(second, "logaddexp")
 
 
+@in_single
 def ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0, reduction="mean", zero_infinity=False):
     """The probability of a text whose letters may appear at any time, repeated or with blanks between them."""
     single = log_probs.ndim == 2

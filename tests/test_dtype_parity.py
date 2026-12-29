@@ -91,7 +91,7 @@ def test_to_same_dtype_returns_a_copy():
     assert tensor.to("float32")._values == tensor._values
 
 
-@pytest.mark.parametrize("dtype", ["float16", "torch.float32", "int32", ""])
+@pytest.mark.parametrize("dtype", ["complex64", "torch.float32", "int4", ""])
 def test_unknown_dtype_is_rejected(dtype):
     with pytest.raises(ValueError, match="Unsupported dtype"):
         rustorch.Tensor.zeros([1], dtype=dtype)

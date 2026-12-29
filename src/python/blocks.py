@@ -7,7 +7,7 @@ import rustorch._native as rt
 from rustorch._layers import REQUIRED, BatchNorm, Conv2d, Module, layer, on_cpu, reduced, set_optional, several
 from rustorch._layers import pad as constant_pad
 from rustorch._operations import along, update
-from rustorch._tensors import Tensor, full
+from rustorch._tensors import Tensor, full, in_single
 
 nn = rt.nn
 F = nn.functional
@@ -16,20 +16,24 @@ F = nn.functional
 # Activations
 
 
+@in_single
 def selu(input, inplace=False):
     return 1.0507009873554804934193349852946 * F.elu(input, 1.6732632423543772848170429916717)
 
 
+@in_single
 def celu(input, alpha=1.0, inplace=False):
     return rt.where(input > 0, input, alpha * ((input.clamp(max=0) / alpha).exp() - 1))
 
 
+@in_single
 def logsigmoid(input):
     # The exponentials stay finite, and both sides have the derivative of 0 at 0.
     negative = input < 0
     return rt.where(negative, input, 0.0) - rt.where(negative, input, -input).exp().log1p()
 
 
+@in_single
 def mish(input, inplace=False):
     return input * F.softplus(input).tanh()
 
@@ -41,6 +45,7 @@ def glu(input, dim=-1):
     return first * second.sigmoid()
 
 
+@in_single
 def softsign(input):
     return input / (1 + input.abs())
 
@@ -49,14 +54,17 @@ def softmin(input, dim=None, _stacklevel=3, dtype=None):
     return F.softmax(-input, dim, dtype=dtype)
 
 
+@in_single
 def tanhshrink(input):
     return input - input.tanh()
 
 
+@in_single
 def hardshrink(input, lambd=0.5):
     return input.masked_fill(input.abs() <= lambd, 0)
 
 
+@in_single
 def softshrink(input, lambd=0.5):
     return rt.where(input > lambd, input - lambd, rt.where(input < -lambd, input + lambd, input * 0))
 
@@ -66,6 +74,8 @@ def threshold(input, threshold, value, inplace=False):
 
 
 def prelu(input, weight):
+    if input.dtype != weight.dtype:
+        raise RuntimeError(f"prelu: Type promoting not supported. Got {input.dtype} and {weight.dtype}")
     if weight.numel() != 1:
         weight = weight.reshape(-1, *(1,) * (input.ndim - 2))
     return rt.where(input > 0, input, input * weight)
@@ -76,7 +86,7 @@ class PReLU(Module):
         super().__init__()
         on_cpu(device)
         self.num_parameters, self.init = num_parameters, init
-        self.weight = nn.Parameter(full((num_parameters,), init, dtype=dtype or "float32"))
+        self.weight = nn.Parameter(full((num_parameters,), init, dtype=dtype or rt.get_default_dtype()))
 
     def forward(self, input):
         return F.prelu(input, self.weight)
@@ -172,11 +182,13 @@ class Conv1d(Conv2d):
         return conv1d(input, self.weight, self.bias, self.stride, padding, self.dilation, self.groups)
 
 
+@in_single
 def conv_transpose2d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
     """Every pixel adds a copy of the filters to the result."""
     return rt._conv_transpose2d(input, weight, bias, stride, padding, output_padding, groups, dilation)
 
 
+@in_single
 def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
     sizes = ((first, one(value)) for first, value in ((1, stride), (0, padding), (0, output_padding)))
     stride, padding, output_padding = sizes
@@ -203,8 +215,8 @@ class ConvTranspose2d(Module):
             setattr(self, name, several(name, value, self.dims))
         self.in_channels, self.out_channels, self.groups, self.padding_mode = in_channels, out_channels, groups, padding_mode
         shape = [in_channels, out_channels // groups, *self.kernel_size]
-        self.weight = nn.Parameter(rt._random_parameters(shape, False, dtype or "float32")[0])
-        set_optional(self, "bias", self.new_bias(dtype or "float32") if bias else None)
+        self.weight = nn.Parameter(rt._random_parameters(shape, False, dtype or rt.get_default_dtype())[0])
+        set_optional(self, "bias", self.new_bias(dtype or rt.get_default_dtype()) if bias else None)
 
     def new_bias(self, dtype):
         bound = 1 / math.sqrt(math.prod(self.weight.shape[1:]))
@@ -412,8 +424,8 @@ class GroupNorm(Module):
         if num_channels % num_groups:
             raise ValueError(f"num_channels ({num_channels}) must be divisible by num_groups ({num_groups})")
         self.num_groups, self.num_channels, self.eps, self.affine = num_groups, num_channels, eps, affine
-        set_optional(self, "weight", rt.ones(num_channels, dtype=dtype or "float32") if affine else None)
-        set_optional(self, "bias", rt.zeros(num_channels, dtype=dtype or "float32") if affine else None)
+        set_optional(self, "weight", rt.ones(num_channels, dtype=dtype or rt.get_default_dtype()) if affine else None)
+        set_optional(self, "bias", rt.zeros(num_channels, dtype=dtype or rt.get_default_dtype()) if affine else None)
 
     def reset_parameters(self):
         if self.affine:
@@ -456,6 +468,7 @@ class BatchNorm3d(BatchNorm):
 # Losses and distances
 
 
+@in_single
 def kl_div(input, target, size_average=None, reduce=None, reduction="mean", log_target=False):
     if log_target:
         losses = target.exp() * (target - input)
@@ -466,15 +479,18 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean", log_
     return reduced(losses, reduction)
 
 
+@in_single
 def cosine_similarity(x1, x2, dim=1, eps=1e-8):
     lengths = [x.square().sum(dim).clamp(min=eps * eps).sqrt() for x in (x1, x2)]
     return (x1 * x2).sum(dim) / (lengths[0] * lengths[1])
 
 
+@in_single
 def pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
     return (x1 - x2 + eps).norm(p, -1, keepdim)
 
 
+@in_single
 def triplet_margin_loss(anchor, positive, negative, margin=1.0, p=2, eps=1e-6, swap=False, size_average=None, reduce=None, reduction="mean"):
     near, far = pairwise_distance(anchor, positive, p, eps), pairwise_distance(anchor, negative, p, eps)
     if swap:
@@ -482,15 +498,18 @@ def triplet_margin_loss(anchor, positive, negative, margin=1.0, p=2, eps=1e-6, s
     return reduced((margin + near - far).clamp(min=0), reduction)
 
 
+@in_single
 def margin_ranking_loss(input1, input2, target, margin=0, size_average=None, reduce=None, reduction="mean"):
     return reduced((-target * (input1 - input2) + float(margin)).clamp(min=0), reduction)
 
 
+@in_single
 def cosine_embedding_loss(input1, input2, target, margin=0, size_average=None, reduce=None, reduction="mean"):
     likeness = cosine_similarity(input1, input2, -1, 1e-6)
     return reduced(rt.where(target == 1, 1 - likeness, (likeness - margin).clamp(min=0)).masked_fill((target != 1) & (target != -1), 0), reduction)
 
 
+@in_single
 def hinge_embedding_loss(input, target, margin=1.0, size_average=None, reduce=None, reduction="mean"):
     # PyTorch adds both parts where the target is neither 1 nor -1.
     far, near = (margin - input).clamp(min=0).masked_fill(target == 1, 0), input.masked_fill(target == -1, 0)
@@ -498,7 +517,7 @@ def hinge_embedding_loss(input, target, margin=1.0, size_average=None, reduce=No
 
 
 def soft_margin_loss(input, target, size_average=None, reduce=None, reduction="mean"):
-    return reduced((1 + (-target * input).exp()).log(), reduction)
+    return reduced((-target * input).exp().log1p(), reduction)
 
 
 def drop_channels(unbatched):

@@ -7,7 +7,7 @@ import os
 from collections import namedtuple
 
 import rustorch._native as rt
-from rustorch._tensors import Tensor, drawn, full, is_grad_enabled, set_grad_enabled, tensor
+from rustorch._tensors import DTYPES, Tensor, as_dtype, drawn, floating, full, in_single, is_grad_enabled, set_grad_enabled, tensor
 
 METHODS = {}
 FUNCTIONS = {}
@@ -129,6 +129,7 @@ def pow(input, exponent):
 
 
 @only_method
+@in_single
 def round(self, *, decimals=0):
     if decimals == 0:
         return native_round(self)
@@ -137,6 +138,8 @@ def round(self, *, decimals=0):
 
 @both
 def trunc(input):
+    if not input.is_floating_point() and input.dtype != "bool":
+        return input.clone()
     return rt.where(input < 0, input.ceil(), input.floor())
 
 
@@ -173,17 +176,30 @@ def exp2(input):
 
 
 @both
+@in_single
 def lerp(input, end, weight):
     return input + weight * (end - input)
 
 
+def in_one_dtype(*tensors):
+    """In the dtype of the result, so that nothing rounds before. Tensors without dimensions follow other rules."""
+    if len({value.dtype for value in tensors}) == 1 or not all(value.ndim for value in tensors):
+        return tensors
+    dtype = functools.reduce(rt.promote_types, (value.dtype for value in tensors))
+    return [value.to(dtype) for value in tensors]
+
+
 @both
+@in_single
 def addcmul(input, tensor1, tensor2, *, value=1):
+    input, tensor1, tensor2 = in_one_dtype(input, tensor1, tensor2)
     return input + value * tensor1 * tensor2
 
 
 @both
+@in_single
 def addcdiv(input, tensor1, tensor2, *, value=1):
+    input, tensor1, tensor2 = in_one_dtype(input, tensor1, tensor2)
     return input + value * tensor1 / tensor2
 
 
@@ -281,6 +297,9 @@ def contract(left, a, right, b, needed):
             a, left = a.sum(tuple(extra)), [label for place, label in enumerate(left) if place not in extra]
         elif extra:
             b, right = b.sum(tuple(extra)), [label for place, label in enumerate(right) if place not in extra]
+    if a.dtype != b.dtype:
+        dtype = rt.promote_types(a.dtype, b.dtype)  # Sums of small integers are int64.
+        a, b = a.to(dtype), b.to(dtype)
     batch = [label for label in left if label in right and label in needed]
     summed = [label for label in left if label in right and label not in needed]
     rows = [label for label in left if label not in right]
@@ -293,7 +312,8 @@ def contract(left, a, right, b, needed):
     if tuple(a.shape[before:]) != tuple(b.shape[count:middle]):
         raise RuntimeError(f"einsum(): the operands do not broadcast: {tuple(a.shape)} and {tuple(b.shape)}")
     inner = math.prod(a.shape[before:])
-    product = a.reshape(*a.shape[:count], math.prod(row_sizes), inner) @ b.reshape(*b.shape[:count], inner, math.prod(column_sizes))
+    a, b = a.reshape(*a.shape[:count], math.prod(row_sizes), inner), b.reshape(*b.shape[:count], inner, math.prod(column_sizes))
+    product = a @ b if summed else a * b  # Matrix products do not exist for bool.
     return batch + rows + columns, product.reshape((*product.shape[:count], *row_sizes, *column_sizes))
 
 
@@ -432,11 +452,13 @@ def roll(input, shifts, dims=None):
 @both
 def repeat_interleave(input, repeats=None, dim=None, *, output_size=None):
     if repeats is None:  # Then `input` has the repeats of 0, 1, 2 ...
-        return repeat_interleave(rt.arange(input.shape[0]), input, 0, output_size=output_size)
+        return repeat_interleave(rt.arange(input.shape[0]), input, 0, output_size=output_size).to(input.dtype)
     if dim is None or not input.ndim:
         position(dim or 0, 0)
         input, dim = input.reshape(-1), 0
     size = input.shape[dim]
+    if isinstance(repeats, Tensor) and repeats.dtype not in ("int32", "int64"):
+        raise RuntimeError(f"repeats has to be Long or Int tensor, but got {repeats.dtype}")
     counts = repeats.detach().reshape(-1) if isinstance(repeats, Tensor) else tensor([repeats] if isinstance(repeats, int) else list(repeats), dtype="int64")
     counts = counts.expand(size) if counts.numel() == 1 else counts
     if counts.numel() != size:
@@ -595,6 +617,8 @@ FUNCTIONS["triu_indices"] = triangle(lambda ones, offset: rt.triu(ones, offset))
 
 @both
 def index_select(input, dim, index):
+    if index.dtype not in ("int32", "int64"):
+        raise RuntimeError("index_select(): Expected dtype int32 or int64 for index")
     if index.ndim > 1:
         raise IndexError("index_select(): Index is supposed to be a vector")
     if not input.ndim:
@@ -638,6 +662,8 @@ def count_nonzero(input, dim=None):
 
 @both
 def take_along_dim(input, indices, dim=None):
+    if indices.dtype != "int64":
+        raise RuntimeError(f"torch.take_along_dim(): dtype of indices should be Long but got {indices.dtype}")
     if dim is None:
         return input.reshape(-1).gather(0, indices.reshape(-1))
     dim = position(dim, input.ndim)
@@ -648,6 +674,8 @@ def take_along_dim(input, indices, dim=None):
 
 @both
 def take(input, index):
+    if index.dtype != "int64":
+        raise RuntimeError(f"take(): Expected a long tensor for index, but got {index.dtype}")
     return input.reshape(-1)[index]
 
 
@@ -661,8 +689,8 @@ def grid(index, dim):
 @only_method
 def scatter_(self, dim, index, src=None, *, value=None, reduce=None):
     src = value if src is None else src
-    if index.dtype != "int64":
-        raise RuntimeError("scatter(): Expected dtype int64 for index")
+    if index.dtype not in ("int32", "int64") and index.numel():
+        raise RuntimeError("scatter(): Expected dtype int32/int64 for index")
     if isinstance(src, Tensor) and src.dtype != self.dtype:
         raise RuntimeError("scatter(): Expected self.dtype to be equal to src.dtype")
     dim = position(dim, self.ndim)
@@ -765,7 +793,7 @@ def cumulative(input, dim, join, start, dtype):
 @both
 def cumsum(input, dim, *, dtype=None):
     input = input.to(dtype) if dtype else input if input.is_floating_point() else input.to("int64")
-    return input._cumsum(dim)
+    return input._cumsum(dim).to(input.dtype)
 
 
 @both
@@ -774,8 +802,9 @@ def cumprod(input, dim, *, dtype=None):
 
 
 @both
+@in_single
 def logsumexp(input, dim, keepdim=False):
-    input = input if input.is_floating_point() else input.float()
+    input = floating(input)
     if not input.numel():
         return input.exp().sum(dim, keepdim).log()
     highest = input.detach().amax(dim, True)
@@ -913,6 +942,7 @@ def ranked(name, input, q, dim, keepdim, interpolation):
 
 
 @both
+@in_single
 def quantile(input, q, dim=None, keepdim=False, *, interpolation="linear"):
     return ranked("quantile", input, q, dim, keepdim, interpolation)
 
@@ -960,7 +990,7 @@ def unique(input, sorted=True, return_inverse=False, return_counts=False, dim=No
 
 @both
 def bincount(input, weights=None, minlength=0):
-    if input.ndim != 1 or input.dtype != "int64" or input.numel() and int(input.min()) < 0:
+    if input.ndim != 1 or input.dtype == "bool" or input.is_floating_point() or input.numel() and int(input.min()) < 0:
         raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
     if minlength < 0:
         raise RuntimeError("minlength should be >= 0")
@@ -971,10 +1001,11 @@ def bincount(input, weights=None, minlength=0):
         weights = rt.ones(input.shape[0], dtype="int64")
     elif weights.dtype != "float32":
         weights = weights.detach().to("float64")
-    return rt.zeros(size, dtype=weights.dtype)._accumulate(input, weights.detach(), "sum")
+    return rt.zeros(size, dtype=weights.dtype)._accumulate(input.long(), weights.detach(), "sum")
 
 
 @only_function
+@in_single
 def cdist(x1, x2, p=2.0, compute_mode=None):
     if p < 0:
         raise RuntimeError("cdist only supports non-negative p values")
@@ -1028,7 +1059,7 @@ def normal(mean=0.0, std=1.0, size=None, *, generator=None, dtype=None, layout=N
         shape = size
     if bool(std < 0) if not isinstance(std, Tensor) else std.numel() and bool((std < 0).any()):
         raise RuntimeError(f"normal expects std >= 0.0, but found std {std}")
-    noise = rt.randn(tuple(shape), dtype=dtype or "float32", device=device, generator=generator)
+    noise = rt.randn(tuple(shape), dtype=dtype or rt.get_default_dtype(), device=device, generator=generator)
     result = noise * plain(std) + plain(mean)
     return result.requires_grad_() if requires_grad else result
 
@@ -1040,9 +1071,11 @@ def bernoulli(input, p=None, *, generator=None):
         input = p.detach().expand(tuple(input.shape)).to(input.dtype if input.is_floating_point() else p.dtype)
         p = None
     dtype = input.dtype
-    chance = input.detach() if p is None else full(tuple(input.shape), float(p), dtype=dtype if input.is_floating_point() else "float32")
+    chance = input.detach() if p is None else full(tuple(input.shape), float(p), dtype=dtype if input.is_floating_point() else rt.get_default_dtype())
     if not bool(((chance >= 0) & (chance <= 1)).all()):
         raise RuntimeError("Expected p_in >= 0 && p_in <= 1 to be true")
+    # Random numbers of 16 bits are too coarse for small probabilities.
+    chance = chance.float() if chance.dtype in ("float16", "bfloat16") else chance
     return (rt.rand(tuple(input.shape), dtype=chance.dtype, generator=generator) < chance).to(dtype)
 
 
@@ -1050,10 +1083,12 @@ def bernoulli(input, p=None, *, generator=None):
 def logspace(start, end, steps, base=10.0, *, dtype=None, device=None, requires_grad=False):
     if steps < 0:
         raise RuntimeError("number of steps must be non-negative")
-    if dtype == "int64":
+    dtype = as_dtype(dtype) or rt.get_default_dtype()
+    whole = not DTYPES[dtype].is_floating_point
+    if whole:
         start, end = int(start), int(end)
     powers = [base**value for value in rt.linspace(start, end, steps, dtype="float64").tolist()]
-    return tensor([int(power) for power in powers] if dtype == "int64" else powers, dtype=dtype or "float32", device=device, requires_grad=requires_grad)
+    return tensor([int(power) for power in powers] if whole else powers, dtype=dtype, device=device, requires_grad=requires_grad)
 
 
 # In place
@@ -1139,24 +1174,32 @@ Limits = namedtuple("finfo", ("bits", "eps", "max", "min", "tiny", "smallest_nor
 Range = namedtuple("iinfo", ("bits", "max", "min", "dtype"))
 
 
+# The bits of the fraction, the largest exponent and the number of digits.
+FLOATS = {"float16": (10, 15, 3), "bfloat16": (7, 127, 2), "float32": (23, 127, 6), "float64": (52, 1023, 15)}
+
+
 @only_function
 def finfo(type=None):
     """The limits of a float dtype."""
     name = str(type or rt.get_default_dtype())
-    if name == "float32":
-        largest, tiny = (2 - 2**-23) * 2.0**127, 2.0**-126
-        return Limits(32, 2.0**-23, largest, -largest, tiny, tiny, 1e-6, name)
-    if name == "float64":
-        largest, tiny = (2 - 2**-52) * 2.0**1023, 2.0**-1022
-        return Limits(64, 2.0**-52, largest, -largest, tiny, tiny, 1e-15, name)
-    raise TypeError(f"torch.finfo() requires a floating point input type. Use torch.iinfo to handle '{name}'")
+    if name not in FLOATS:
+        raise TypeError(f"torch.finfo() requires a floating point input type. Use torch.iinfo to handle '{name}'")
+    fraction, exponent, digits = FLOATS[name]
+    largest, tiny = (2 - 2.0**-fraction) * 2.0**exponent, 2.0 ** (1 - exponent)
+    return Limits(DTYPES[name].itemsize * 8, 2.0**-fraction, largest, -largest, tiny, tiny, 10.0**-digits, name)
 
 
 @only_function
 def iinfo(type):
-    if type != "int64":
+    """The limits of a dtype for whole numbers."""
+    if type == "bool":
+        raise TypeError("torch.bool is not supported by torch.iinfo")
+    if type not in DTYPES or DTYPES[type].is_floating_point:
         raise TypeError(f"torch.iinfo() requires an integer input type. Use torch.finfo to handle '{type}'")
-    return Range(64, 2**63 - 1, -(2**63), "int64")
+    dtype = DTYPES[type]
+    bits = dtype.itemsize * 8
+    values = bits - dtype.is_signed
+    return Range(bits, 2**values - 1, -(2**values) if dtype.is_signed else 0, str(dtype))
 
 
 @only_function
@@ -1164,7 +1207,11 @@ def is_tensor(obj):
     return isinstance(obj, Tensor)
 
 
-TYPES = {"float32": "FloatTensor", "float64": "DoubleTensor", "int64": "LongTensor", "bool": "BoolTensor"}
+TYPES = {
+    "bool": "BoolTensor", "uint8": "ByteTensor", "int8": "CharTensor", "int16": "ShortTensor", "int32": "IntTensor", "int64": "LongTensor",
+    "uint16": "UInt16Tensor", "uint32": "UInt32Tensor", "uint64": "UInt64Tensor", "float16": "HalfTensor", "bfloat16": "BFloat16Tensor",
+    "float32": "FloatTensor", "float64": "DoubleTensor",
+}
 
 
 @only_method
@@ -1189,13 +1236,6 @@ def retain_grad(self):
         raise RuntimeError("can't retain_grad on Tensor that has requires_grad=False")
     if not self.is_leaf:
         raise NotImplementedError("retain_grad on the result of an operation is not supported. Use rustorch.autograd.grad(loss, x) instead")
-
-
-def no_dtype(name, others):
-    def convert(self, *args, **options):
-        raise NotImplementedError(f"Rustorch has no {name} tensors, only bool, int64, float32 and float64. Use {others}")
-
-    return convert
 
 
 def grad(outputs, inputs, grad_outputs=None, retain_graph=None, create_graph=False, allow_unused=None, is_grads_batched=False, materialize_grads=False):
@@ -1252,9 +1292,7 @@ def install():
     extra = {
         "__floordiv__": floor_divide, "__rfloordiv__": lambda self, other: divide("floor_divide", other, self), "__mod__": remainder,
         "__rmod__": lambda self, other: remainder(other, self), "__abs__": Tensor.abs, "ndimension": lambda self: self.ndim,
-        "int": lambda self, memory_format=None: self.to("int64"), "half": no_dtype("float16", "float()"),
-        "bfloat16": no_dtype("bfloat16", "float()"), "byte": no_dtype("uint8", "long()"), "short": no_dtype("int16", "long()"),
-        "char": no_dtype("int8", "long()"), "new_full": lambda self, size, value, **options: full(size, value, **{"dtype": self.dtype, **options}),
+        "new_full": lambda self, size, value, **options: full(size, value, **{"dtype": self.dtype, **options}),
         "new_empty": lambda self, *size, **options: self.new_zeros(*size, **options), "is_nonzero": lambda self: bool(self),
         "element_size": lambda self: self.dtype.itemsize, "itemsize": property(lambda self: self.dtype.itemsize),
         "nbytes": property(lambda self: self.dtype.itemsize * self.numel()), "mT": property(lambda self: self.transpose(-2, -1)),

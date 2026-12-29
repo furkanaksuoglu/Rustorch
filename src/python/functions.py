@@ -9,11 +9,11 @@ from collections import namedtuple
 
 import rustorch._native as rt
 from rustorch._operations import (
-    FUNCTIONS, METHODS, along, at_least, both, broadcast_shapes, cumulative, diag, flip, floor_divide, groups, listed, middle, movedim,
+    FLOATS, FUNCTIONS, METHODS, TYPES, along, at_least, both, broadcast_shapes, cumulative, diag, flip, floor_divide, groups, iinfo, listed, middle, movedim,
     nonzero, only_function, only_method, position, ranked, rows_along, tracked, written,
 )
-from rustorch._tensors import FUNCTIONS as PLAIN_FUNCTIONS
-from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, full, submodule, tensor
+from rustorch._tensors import FUNCTIONS as PLAIN_FUNCTIONS, check_range
+from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, floating, full, in_single, submodule, tensor
 
 # Functions with a formula for their derivative
 
@@ -137,7 +137,7 @@ def polygamma(n, input):
         x = input.detach()
         result = x._special("trigamma" if n else "digamma")
         return with_slopes(result, (input, lambda: polygamma(n + 1, x)))
-    x = input.detach().to(input.dtype if input.is_floating_point() else "float32")
+    x = input.detach().to(input.dtype if input.is_floating_point() else rt.get_default_dtype())
     result = tensor(n + 1.0, dtype=x.dtype)._special_with(x, "zeta") * ((1 if n % 2 else -1) * math.factorial(n))
     return with_slopes(result, (input, lambda: polygamma(n + 1, x)))
 
@@ -146,18 +146,20 @@ FUNCTIONS["polygamma"], METHODS["polygamma"] = polygamma, lambda self, n: polyga
 
 
 @both
+@in_single
 def mvlgamma(input, p):
     """The logarithm of the gamma function of several dimensions."""
     if p < 1:
         raise RuntimeError("p has to be greater than or equal to 1")
-    input = input if input.is_floating_point() else input.float()
+    input = floating(input)
     steps = rt.arange(p, dtype=input.dtype) * -0.5
     return (input.unsqueeze(-1) + steps).lgamma().sum(-1) + p * (p - 1) / 4 * math.log(math.pi)
 
 
 @both
+@in_single
 def logit(input, eps=None):
-    x = input.detach() if input.is_floating_point() else input.float()
+    x = floating(input.detach())
     inside = (x >= (0 if eps is None else eps)) & (x <= (1 if eps is None else 1 - eps))
     x = x if eps is None else x.clamp(eps, 1 - eps)
     result = (x / (1 - x)).log()
@@ -197,7 +199,8 @@ def heaviside(input, values):
 
 @both
 def ldexp(input, other):
-    return input * 2.0**other
+    result = input * 2.0**other
+    return result.to(input.dtype) if input.dtype in ("float16", "bfloat16") else result
 
 
 Frexp = namedtuple("frexp", ("mantissa", "exponent"))
@@ -205,7 +208,7 @@ Frexp = namedtuple("frexp", ("mantissa", "exponent"))
 
 @both
 def frexp(input):
-    """`input` as `mantissa * 2 ** exponent`, with a mantissa from 0.5 to 1. The exponents are int64, not int32."""
+    """`input` as `mantissa * 2 ** exponent`, with a mantissa from 0.5 to 1. The exponents are int32."""
     if not input.is_floating_point():
         raise RuntimeError("torch.frexp() only supports floating-point dtypes")
     x = input.detach()
@@ -220,13 +223,13 @@ def frexp(input):
     # The logarithm can be rounded over a power of 2.
     size = scaled(exponent).detach().abs()
     exponent = (exponent + (size >= 1).long() - (size < 0.5).long()).masked_fill(special, 0)
-    return Frexp(scaled(exponent), exponent)
+    return Frexp(scaled(exponent), exponent.int())
 
 
 @both
 def signbit(input):
     if not input.is_floating_point():
-        return input < 0 if input.dtype != "bool" else rt.zeros_like(input)
+        return input < 0 if input.dtype.is_signed else rt.zeros_like(input, dtype="bool")
     return rt.ones_like(input)._special_with(input.detach(), "copysign") < 0
 
 
@@ -277,7 +280,7 @@ def deg2rad(input):
 @both
 def angle(input):
     """pi for negative numbers and 0 for others."""
-    x = input.detach() if input.is_floating_point() else input.float()
+    x = floating(input.detach())
     result = rt.where(x < 0, tensor(math.pi, dtype=x.dtype), x * 0).masked_fill(x > 0, 0)
     return with_slopes(result, (input, lambda: rt.zeros_like(x)))
 
@@ -336,7 +339,7 @@ def dist(input, other, p=2):
 
 @both
 def is_signed(input):
-    return input.dtype != "bool"
+    return input.dtype.is_signed
 
 
 @both
@@ -361,15 +364,17 @@ def result_type(tensor1, tensor2):
 
 @only_function
 def promote_types(type1, type2):
-    return (rt.zeros(0, dtype=type1) * rt.zeros(0, dtype=type2)).dtype
+    return DTYPES[rt._promote_types(as_dtype(type1), as_dtype(type2))]
 
 
-KINDS = {"bool": 0, "int64": 1, "float32": 2, "float64": 2}
+def kind(dtype):
+    dtype = DTYPES[as_dtype(dtype)]
+    return 0 if dtype == "bool" else 2 if dtype.is_floating_point else 1
 
 
 @only_function
 def can_cast(from_, to):
-    return KINDS[as_dtype(from_)] <= KINDS[as_dtype(to)]
+    return kind(from_) <= kind(to)
 
 
 # Shapes
@@ -555,7 +560,7 @@ def unravel_index(indices, shape):
         raise TypeError(f"expected 'indices' to be integer dtype, but got {indices.dtype!r}")
     if any(size < 0 for size in shape):
         raise ValueError(f"'shape' cannot have negative values, but got {shape}")
-    parts = []
+    parts, indices = [], indices.long()
     for size in reversed(shape):
         parts.insert(0, indices._divide(size, "remainder", False))
         indices = indices._divide(size, "floor_divide", False)
@@ -605,26 +610,31 @@ def blended(input, product, beta, alpha):
 
 
 @both
+@in_single
 def addmm(input, mat1, mat2, *, beta=1, alpha=1):
     return blended(input, mat1 @ mat2, beta, alpha)
 
 
 @both
+@in_single
 def baddbmm(input, batch1, batch2, *, beta=1, alpha=1):
     return blended(input, batch1 @ batch2, beta, alpha)
 
 
 @both
+@in_single
 def addbmm(input, batch1, batch2, *, beta=1, alpha=1):
-    return blended(input, (batch1 @ batch2).sum(0), beta, alpha)
+    return blended(input, (batch1 @ batch2).sum(0, dtype=batch1.dtype), beta, alpha)
 
 
 @both
+@in_single
 def addmv(input, mat, vec, *, beta=1, alpha=1):
     return blended(input, mat @ vec, beta, alpha)
 
 
 @both
+@in_single
 def addr(input, vec1, vec2, *, beta=1, alpha=1):
     product = vec1.unsqueeze(1) * vec2
     if input.dtype == "bool" and product.dtype == "bool":
@@ -657,9 +667,9 @@ def tensordot(a, b, dims=2):
         if a.shape[x] != b.shape[y] and 1 not in (a.shape[x], b.shape[y]):
             raise RuntimeError(f"contracted dimensions need to match, but first has size {a.shape[x]} in dim {x} and second has size {b.shape[y]} in dim {y}")
         if a.shape[x] == 1 != b.shape[y]:
-            b = b.sum(y, True)
+            b = b.sum(y, True, dtype=b.dtype)
         elif b.shape[y] == 1 != a.shape[x]:
-            a = a.sum(x, True)
+            a = a.sum(x, True, dtype=a.dtype)
     rows = [dim for dim in range(a.ndim) if dim not in left]
     columns = [dim for dim in range(b.ndim) if dim not in right]
     inner = math.prod(a.shape[dim] for dim in left)
@@ -731,6 +741,7 @@ def matrix_power(input, n):
 
 
 @both
+@in_single
 def renorm(input, p, dim, maxnorm):
     """Shortens the parts along `dim` whose norm is above `maxnorm`."""
     if p <= 0 or maxnorm < 0:
@@ -772,11 +783,13 @@ def without_nan(input):
 
 
 @both
+@in_single
 def nansum(input, dim=None, keepdim=False, *, dtype=None):
     return without_nan(input).sum(dim, keepdim, **({"dtype": dtype} if dtype else {}))
 
 
 @both
+@in_single
 def nanmean(input, dim=None, keepdim=False, *, dtype=None):
     if not input.is_floating_point():
         raise RuntimeError(f"nanmean(): expected input to have floating point or complex dtype but got {input.dtype}")
@@ -789,6 +802,7 @@ def nanmedian(input, dim=None, keepdim=False):
 
 
 @both
+@in_single
 def nanquantile(input, q, dim=None, keepdim=False, *, interpolation="linear"):
     return ranked("nanquantile", input, q, dim, keepdim, interpolation)
 
@@ -810,6 +824,7 @@ cumulative_extremum("cummin")
 
 
 @both
+@in_single
 def logcumsumexp(input, dim):
     if not input.is_floating_point():
         raise RuntimeError("logcumsumexp only supports floating point numbers")
@@ -850,6 +865,7 @@ def areas(y, x, dx, dim):
 
 
 @only_function
+@in_single
 def trapezoid(y, x=None, *, dx=None, dim=-1):
     if not y.shape[dim]:
         return y.sum(dim)
@@ -857,6 +873,7 @@ def trapezoid(y, x=None, *, dx=None, dim=-1):
 
 
 @only_function
+@in_single
 def cumulative_trapezoid(y, x=None, *, dx=None, dim=-1):
     return areas(y, x, dx, dim).cumsum(dim) / 2.0
 
@@ -875,7 +892,7 @@ def gradient(input, *, spacing=1, dim=None, edge_order=1):
         raise RuntimeError(f"torch.gradient expected spacing to be unspecified, a scalar, or a list of length equal to {len(dims)}, but got {len(steps)}")
     if any(input.shape[place] < edge_order + 1 for place in dims):
         raise RuntimeError("torch.gradient expected each dimension size to be at least edge_order+1")
-    input = input if input.is_floating_point() else input.float()
+    input = floating(input)
     return tuple(slopes(input, place, step, edge_order) for place, step in zip(dims, steps))
 
 
@@ -885,7 +902,7 @@ def slopes(input, dim, step, edge_order):
     if isinstance(step, Tensor):
         apart = diff(step).reshape((-1,) + (1,) * (input.ndim - dim - 1))
     else:
-        apart = full((size - 1,) + (1,) * (input.ndim - dim - 1), step, dtype=input.dtype if input.dtype == "float64" else "float32")
+        apart = full((size - 1,) + (1,) * (input.ndim - dim - 1), step, dtype=input.dtype)
     at = lambda start, end=None: cut(input, dim, start, end)  # noqa: E731
     before, after = apart[:-1], apart[1:]
     total = before + after
@@ -904,6 +921,7 @@ def slopes(input, dim, step, edge_order):
 
 
 @both
+@in_single
 def cov(input, *, correction=1, fweights=None, aweights=None):
     """The covariances of the rows."""
     if input.ndim > 2:
@@ -911,7 +929,7 @@ def cov(input, *, correction=1, fweights=None, aweights=None):
     if input.dtype == "bool":
         raise RuntimeError("cov(): bool dtype is not supported for input")
     x = input.reshape(1, -1) if input.ndim < 2 else input
-    x = x if x.is_floating_point() else x.float()
+    x = floating(x)
     weights = None
     for name, given in (("fweights", fweights), ("aweights", aweights)):
         if given is None:
@@ -941,6 +959,7 @@ def cov(input, *, correction=1, fweights=None, aweights=None):
 
 
 @both
+@in_single
 def corrcoef(input):
     if input.ndim > 2:
         raise RuntimeError(f"corrcoef(): expected input to have two or fewer dimensions but got an input with {input.ndim} dimensions")
@@ -963,7 +982,7 @@ def sorted_values(sequence, input):
 
 @only_function
 def searchsorted(sorted_sequence, input, *, out_int32=False, right=False, side=None, sorter=None):
-    """Where the numbers belong in a sorted sequence. The positions are always int64."""
+    """Where the numbers belong in a sorted sequence."""
     if side not in (None, "left", "right"):
         raise RuntimeError(f"torch.searchsorted(): side can only be 'left' or 'right' but got {side}")
     if side == "left" and right:
@@ -973,7 +992,8 @@ def searchsorted(sorted_sequence, input, *, out_int32=False, right=False, side=N
             raise RuntimeError("torch.searchsorted(): boundary and sorter must have the same size")
         sorted_sequence = sorted_sequence.gather(-1, sorter)
     sorted_sequence, input = sorted_values(sorted_sequence, input)
-    return sorted_sequence._searchsorted(input, right or side == "right")
+    places = sorted_sequence._searchsorted(input, right or side == "right")
+    return places.int() if out_int32 else places
 
 
 @only_function
@@ -981,7 +1001,8 @@ def bucketize(input, boundaries, *, out_int32=False, right=False):
     if boundaries.ndim != 1:
         raise RuntimeError(f"boundaries tensor must be 1 dimension, but got dim({boundaries.ndim})")
     boundaries, input = sorted_values(boundaries, input)
-    return boundaries._searchsorted(input, right)
+    places = boundaries._searchsorted(input, right)
+    return places.int() if out_int32 else places
 
 
 def edges_of(name, input, bins, low, high):
@@ -1080,7 +1101,7 @@ def reduce_at(input, positions, values, reduce, include_self=True):
         if reduce == "sum":
             return total
         counts = (counts + include_self).masked_fill(~touched, 1)
-        return total / counts.to(total.dtype) if total.is_floating_point() else floor_divide(total, counts)
+        return total / counts.to(total.dtype) if total.is_floating_point() else floor_divide(total, counts.to(total.dtype))
     if not include_self:
         # Each element that is written takes one of the values as its start.
         flat = x.reshape(-1).clone()
@@ -1110,8 +1131,8 @@ def reduce_at(input, positions, values, reduce, include_self=True):
 
 def gathered_places(input, dim, index, src):
     """The positions that `scatter` means, and the part of `src` that belongs to them."""
-    if index.dtype != "int64":
-        raise RuntimeError("scatter(): Expected dtype int64 for index")
+    if index.dtype not in ("int32", "int64") and index.numel():
+        raise RuntimeError("scatter(): Expected dtype int32/int64 for index")
     if not index.numel():
         return index.reshape(-1), None if src is None else src.reshape(-1)[:0]
     places = places_of(input)
@@ -1134,8 +1155,8 @@ def scatter_reduce(input, dim, index, src, reduce, *, include_self=True):
 
 def row_places(name, input, dim, index, source):
     """The positions of whole parts along `dim`."""
-    if index.ndim > 1 or index.dtype != "int64":
-        raise RuntimeError(f"{name}(): Index is supposed to be a vector of int64")
+    if index.ndim > 1 or index.dtype not in ("int32", "int64"):
+        raise RuntimeError(f"{name}(): Index is supposed to be a vector of int32 or int64")
     places = places_of(input).index_select(dim, index.reshape(-1)) if input.ndim else places_of(input).reshape(1)[index.reshape(-1)]
     if source.ndim and input.ndim and source.shape != places.shape or source.numel() != places.numel():
         raise RuntimeError(f"{name}(): expected a source of the shape {list(places.shape)}, but got {list(source.shape)}")
@@ -1213,7 +1234,7 @@ def range_inclusive(start=0, end=None, step=1, *, dtype=None, device=None, requi
     if end is None:
         start, end = 0, start
     count = math.floor((end - start) / step) + 1
-    return finish(rt.arange(count, dtype=dtype or "float32") * step + start, device, requires_grad)
+    return finish(rt.arange(count, dtype=dtype or rt.get_default_dtype()) * step + start, device, requires_grad)
 
 
 FUNCTIONS["range"] = FUNCTIONS.pop("range_inclusive")
@@ -1221,7 +1242,7 @@ FUNCTIONS["range"] = FUNCTIONS.pop("range_inclusive")
 
 @only_function
 def scalar_tensor(s, *, dtype=None, device=None, requires_grad=False):
-    return tensor(s, dtype=dtype or "float32", device=device, requires_grad=requires_grad)
+    return tensor(s, dtype=dtype or rt.get_default_dtype(), device=device, requires_grad=requires_grad)
 
 
 @only_function
@@ -1269,7 +1290,7 @@ builtin_range = range
 @only_function
 def empty_strided(size, stride, **options):
     needed = 1 + sum((count - 1) * step for count, step in zip(size, stride)) if math.prod(size) else 0
-    return finish(as_strided(rt.zeros(needed, dtype=options.pop("dtype", None) or "float32"), size, stride), options.get("device"), options.get("requires_grad", False))
+    return finish(as_strided(rt.zeros(needed, dtype=options.pop("dtype", None) or rt.get_default_dtype()), size, stride), options.get("device"), options.get("requires_grad", False))
 
 
 METHODS["new_empty_strided"] = lambda self, size, stride, **options: empty_strided(size, stride, **{"dtype": self.dtype, **options})
@@ -1279,7 +1300,7 @@ def window(name, formula):
     """A window for signals. `periodic` leaves out the last number, which would repeat the first one."""
 
     def compute(window_length, periodic=True, *settings, dtype=None, layout=None, device=None, pin_memory=False, requires_grad=False, **named):
-        dtype = as_dtype(dtype) or "float32"
+        dtype = as_dtype(dtype) or rt.get_default_dtype()
         if not DTYPES[dtype].is_floating_point:
             raise RuntimeError(f"{name} expects floating point dtypes, got: {dtype!r}")
         if window_length < 0:
@@ -1439,10 +1460,14 @@ def log_normal_(self, mean=1, std=2, *, generator=None):
 def random_(self, *limits, generator=None, **named):
     """Whole numbers from `from` to `to` - 1, or below the largest one that the dtype can count to."""
     low, high = named.get("from", limits[0] if len(limits) > 1 else 0), named.get("to", limits[-1] if limits else None)
+    if high is None and self.dtype in ("int32", "int64"):
+        return self.copy_(drawn(generator, rt._random_bits, self.dtype == "int64", list(self.shape)))
     if high is None:
-        high = {"bool": 2, "int64": 2**63 - 1, "float32": 2**24 + 1, "float64": 2**53 + 1}[self.dtype]
+        high = 2 if self.dtype == "bool" else 2 ** (FLOATS[self.dtype][0] + 1) + 1 if self.is_floating_point() else iinfo(self.dtype).max
+        high += self.dtype != "bool" and not self.is_floating_point()
     if low >= high:
         raise RuntimeError(f"random_ expects 'from' to be less than 'to', but got from={low} >= to={high}")
+    check_range(low, high, self.dtype)
     return self.copy_(drawn(generator, rt.randint, low, high, tuple(self.shape)).to(self.dtype))
 
 
@@ -1671,7 +1696,7 @@ def install():
     rt.layout = rt.memory_format = str
     rt.get_default_device = lambda: rt.device("cpu")
     rt.set_default_device = lambda device: None if device is None else rt.device(device) and None
-    rt.set_default_tensor_type = lambda kind: rt.set_default_dtype(getattr(kind, "dtype", {"torch.FloatTensor": "float32"}.get(kind, kind)))
+    rt.set_default_tensor_type = lambda kind: rt.set_default_dtype(getattr(kind, "dtype", {f"torch.{name}": dtype for dtype, name in TYPES.items()}.get(kind, kind)))
     rt.get_float32_matmul_precision, rt.get_num_interop_threads = lambda: "highest", lambda: 1
     rt.set_flush_denormal = lambda mode: False
     rt.is_inference_mode_enabled = rt.is_anomaly_enabled = lambda: False

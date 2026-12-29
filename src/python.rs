@@ -1,5 +1,6 @@
 //! Optional Python adapter; tensor computation stays in the native core.
 
+use crate::backend::{BinaryOp, Bytes, for_dtype};
 use crate::optim::NamedTensors;
 use crate::{
     Accumulation, Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd,
@@ -446,15 +447,6 @@ fn py_stack(tensors: &Bound<'_, PyAny>, dim: JoinDim) -> PyResult<Tensor> {
     Ok(Tensor::stack(&tensors, dim.0)?)
 }
 
-/// The size of one number.
-fn byte_size(dtype: DType) -> usize {
-    match dtype {
-        DType::Bool => 1,
-        DType::Float32 => 4,
-        DType::Int64 | DType::Float64 => 8,
-    }
-}
-
 /// Method form (`t.add(x)`): unsupported operand types raise TypeError.
 fn method(
     this: &Tensor,
@@ -613,10 +605,7 @@ impl Tensor {
             if args.is_empty() {
                 sizes.push(0);
             }
-            return Ok(Self::zeros_dtype(
-                sizes,
-                dtype.unwrap_or("float32").parse()?,
-            )?);
+            return Ok(Self::zeros_dtype(sizes, dtype_or_default(dtype)?)?);
         }
         if args.is_empty() || args.len() > 3 {
             return Err(PyTypeError::new_err(
@@ -630,7 +619,8 @@ impl Tensor {
         };
         let given = args.get_item(2).ok();
         let given: Option<String> = given.map(|dtype| dtype.extract()).transpose()?;
-        let dtype = given.as_deref().or(dtype).unwrap_or("float32");
+        let default = crate::default_dtype().name();
+        let dtype = given.as_deref().or(dtype).unwrap_or(default);
         let Some(shape) = shape else {
             // `Tensor([[1.0], [2.0]])` finds the shape itself.
             let tensor = data.py().import("rustorch._tensors")?.getattr("tensor")?;
@@ -639,24 +629,44 @@ impl Tensor {
             let tensor = tensor.call((data,), Some(&options))?;
             return Ok(tensor.extract::<PyRef<'_, Self>>()?.detach());
         };
-        Ok(match dtype.parse::<DType>()? {
+        let dtype = dtype.parse()?;
+        Ok(match dtype {
             DType::Bool => Self::from_vec(data.extract::<Vec<bool>>()?, shape),
             DType::Int64 => Self::from_vec(data.extract::<Vec<i64>>()?, shape),
             DType::Float32 => Self::from_vec(data.extract::<Vec<f32>>()?, shape),
             DType::Float64 => Self::from_vec(data.extract::<Vec<f64>>()?, shape),
+            DType::Float16 | DType::BFloat16 => {
+                Self::from_vec(data.extract::<Vec<f32>>()?, shape)?.to(dtype)
+            }
+            DType::UInt64 => match data.extract::<Vec<u64>>() {
+                Ok(data) => Self::from_vec(data, shape),
+                // Negative numbers wrap.
+                Err(_) => Self::from_vec(data.extract::<Vec<i64>>()?, shape)?.to(dtype),
+            },
+            _ => {
+                let data = data.extract::<Vec<i64>>()?;
+                let (Some(&min), Some(&max)) = (data.iter().min(), data.iter().max()) else {
+                    return Ok(Self::zeros_dtype(shape, dtype)?);
+                };
+                for value in [min, max] {
+                    crate::checked_scalar_tensor(crate::Scalar::Int(value), dtype)
+                        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                }
+                Self::from_vec(data, shape)?.to(dtype)
+            }
         }?)
     }
 
     #[staticmethod]
-    #[pyo3(name = "zeros", signature = (shape, dtype = "float32"))]
-    fn py_zeros(shape: Vec<usize>, dtype: &str) -> Result<Self, TensorError> {
-        Self::zeros_dtype(shape, dtype.parse()?)
+    #[pyo3(name = "zeros", signature = (shape, dtype = None))]
+    fn py_zeros(shape: Vec<usize>, dtype: Option<&str>) -> Result<Self, TensorError> {
+        Self::zeros_dtype(shape, dtype_or_default(dtype)?)
     }
 
     #[staticmethod]
-    #[pyo3(name = "ones", signature = (shape, dtype = "float32"))]
-    fn py_ones(shape: Vec<usize>, dtype: &str) -> Result<Self, TensorError> {
-        Self::ones_dtype(shape, dtype.parse()?)
+    #[pyo3(name = "ones", signature = (shape, dtype = None))]
+    fn py_ones(shape: Vec<usize>, dtype: Option<&str>) -> Result<Self, TensorError> {
+        Self::ones_dtype(shape, dtype_or_default(dtype)?)
     }
 
     #[pyo3(name = "to")]
@@ -750,8 +760,11 @@ impl Tensor {
         match self.dtype() {
             DType::Bool => list::<bool>(self, py),
             DType::Int64 => list::<i64>(self, py),
+            DType::UInt64 => list::<u64>(self, py),
             DType::Float32 => list::<f32>(self, py),
             DType::Float64 => list::<f64>(self, py),
+            DType::Float16 | DType::BFloat16 => list::<f32>(&self.to(DType::Float32)?, py),
+            _ => list::<i64>(&self.to(DType::Int64)?, py),
         }
     }
 
@@ -779,6 +792,9 @@ impl Tensor {
 
     #[pyo3(name = "item")]
     fn py_item<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.dtype() == DType::UInt64 && self.numel() == 1 {
+            return self.py_data(py)?.get_item(0); // It may not fit in a `Scalar`.
+        }
         match self.item()? {
             Scalar::Bool(value) => value.into_bound_py_any(py),
             Scalar::Int(value) => value.into_bound_py_any(py),
@@ -908,10 +924,9 @@ impl Tensor {
 
     /// The bytes of the values in row-major order.
     fn _bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        fn bytes<'py, T: crate::Element, const N: usize>(
+        fn bytes<'py, T: Bytes<N>, const N: usize>(
             tensor: &Tensor,
             py: Python<'py>,
-            convert: impl Fn(T) -> [u8; N],
         ) -> PyResult<Bound<'py, PyBytes>> {
             let storage = tensor.dense()?;
             let values = storage.cpu_values::<T>().unwrap_or_default();
@@ -919,16 +934,11 @@ impl Tensor {
                 let output = output.as_chunks_mut::<N>().0.iter_mut();
                 output
                     .zip(values)
-                    .for_each(|(to, &value)| *to = convert(value));
+                    .for_each(|(to, &value)| *to = value.to_bytes());
                 Ok(())
             })
         }
-        match self.dtype() {
-            DType::Bool => bytes::<bool, 1>(self, py, |value| [u8::from(value)]),
-            DType::Int64 => bytes(self, py, i64::to_ne_bytes),
-            DType::Float32 => bytes(self, py, f32::to_ne_bytes),
-            DType::Float64 => bytes(self, py, f64::to_ne_bytes),
-        }
+        for_dtype!(self.dtype(), T => bytes::<T, { size_of::<T>() }>(self, py))
     }
 
     /// The elements from `offset` on, `strides` apart, in the same memory.
@@ -950,26 +960,21 @@ impl Tensor {
         strides: Option<Vec<usize>>,
         requires_grad: bool,
     ) -> PyResult<Self> {
-        fn values<T, const N: usize>(
-            bytes: &[u8],
-            convert: impl Fn([u8; N]) -> T,
-        ) -> Result<Vec<T>, TensorError> {
+        fn values<T: Bytes<N>, const N: usize>(bytes: &[u8]) -> Result<Vec<T>, TensorError> {
             let (values, rest) = bytes.as_chunks::<N>();
             if !rest.is_empty() {
                 return Err(TensorError("the data ends inside a number".into()));
             }
             let mut data = crate::backend::reserve(values.len())?;
-            data.extend(values.iter().map(|&value| convert(value)));
+            data.extend(values.iter().map(|&value| T::from_bytes(value)));
             Ok(data)
         }
-        let count = bytes.len() / byte_size(dtype.parse()?);
+        let dtype: DType = dtype.parse()?;
+        let count = bytes.len() / dtype.size();
         let len = vec![count];
-        let mut all = match dtype.parse()? {
-            DType::Bool => Self::from_vec(values(bytes, |[value]| value != 0)?, len),
-            DType::Int64 => Self::from_vec(values(bytes, i64::from_ne_bytes)?, len),
-            DType::Float32 => Self::from_vec(values(bytes, f32::from_ne_bytes)?, len),
-            DType::Float64 => Self::from_vec(values(bytes, f64::from_ne_bytes)?, len),
-        }?;
+        let mut all = for_dtype!(dtype, T => {
+            Self::from_vec(values::<T, { size_of::<T>() }>(bytes)?, len)
+        })?;
         let strides = match strides {
             Some(strides) if strides.len() == shape.len() => strides,
             Some(_) => return Err(PyValueError::new_err("a stride is missing")),
@@ -1473,17 +1478,17 @@ impl Tensor {
 
     /// `kind` is "floor_divide", "remainder" or "fmod". `reversed` swaps the operands.
     fn _divide(&self, other: &Bound<'_, PyAny>, kind: &str, reversed: bool) -> PyResult<Self> {
-        let function = match kind {
-            "floor_divide" => Self::floor_divide,
-            "remainder" => Self::remainder,
-            _ => Self::fmod,
+        let (function, operation): (fn(&Self, &Self) -> _, _) = match kind {
+            "floor_divide" => (Self::floor_divide, BinaryOp::FloorDivide),
+            "remainder" => (Self::remainder, BinaryOp::Remainder),
+            _ => (Self::fmod, BinaryOp::Fmod),
         };
         let divide = |this: &Self, other: &Self| match reversed {
             true => function(other, this),
             false => function(this, other),
         };
         method(self, other, divide, |this: &Self, number: Scalar| {
-            divide(this, &this.scalar_operand(number)?)
+            this.binary_scalar(number, operation, reversed)
         })
     }
 
@@ -1788,7 +1793,7 @@ impl Tensor {
 
     /// `~t`: like PyTorch, floats raise TypeError here (the method raises ValueError).
     fn __invert__(&self) -> PyResult<Self> {
-        if matches!(self.dtype(), DType::Float32 | DType::Float64) {
+        if self.dtype().is_float() {
             return Err(PyTypeError::new_err(
                 "~ (operator.invert) is only implemented on integer and Boolean-type tensors",
             ));
@@ -1987,15 +1992,21 @@ fn new_size(size: &Bound<'_, PyTuple>) -> PyResult<Vec<usize>> {
 }
 
 #[pyfunction]
-#[pyo3(name = "zeros", signature = (*size, dtype = "float32"))]
-fn py_zeros(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
-    Ok(Tensor::zeros_dtype(new_size(size)?, dtype.parse()?)?)
+#[pyo3(name = "zeros", signature = (*size, dtype = None))]
+fn py_zeros(size: &Bound<'_, PyTuple>, dtype: Option<&str>) -> PyResult<Tensor> {
+    Ok(Tensor::zeros_dtype(
+        new_size(size)?,
+        dtype_or_default(dtype)?,
+    )?)
 }
 
 #[pyfunction]
-#[pyo3(name = "ones", signature = (*size, dtype = "float32"))]
-fn py_ones(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
-    Ok(Tensor::ones_dtype(new_size(size)?, dtype.parse()?)?)
+#[pyo3(name = "ones", signature = (*size, dtype = None))]
+fn py_ones(size: &Bound<'_, PyTuple>, dtype: Option<&str>) -> PyResult<Tensor> {
+    Ok(Tensor::ones_dtype(
+        new_size(size)?,
+        dtype_or_default(dtype)?,
+    )?)
 }
 
 /// `arange(end)`, `arange(start, end)` or `arange(start, end, step)`.
@@ -2049,9 +2060,9 @@ fn py_triu(
 }
 
 #[pyfunction]
-#[pyo3(name = "rand", signature = (*size, dtype = "float32"))]
-fn py_rand(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
-    Ok(Tensor::rand(new_size(size)?, dtype.parse()?)?)
+#[pyo3(name = "rand", signature = (*size, dtype = None))]
+fn py_rand(size: &Bound<'_, PyTuple>, dtype: Option<&str>) -> PyResult<Tensor> {
+    Ok(Tensor::rand(new_size(size)?, dtype_or_default(dtype)?)?)
 }
 
 /// `randint(high, size)` or `randint(low, high, size)`.
@@ -2121,6 +2132,33 @@ impl PyGenerator {
     }
 }
 
+fn dtype_or_default(dtype: Option<&str>) -> Result<DType, TensorError> {
+    dtype.map_or(Ok(crate::default_dtype()), str::parse)
+}
+
+#[pyfunction]
+fn _default_dtype() -> &'static str {
+    crate::default_dtype().name()
+}
+
+#[pyfunction]
+fn _set_default_dtype(dtype: &str) -> Result<(), TensorError> {
+    crate::set_default_dtype(dtype.parse()?)
+}
+
+#[pyfunction]
+fn _promote_types(first: &str, second: &str) -> PyResult<&'static str> {
+    crate::promote_types(first.parse()?, second.parse()?)
+        .map(DType::name)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
+
+/// Random numbers up to the largest one of int64, or of int32.
+#[pyfunction]
+fn _random_bits(long: bool, shape: Vec<usize>) -> Result<Tensor, TensorError> {
+    Tensor::random_bits(long, shape)
+}
+
 /// The numbers from 0 to `len` - 1 in random order.
 #[pyfunction]
 fn _randperm(len: usize) -> Result<Tensor, TensorError> {
@@ -2181,9 +2219,9 @@ fn py_argmin(input: PyRef<'_, Tensor>, dim: Option<JoinDim>, keepdim: bool) -> P
 }
 
 #[pyfunction]
-#[pyo3(name = "randn", signature = (*size, dtype = "float32"))]
-fn py_randn(size: &Bound<'_, PyTuple>, dtype: &str) -> PyResult<Tensor> {
-    Ok(Tensor::randn(new_size(size)?, dtype.parse()?)?)
+#[pyo3(name = "randn", signature = (*size, dtype = None))]
+fn py_randn(size: &Bound<'_, PyTuple>, dtype: Option<&str>) -> PyResult<Tensor> {
+    Ok(Tensor::randn(new_size(size)?, dtype_or_default(dtype)?)?)
 }
 
 /// `rustorch.optim.Optimizer`, the base of the optimizers. It keeps the Python tensors, so it
@@ -2493,7 +2531,11 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_multinomial, module)?)?;
     module.add_function(wrap_pyfunction!(py_argmax, module)?)?;
     module.add_function(wrap_pyfunction!(py_argmin, module)?)?;
+    module.add_function(wrap_pyfunction!(_random_bits, module)?)?;
     module.add_function(wrap_pyfunction!(_randperm, module)?)?;
+    module.add_function(wrap_pyfunction!(_default_dtype, module)?)?;
+    module.add_function(wrap_pyfunction!(_set_default_dtype, module)?)?;
+    module.add_function(wrap_pyfunction!(_promote_types, module)?)?;
     module.add_function(wrap_pyfunction!(_use_generator, module)?)?;
     module.add_function(wrap_pyfunction!(_set_grad_enabled, module)?)?;
     module.add_function(wrap_pyfunction!(_random_seed, module)?)?;

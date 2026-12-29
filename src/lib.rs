@@ -21,6 +21,7 @@ mod attention;
 mod autograd;
 mod backend;
 mod conv;
+mod half;
 mod losses;
 #[cfg(feature = "python")]
 mod memory;
@@ -41,11 +42,12 @@ use backend::{
     Activation, BinaryOp, BroadcastLayout, Change, ReduceOp, SharedStorage, Storage, UnaryOp,
     reserve,
 };
-pub use backend::{Comparison, DType, Device, Element};
+pub use backend::{Comparison, DType, Device, Element, default_dtype, set_default_dtype};
 pub use conv::{
     Conv2d, ConvOptions, ConvTransposeOptions, Interpolation, Padding, adaptive_avg_pool2d,
     avg_pool2d, conv_transpose2d, conv2d, conv2d_with, interpolate2d, max_pool2d,
 };
+pub use half::{Bf16, F16};
 pub use losses::Reduction;
 pub use nn::{
     Embedding, LayerNorm, Linear, RunningStatistics, batch_norm, embedding, group_norm, layer_norm,
@@ -186,52 +188,71 @@ fn broadcast_strides(shape: &[usize], strides: &[usize], rank: usize) -> Vec<usi
 
 /// The C++ scalar type name PyTorch uses in kernel error messages.
 fn torch_type_name(dtype: DType) -> &'static str {
-    match dtype {
-        DType::Bool => "Bool",
-        DType::Int64 => "Long",
-        DType::Float32 => "Float",
-        DType::Float64 => "Double",
-    }
+    dtype.torch_name()
 }
 
 /// Kind used by PyTorch type promotion: bool < integer < floating point.
 fn category(dtype: DType) -> u8 {
     match dtype {
         DType::Bool => 0,
-        DType::Int64 => 1,
-        DType::Float32 | DType::Float64 => 2,
+        dtype if dtype.is_float() => 2,
+        _ => 1,
+    }
+}
+
+/// `torch.promote_types`: the smallest dtype that both fit in.
+pub fn promote_types(a: DType, b: DType) -> Result<DType, TensorError> {
+    use DType::*;
+    if a == b {
+        return Ok(a);
+    }
+    // The dtypes are listed from the smallest to the largest one.
+    let (low, high) = if (a as u8) < b as u8 { (a, b) } else { (b, a) };
+    match (low, high) {
+        _ if !high.is_float() && (low.is_barebones() || high.is_barebones()) => {
+            Err(TensorError(format!(
+                "Promotion for uint16, uint32, uint64 types is not supported, attempted to \
+                 promote {} and {}",
+                a.torch_name(),
+                b.torch_name()
+            )))
+        }
+        (UInt8, Int8) => Ok(Int16),
+        (Float16, BFloat16) => Ok(Float32),
+        _ => Ok(high),
     }
 }
 
 /// `torch.result_type` for two tensors. A zero-dimensional operand decides
 /// the dtype only when its category is higher than the dimensioned operand's.
-fn result_type(left: &Tensor, right: &Tensor) -> DType {
+fn result_type(left: &Tensor, right: &Tensor) -> Result<DType, TensorError> {
     let (a, b) = (left.dtype(), right.dtype());
-    let wider = if a as u8 >= b as u8 { a } else { b };
     match (left.ndim() == 0, right.ndim() == 0) {
-        (false, true) if category(b) <= category(a) => a,
-        (true, false) if category(a) <= category(b) => b,
-        _ => wider,
+        (false, true) if category(b) <= category(a) => Ok(a),
+        (true, false) if category(a) <= category(b) => Ok(b),
+        _ => promote_types(a, b),
     }
 }
 
 /// `torch.result_type` for any number of tensors: the widest dimensioned dtype,
 /// unless a zero-dimensional operand has a higher category.
-fn result_type_many(tensors: &[&Tensor]) -> DType {
-    let wider = |a: DType, b: DType| if a as u8 >= b as u8 { a } else { b };
+fn result_type_many(tensors: &[&Tensor]) -> Result<DType, TensorError> {
     let widest = |zero_dim: bool| {
-        tensors
+        let mut dtypes = tensors
             .iter()
             .filter(|tensor| (tensor.ndim() == 0) == zero_dim)
-            .map(|tensor| tensor.dtype())
-            .reduce(wider)
+            .map(|tensor| tensor.dtype());
+        let first = dtypes.next();
+        first
+            .map(|first| dtypes.try_fold(first, promote_types))
+            .transpose()
     };
-    match (widest(false), widest(true)) {
+    Ok(match (widest(false)?, widest(true)?) {
         (Some(dimensioned), Some(zero)) if category(zero) > category(dimensioned) => zero,
         (Some(dimensioned), _) => dimensioned,
         (None, Some(zero)) => zero,
-        (None, None) => DType::Float32,
-    }
+        (None, None) => default_dtype(),
+    })
 }
 
 /// The dtype after combining `dtype` with a wrapped number of `scalar`'s kind.
@@ -244,8 +265,16 @@ fn scalar_promoted(dtype: DType, scalar: Scalar) -> DType {
     match scalar_category {
         c if c <= category(dtype) => dtype,
         1 => DType::Int64,
-        _ => DType::Float32,
+        _ => default_dtype(),
     }
+}
+
+fn barebones(operation: &str, dtype: DType) -> TensorError {
+    TensorError(format!(
+        "\"{}\" not implemented for '{}'",
+        operation.to_lowercase(),
+        dtype.torch_name()
+    ))
 }
 
 /// A plain number as a zero-dimensional tensor of `dtype`.
@@ -259,22 +288,52 @@ fn scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorError> {
 }
 
 /// `scalar_tensor` for `where`, `clamp` and assignment, which reject numbers beyond the
-/// dtype's range (arithmetic rounds them to infinity instead).
+/// dtype's range (arithmetic rounds them to infinity, or wraps them, instead).
 fn checked_scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorError> {
-    if let Scalar::Float(value) = scalar {
-        let (overflows, name) = match dtype {
-            DType::Float32 => (
-                value.is_finite() && value.abs() > f64::from(f32::MAX),
-                "float",
-            ),
-            DType::Int64 => (value.is_nan() || value.abs() > i64::MAX as f64, "int64_t"),
-            _ => (false, ""),
-        };
-        if overflows {
-            return Err(TensorError(format!(
-                "value cannot be converted to type {name} without overflow"
-            )));
+    use DType::*;
+    let too_large = |name: &str| {
+        Err(TensorError(format!(
+            "value cannot be converted to type {name} without overflow"
+        )))
+    };
+    let value = match scalar {
+        Scalar::Bool(_) => return scalar_tensor(scalar, dtype),
+        Scalar::Int(value) => value as f64,
+        Scalar::Float(value) => value,
+    };
+    // The name in C++, the largest number and the smallest one.
+    let (name, max, min): (_, i128, i128) = match dtype {
+        Bool | Float64 => return scalar_tensor(scalar, dtype),
+        Float16 | BFloat16 | Float32 => {
+            let (name, max) = match dtype {
+                Float16 => ("at::Half", 65504.0),
+                BFloat16 => ("c10::BFloat16", f32::from_bits(0x7f7f_0000)),
+                _ => ("float", f32::MAX),
+            };
+            if value.is_finite() && value.abs() > f64::from(max) {
+                return too_large(name);
+            }
+            return scalar_tensor(scalar, dtype);
         }
+        UInt8 => ("uint8_t", u8::MAX.into(), 0),
+        Int8 => ("int8_t", i8::MAX.into(), i8::MIN.into()),
+        Int16 => ("int16_t", i16::MAX.into(), i16::MIN.into()),
+        Int32 => ("int", i32::MAX.into(), i32::MIN.into()),
+        Int64 => ("int64_t", i64::MAX.into(), i64::MIN.into()),
+        UInt16 => ("uint16_t", u16::MAX.into(), 0),
+        UInt32 => ("uint32_t", u32::MAX.into(), 0),
+        UInt64 => ("uint64_t", u64::MAX.into(), 0),
+    };
+    let overflows = match scalar {
+        // Like PyTorch, the unsigned dtypes also wrap a number that is just negative.
+        Scalar::Int(value) => {
+            let min = if min == 0 { -max } else { min };
+            !(min..=max).contains(&value.into())
+        }
+        _ => !(min as f64..=max as f64).contains(&value),
+    };
+    if overflows {
+        return too_large(name);
     }
     scalar_tensor(scalar, dtype)
 }
@@ -283,7 +342,7 @@ fn checked_scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorE
 ///
 /// As a PyTorch "wrapped number" it never widens a tensor of the same or a
 /// higher category (bool < integer < floating point); when it outranks the
-/// tensor, the result takes that category's default dtype (int64 or float32).
+/// tensor, the result takes that category's default dtype (int64 or `default_dtype`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
     Bool(bool),
@@ -492,7 +551,7 @@ impl Tensor {
         Self::from_vec(data, shape)
     }
 
-    /// Create a tensor whose dtype follows the element type (`bool`, `i64`, `f32`, `f64`).
+    /// Create a tensor whose dtype follows the element type, such as `bool`, `i64` or `f32`.
     pub fn from_vec<T: Element>(data: Vec<T>, shape: Vec<usize>) -> Result<Self, TensorError> {
         let (expected_len, strides) = layout(&shape)?;
         if data.len() != expected_len {
@@ -511,11 +570,11 @@ impl Tensor {
     }
 
     pub fn zeros(shape: Vec<usize>) -> Result<Self, TensorError> {
-        Self::zeros_dtype(shape, DType::Float32)
+        Self::zeros_dtype(shape, default_dtype())
     }
 
     pub fn ones(shape: Vec<usize>) -> Result<Self, TensorError> {
-        Self::ones_dtype(shape, DType::Float32)
+        Self::ones_dtype(shape, default_dtype())
     }
 
     pub fn zeros_dtype(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
@@ -536,6 +595,7 @@ impl Tensor {
             DType::Int64 => Storage::filled(Device::Cpu, len, 1i64),
             DType::Float32 => Storage::filled(Device::Cpu, len, 1f32),
             DType::Float64 => Storage::filled(Device::Cpu, len, 1f64),
+            _ => Storage::filled(Device::Cpu, len, true)?.cast(dtype),
         }?;
         Ok(Self {
             storage: storage.into(),
@@ -547,7 +607,7 @@ impl Tensor {
     }
 
     /// The numbers from `start` up to but not including `end`, `step` apart, like
-    /// `torch.arange`. Without a `dtype` they are float32 if any argument is a float, else int64.
+    /// `torch.arange`. Without a `dtype` they have the default one if any argument is a float, else int64.
     pub fn arange(
         start: impl Into<Scalar>,
         end: impl Into<Scalar>,
@@ -557,7 +617,7 @@ impl Tensor {
         let arguments = [start.into(), end.into(), step.into()];
         let float = |scalar: &Scalar| matches!(scalar, Scalar::Float(_));
         let dtype = dtype.unwrap_or(if arguments.iter().any(float) {
-            DType::Float32
+            default_dtype()
         } else {
             DType::Int64
         });
@@ -595,10 +655,20 @@ impl Tensor {
             )),
             DType::Float32 => collect(count, |index| (start + step * index as f64) as f32),
             DType::Float64 => collect(count, |index| start + step * index as f64),
-            DType::Int64 => {
+            DType::Float16 | DType::BFloat16 => {
+                collect(count, |index| (start + step * index as f64) as f32)?.to(dtype)
+            }
+            // The smaller dtypes wrap.
+            _ if dtype != DType::Int64 => {
+                let integer = |value: f64| value.trunc() as i64;
+                let (start, step) = (integer(start), integer(step));
+                let value = |index: usize| start.wrapping_add(step.wrapping_mul(index as i64));
+                collect(count, value)?.to(dtype)
+            }
+            _ => {
                 let mut values = [0; 3];
                 for (value, argument) in values.iter_mut().zip(arguments) {
-                    let tensor = checked_scalar_tensor(argument, dtype)?;
+                    let tensor = checked_scalar_tensor(argument, DType::Int64)?;
                     if let Scalar::Int(integer) = tensor.item()? {
                         *value = i128::from(integer);
                     }
@@ -884,7 +954,7 @@ impl Tensor {
             (UnaryOp::Abs, DType::Bool) => {
                 return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()));
             }
-            (UnaryOp::BitNot, dtype @ (DType::Float32 | DType::Float64)) => {
+            (UnaryOp::BitNot, dtype) if dtype.is_float() => {
                 return Err(TensorError(format!(
                     "\"bitwise_not_cpu\" not implemented for '{}'",
                     torch_type_name(dtype)
@@ -895,7 +965,7 @@ impl Tensor {
             }
             // torch.square computes pow(x, 2), which promotes bool to int64.
             (UnaryOp::Square, DType::Bool) => self.storage_as(DType::Int64)?,
-            // Floating-point functions compute integer and bool input in float32.
+            // Floating-point functions compute integer and bool input in the default dtype.
             (
                 UnaryOp::Exp
                 | UnaryOp::Log
@@ -911,8 +981,8 @@ impl Tensor {
                 | UnaryOp::Expm1
                 | UnaryOp::Log2
                 | UnaryOp::Log10,
-                DType::Bool | DType::Int64,
-            ) => self.storage_as(DType::Float32)?,
+                dtype,
+            ) if !dtype.is_float() => self.storage_as(default_dtype())?,
             _ => self.storage_as(self.dtype())?,
         };
         Self {
@@ -1075,7 +1145,7 @@ impl Tensor {
 
     fn require_float(&self, name: &str) -> Result<(), TensorError> {
         self.validate()?;
-        if matches!(self.dtype(), DType::Float32 | DType::Float64) {
+        if self.dtype().is_float() {
             return Ok(());
         }
         Err(TensorError(format!(
@@ -1125,13 +1195,13 @@ impl Tensor {
         condition.validate()?;
         input.validate()?;
         other.validate()?;
-        if condition.dtype() != DType::Bool {
+        if !matches!(condition.dtype(), DType::Bool | DType::UInt8) {
             return Err(TensorError(format!(
                 "where expected condition to be a boolean tensor, but got a tensor with dtype {}",
                 torch_type_name(condition.dtype())
             )));
         }
-        let dtype = result_type(input, other);
+        let dtype = result_type(input, other)?;
         let shape = broadcast_shape(
             &condition.shape,
             &broadcast_shape(&input.shape, &other.shape)?,
@@ -1329,7 +1399,7 @@ impl Tensor {
         dim: usize,
         new_dim: bool,
     ) -> Result<Self, TensorError> {
-        let dtype = result_type_many(tensors);
+        let dtype = result_type_many(tensors)?;
         let (len, strides) = layout(&shape)?;
         // An empty result copies nothing, however large its other dimensions are.
         let outer = if len == 0 {
@@ -1366,7 +1436,7 @@ impl Tensor {
                 "torch.clamp: At least one of 'min' or 'max' must not be None".into(),
             ));
         }
-        let dtype = result_type_many(&operands);
+        let dtype = result_type_many(&operands)?;
         if dtype == DType::Bool && min.is_some() && max.is_some() {
             return Err(TensorError(
                 "\"clamp_cpu\" not implemented for 'Bool'".into(),
@@ -1511,15 +1581,17 @@ impl Tensor {
             )));
         }
         let input = match (operation, self.dtype()) {
-            (ReduceOp::Mean, dtype @ (DType::Bool | DType::Int64)) => {
+            (ReduceOp::Mean, dtype) if !dtype.is_float() => {
                 return Err(TensorError(format!(
                     "mean(): could not infer output dtype. Input dtype must be either a \
                      floating point or complex dtype. Got: {}",
                     torch_type_name(dtype)
                 )));
             }
-            // PyTorch accumulates bool sums and products in int64.
-            (ReduceOp::Sum | ReduceOp::Prod, DType::Bool) => self.storage_as(DType::Int64)?,
+            // PyTorch accumulates sums and products of bools and integers in int64.
+            (ReduceOp::Sum | ReduceOp::Prod, dtype) if !dtype.is_float() => {
+                self.storage_as(DType::Int64)?
+            }
             _ => self.storage_as(self.dtype())?,
         };
         let shape: Vec<usize> = (0..self.ndim())
@@ -2087,27 +2159,44 @@ impl Tensor {
     /// view, then the index tensors broadcast together and select from that view.
     fn resolve_index(&self, indices: &[TensorIndex<'_>]) -> Result<IndexTarget, TensorError> {
         self.validate()?;
-        // A zero-dimensional int64 tensor is a plain integer.
-        let mut items = Vec::with_capacity(indices.len());
+        // Positions may be int32 and masks uint8, and one position any whole number.
+        let mut converted = Vec::with_capacity(indices.len());
         for index in indices {
-            items.push(match *index {
+            let dtype = match index {
                 TensorIndex::Tensor(tensor) => {
                     tensor.validate()?;
-                    match (tensor.dtype(), tensor.one_scalar()) {
+                    match tensor.dtype() {
+                        DType::UInt8 => Some(DType::Bool),
+                        DType::Int32 => Some(DType::Int64),
+                        dtype if tensor.ndim() == 0 && category(dtype) == 1 => Some(DType::Int64),
+                        _ => None,
+                    }
+                    .map(|dtype| tensor.to(dtype))
+                }
+                _ => None,
+            };
+            converted.push(dtype.transpose()?);
+        }
+        // A zero-dimensional int64 tensor is a plain integer.
+        let mut items = Vec::with_capacity(indices.len());
+        for (index, converted) in indices.iter().zip(&converted) {
+            items.push(
+                match converted.as_ref().map_or(*index, TensorIndex::Tensor) {
+                    TensorIndex::Tensor(tensor) => match (tensor.dtype(), tensor.one_scalar()) {
                         (DType::Int64, Some(Scalar::Int(position))) if tensor.ndim() == 0 => {
                             TensorIndex::Select(position as isize)
                         }
-                        (DType::Bool | DType::Int64, _) => *index,
+                        (DType::Bool | DType::Int64, _) => TensorIndex::Tensor(tensor),
                         _ => {
                             return Err(TensorError(
                                 "tensors used as indices must be long, int, byte or bool tensors"
                                     .into(),
                             ));
                         }
-                    }
-                }
-                other => other,
-            });
+                    },
+                    other => other,
+                },
+            );
         }
         let rank = self.ndim();
         let consuming: usize = items
@@ -2662,6 +2751,16 @@ impl Tensor {
     }
 
     fn binary(&self, other: &Self, operation: BinaryOp) -> Result<Self, TensorError> {
+        self.binary_as(other, operation, result_type(self, other)?)
+    }
+
+    /// `binary` with a result of the category of `dtype`.
+    fn binary_as(
+        &self,
+        other: &Self,
+        operation: BinaryOp,
+        mut dtype: DType,
+    ) -> Result<Self, TensorError> {
         self.validate()?;
         other.validate()?;
         let bools = (self.dtype() == DType::Bool, other.dtype() == DType::Bool);
@@ -2676,7 +2775,6 @@ impl Tensor {
                 )
             }));
         }
-        let mut dtype = result_type(self, other);
         if matches!(
             operation,
             BinaryOp::FloorDivide | BinaryOp::Remainder | BinaryOp::Fmod
@@ -2684,16 +2782,20 @@ impl Tensor {
             // Only differences and products of the result have a derivative, not the result.
             autograd::reject("a rounded division", &[self, other])?;
             if category(dtype) < 2 {
-                dtype = DType::Int64;
-                let zeros = other.compare_scalar(0, Comparison::Eq)?.to(DType::Int64)?;
+                if dtype == DType::Bool {
+                    dtype = DType::Int64;
+                }
+                // 256 is a zero in uint8.
+                let zeros = other.to(dtype)?.compare_scalar(0, Comparison::Eq)?;
+                let zeros = zeros.to(DType::Int64)?;
                 if zeros.sum()?.is_truthy()? {
                     return Err(TensorError("ZeroDivisionError".into()));
                 }
             }
         }
         if operation == BinaryOp::Div && category(dtype) < 2 {
-            // True division promotes integer and bool inputs to the default float32.
-            dtype = DType::Float32;
+            // True division promotes integer and bool inputs to the default dtype.
+            dtype = default_dtype();
         }
         if category(dtype) == 2 {
             let name = match operation {
@@ -2708,6 +2810,13 @@ impl Tensor {
                     torch_type_name(dtype)
                 )));
             }
+        }
+        let keeps_bits = matches!(
+            operation,
+            BinaryOp::Mul | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
+        );
+        if dtype.is_barebones() && !keeps_bits {
+            return Err(barebones(&format!("{operation:?}"), dtype));
         }
         let result = self.elementwise(other, dtype, |left, right, layout| match layout {
             None => left.binary_contiguous(right, operation),
@@ -2732,8 +2841,17 @@ impl Tensor {
         })
     }
 
-    /// Convert both operands to `dtype`, then run `kernel` on them, either without a
-    /// layout (equal shapes) or with the broadcast layout of the result.
+    /// The values of an operand converted to `dtype`, in `DType::wide` of it.
+    fn operand_as(&self, dtype: DType) -> Result<Arc<Storage>, TensorError> {
+        // Floats are not rounded twice, and other whole numbers wrap before the calculation.
+        if dtype.wide() == dtype || dtype.is_float() || self.dtype() == dtype {
+            return self.storage_as(dtype.wide());
+        }
+        Ok(Arc::new(self.storage_as(dtype)?.cast(dtype.wide())?))
+    }
+
+    /// Convert both operands to `dtype`, then run `kernel` on them in `DType::wide`, either
+    /// without a layout (equal shapes) or with the broadcast layout of the result.
     fn elementwise(
         &self,
         other: &Self,
@@ -2742,7 +2860,15 @@ impl Tensor {
     ) -> Result<Self, TensorError> {
         // shortcut: operands are converted to a full copy first; fuse the cast into
         // the kernel if mixed-dtype performance matters.
-        let (left, right) = (self.storage_as(dtype)?, other.storage_as(dtype)?);
+        let (left, right) = (self.operand_as(dtype)?, other.operand_as(dtype)?);
+        // The result of a comparison is bool already.
+        let kernel = |left: &Storage, right: &Storage, layout: Option<BroadcastLayout<'_>>| {
+            let result = kernel(left, right, layout)?;
+            if dtype.wide() != dtype && result.dtype() == dtype.wide() {
+                return result.cast(dtype);
+            }
+            Ok(result)
+        };
         if check_same_shape(&self.shape, &other.shape).is_ok() {
             return Ok(Self {
                 storage: kernel(&left, &right, None)?.into(),
@@ -2776,9 +2902,21 @@ impl Tensor {
 
     /// Elementwise comparison with type promotion and broadcasting, giving a bool tensor.
     pub fn compare(&self, other: &Self, comparison: Comparison) -> Result<Self, TensorError> {
+        self.compare_as(other, comparison, result_type(self, other)?)
+    }
+
+    fn compare_as(
+        &self,
+        other: &Self,
+        comparison: Comparison,
+        dtype: DType,
+    ) -> Result<Self, TensorError> {
         self.validate()?;
         other.validate()?;
-        self.elementwise(other, result_type(self, other), |left, right, layout| {
+        if dtype.is_barebones() && !matches!(comparison, Comparison::Eq | Comparison::Ne) {
+            return Err(barebones(&format!("{comparison:?}"), dtype));
+        }
+        self.elementwise(other, dtype, |left, right, layout| {
             left.compare(right, comparison, layout)
         })
     }
@@ -2789,7 +2927,16 @@ impl Tensor {
         scalar: impl Into<Scalar>,
         comparison: Comparison,
     ) -> Result<Self, TensorError> {
-        self.compare(&self.scalar_operand(scalar.into())?, comparison)
+        let scalar = scalar.into();
+        let mut dtype = scalar_promoted(self.dtype(), scalar);
+        if matches!(scalar, Scalar::Int(_)) && category(dtype) == 1 && !dtype.is_barebones() {
+            dtype = DType::Int64; // The number may be too large for the dtype of the tensor.
+        }
+        let mut operand = self.scalar_operand(scalar)?;
+        if dtype.is_half() {
+            operand = operand.to(dtype)?;
+        }
+        self.compare_as(&operand, comparison, dtype)
     }
 
     /// Logical AND for bool, bitwise AND for int64; floats are rejected.
@@ -2827,15 +2974,22 @@ impl Tensor {
                 self.numel()
             )));
         }
-        let dense = self.dense()?;
-        let value = match self.dtype() {
+        let dtype = self.dtype();
+        let dense = self.storage_as(dtype.wide())?;
+        let value = match dtype.wide() {
             DType::Bool => dense.cpu_values::<bool>().map(|v| Scalar::Bool(v[0])),
             DType::Int64 => dense.cpu_values::<i64>().map(|v| Scalar::Int(v[0])),
             DType::Float32 => dense
                 .cpu_values::<f32>()
                 .map(|v| Scalar::Float(v[0].into())),
             DType::Float64 => dense.cpu_values::<f64>().map(|v| Scalar::Float(v[0])),
+            _ => None,
         };
+        if dtype == DType::UInt64 && matches!(value, Some(Scalar::Int(..0))) {
+            return Err(TensorError(
+                "the uint64 number does not fit in an int64".into(),
+            ));
+        }
         value.ok_or_else(|| TensorError("Tensor data is not on the CPU".into()))
     }
 
@@ -3003,17 +3157,17 @@ impl Tensor {
     }
 
     /// The elements at the positions `index` along `dim`: `result[i][j] = self[index[i][j]][j]`
-    /// for `dim` 0. `index` is int64 and no larger than `self` in the other dimensions.
+    /// for `dim` 0. `index` is int64 or int32 and no larger than `self` in the other dimensions.
     pub fn gather(&self, dim: isize, index: &Self) -> Result<Self, TensorError> {
         self.validate()?;
         index.validate()?;
-        if index.dtype() != DType::Int64 {
+        if !matches!(index.dtype(), DType::Int32 | DType::Int64) && index.numel() > 0 {
             return Err(TensorError(
-                "gather(): Expected dtype int64 for index".into(),
+                "gather(): Expected dtype int32/int64 for index".into(),
             ));
         }
         let dim = wrap_dim(dim, self.ndim().max(1))?;
-        if index.ndim().max(1) != self.ndim().max(1) {
+        if index.ndim().max(1) != self.ndim().max(1) && index.numel() > 0 {
             return Err(TensorError(
                 "Index tensor must have the same number of dimensions as input tensor".into(),
             ));
@@ -3041,7 +3195,7 @@ impl Tensor {
             Some((&last, axes)) => (axis_offsets(axes)?, last),
             None => (vec![0], (index.numel(), 0)),
         };
-        let positions = index.dense()?;
+        let positions = index.storage_as(DType::Int64)?;
         let positions = positions.cpu_values::<i64>().unwrap_or_default();
         // Negative ones are too large as well.
         let fits = |&position: &i64| (position as u64) < size as u64;
@@ -3153,9 +3307,13 @@ impl Tensor {
         Ok((self.gather(dim, &positions)?, positions))
     }
 
-    /// The sums of all elements up to each one along `dim`; no bool tensors.
+    /// The sums of all elements up to each one along `dim`; no bool tensors. Smaller integers
+    /// give int64.
     pub fn cumsum(&self, dim: isize) -> Result<Self, TensorError> {
         self.validate()?;
+        if category(self.dtype()) == 1 && self.dtype() != DType::Int64 {
+            return self.to(DType::Int64)?.cumsum(dim);
+        }
         let axis = wrap_dim(dim, self.ndim().max(1))?;
         self.cumsum_along(axis, false)?
             .recorded(&[self], |_| Ok(Rule::Cumsum(axis)))
@@ -3189,6 +3347,10 @@ impl Tensor {
                 "std and var only support floating point and complex dtypes".into(),
             ));
         }
+        if self.dtype().is_half() {
+            let single = self.to(DType::Float32)?;
+            return single.var_dims(dims, correction, keepdim)?.to(self.dtype());
+        }
         let mean = self.mean_dims(dims, true)?;
         let count = self.numel() as f64 / mean.numel().max(1) as f64;
         self.sub(&mean)?
@@ -3204,6 +3366,10 @@ impl Tensor {
         correction: f64,
         keepdim: bool,
     ) -> Result<Self, TensorError> {
+        if self.dtype().is_half() {
+            let single = self.to(DType::Float32)?;
+            return single.std_dims(dims, correction, keepdim)?.to(self.dtype());
+        }
         let variance = self.var_dims(dims, correction, keepdim)?;
         if !variance.requires_grad() {
             return variance.sqrt();
@@ -3225,7 +3391,8 @@ impl Tensor {
             // A bool never outranks a tensor; keeping it bool preserves the
             // bool-subtraction errors, and zero-dimensional bool never widens.
             Scalar::Bool(_) => scalar_tensor(scalar, DType::Bool),
-            _ => scalar_tensor(scalar, scalar_promoted(self.dtype(), scalar)),
+            // `elementwise` rounds or wraps the number if necessary.
+            _ => scalar_tensor(scalar, scalar_promoted(self.dtype(), scalar).wide()),
         }
     }
 
@@ -3235,11 +3402,20 @@ impl Tensor {
         operation: BinaryOp,
         reversed: bool,
     ) -> Result<Self, TensorError> {
-        let operand = self.scalar_operand(scalar)?;
+        let mut operand = self.scalar_operand(scalar)?;
+        let dtype = scalar_promoted(self.dtype(), scalar);
+        let exact = matches!(
+            operation,
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::FloorDivide
+        );
+        if dtype.is_half() && !exact {
+            // As in PyTorch, the other operations round the number first.
+            operand = operand.to(dtype)?;
+        }
         if reversed {
-            operand.binary(self, operation)
+            operand.binary_as(self, operation, dtype)
         } else {
-            self.binary(&operand, operation)
+            self.binary_as(&operand, operation, dtype)
         }
     }
 

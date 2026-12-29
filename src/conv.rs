@@ -146,6 +146,11 @@ pub fn conv2d_with(
             ));
         }
     }
+    if input.dtype().is_half() {
+        let wide = |tensor: &Tensor| tensor.to(tensor.dtype().wide());
+        let (weight, bias) = (wide(weight)?, bias.map(wide).transpose()?);
+        return conv2d_with(&wide(input)?, &weight, bias.as_ref(), options)?.to(input.dtype());
+    }
     let kernel = [kernel_height, kernel_width];
     // From the first to the last pixel under the filter.
     let mut span = [0; 2];
@@ -446,7 +451,7 @@ pub fn interpolate2d(
         let step = scale.map_or(old as f64 / new as f64, |scale| 1.0 / scale);
         // PyTorch rounds the places for `Nearest` to float32, and mostly the step as well.
         let nearest = |index: f64| {
-            let step = if small || input.dtype() == DType::Float32 {
+            let step = if small || input.dtype().wide() == DType::Float32 {
                 f64::from(step as f32)
             } else {
                 step

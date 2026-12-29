@@ -103,9 +103,9 @@ cargo run --release --example edits
 | | Works | Missing |
 |---|---|---|
 | Layers | the layers, losses and functions of `torch.nn`: for example `Linear`, convolutions, pooling and padding in 1 to 3 dimensions, all normalizations, `Embedding`, `LSTM`, `GRU`, `RNN` with packed sequences, `MultiheadAttention`, `Transformer`, lazy layers, `CTCLoss`; `nn.init`; `nn.utils` with pruning and parametrizations; your own `Module` classes with hooks | hooks for gradients, `parametrizations.orthogonal` |
-| Training | gradients, all optimizers of `torch.optim` except one, such as `SGD`, `AdamW`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping | gradients of gradients, your own `autograd.Function`, hooks of tensors, mixed precision, `SparseAdam` |
+| Training | gradients, all optimizers of `torch.optim` except one, such as `SGD`, `AdamW`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping | gradients of gradients, your own `autograd.Function`, hooks of tensors, `amp.autocast`, `SparseAdam` |
 | Data | `Dataset`, `DataLoader`, samplers, `random_split`, NumPy arrays | `torchvision`; `num_workers` is accepted, but the samples are loaded in one process |
-| Tensors | `bool`, `int64`, `float32`, `float64`; more than 560 functions, most of them also as methods and in place | other dtypes such as `uint8`, `int32`, `float16` and complex numbers; `linalg` except `norm`, `fft`, `special`, `distributions`, sparse tensors |
+| Tensors | all number types of PyTorch except the complex and quantized ones: `bool`, `int8` to `int64`, `uint8` to `uint64`, `float16`, `bfloat16`, `float32`, `float64`; more than 560 functions, most of them also as methods and in place | complex numbers; `linalg` except `norm`, `fft`, `special`, `distributions`, sparse tensors |
 | Files | `rustorch.save` and `rustorch.load` in PyTorch's `.pt` format, for tensors and `state_dict`s; `safetensors` | whole pickled models, `jit`, `onnx` |
 | Devices | CPU, with several threads | GPU |
 
@@ -113,7 +113,8 @@ Something that is missing raises an error; it is not left out silently. These th
 
 - `from_numpy`, `numpy()` and `expand` make copies, so later changes to one do not reach the other.
 - Layers with `inplace=True` give the right result, but leave their input as it was.
-- `x.int()` gives `int64`, the only integer dtype.
+- Comparing a tensor of a small integer type with a number that does not fit uses the real number: `rustorch.tensor([44], dtype=rustorch.uint8) == 300` is false. PyTorch cuts 300 down to 44 first.
+- Functions with several steps compute `float16` and `bfloat16` in `float32` and round only the result, so the last digit can differ from PyTorch, which rounds in between in some of them.
 - While gradients are recorded, `x += y` works, but changing a part of a tensor through a view, as in `x[0] += y`,
   is an error. `x[0] = x[0] + y` works.
 - `print` shows tensors in another form.

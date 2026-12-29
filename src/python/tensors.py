@@ -66,14 +66,24 @@ class dtype(str):
 
     @property
     def is_floating_point(self):
-        return self.startswith("float")
+        return "float" in self
+
+    @property
+    def is_signed(self):
+        return not self.startswith(("uint", "bool"))
+
+    @property
+    def is_complex(self):
+        return False
 
     @property
     def itemsize(self):
-        return {"bool": 1, "float32": 4}.get(self, 8)
+        return 1 if self == "bool" else int(self.lstrip("abcdefghijklmnopqrstuvwxyz")) // 8
 
 
-DTYPES = {name: dtype(name) for name in ("bool", "int64", "float32", "float64")}
+NAMES = "bool uint8 int8 int16 int32 int64 uint16 uint32 uint64 float16 bfloat16 float32 float64"
+DTYPES = {name: dtype(name) for name in NAMES.split()}
+SHORT_NAMES = {"short": "int16", "int": "int32", "long": "int64", "half": "float16", "float": "float32", "double": "float64"}
 DEVICES = ("cpu", "cuda", "mps", "xpu", "xla", "hpu", "mtia", "meta")
 
 
@@ -107,6 +117,32 @@ PYTHON_DTYPES = {float: "float64", int: "int64", bool: "bool"}
 def as_dtype(value):
     """The name of a dtype. As in PyTorch, `float` means float64."""
     return PYTHON_DTYPES.get(value, value) if isinstance(value, type) else value
+
+
+def floating(tensor):
+    """The tensor itself if it has floats, or else its numbers in the default dtype."""
+    return tensor if tensor.is_floating_point() else tensor.to(rt.get_default_dtype())
+
+
+def in_single(function):
+    """Computes float16 and bfloat16 in float32 and rounds only the result, as the functions of PyTorch do."""
+
+    @functools.wraps(function)
+    def call(*args, **options):
+        input = args[0] if args else next(iter(options.values()), None)
+        dtype = input.dtype if isinstance(input, Tensor) else None
+        if dtype not in ("float16", "bfloat16") or options.get("dtype") is not None:
+            return function(*args, **options)
+        tensors = [value for value in (*args, *options.values()) if isinstance(value, Tensor) and value.is_floating_point()]
+        if any(value.dtype != dtype for value in tensors):
+            return function(*args, **options)
+        convert = lambda value, before, after: value.to(after) if isinstance(value, Tensor) and value.dtype == before else value  # noqa: E731
+        args = [convert(value, dtype, "float32") for value in args]
+        # `out` gets the finished result, so it has to stay the same tensor.
+        result = function(*args, **{name: value if name == "out" else convert(value, dtype, "float32") for name, value in options.items()})
+        return convert(result, "float32", dtype)
+
+    return call
 
 
 def is_device(value):
@@ -164,16 +200,21 @@ def creator(native):
     return create
 
 
-def leaves(data, shape, depth, found, dtypes):
-    """Adds the numbers in nested sequences to `found`, their sizes to `shape`, and the dtypes of NumPy to `dtypes`."""
+def leaves(data, shape, depth, found, dtypes, typed=False):
+    """Adds the numbers in nested sequences to `found`, their sizes to `shape`, and their dtypes to `dtypes`.
+
+    With `typed`, they come from an array or a tensor, whose dtype is there already."""
     if hasattr(data, "dtype"):
-        dtypes.add(str(data.dtype))
+        dtypes.add(str(data.dtype).split(".")[-1])
+        typed = True
     if isinstance(data, Tensor) or hasattr(data, "tolist") and not isinstance(data, numbers.Number):
         data = data.tolist()
     if isinstance(data, (str, bytes, dict, set)) or not (hasattr(data, "__len__") and hasattr(data, "__getitem__")):
         if depth != len(shape):
             raise ValueError("expected sequences of equal length: the data is ragged")
         found.append(data)
+        if not typed:
+            dtypes.add("bool" if isinstance(data, bool) else "int64" if isinstance(data, numbers.Integral) else "default")
         return
     if depth == 64:
         raise ValueError("too many dimensions")
@@ -182,13 +223,15 @@ def leaves(data, shape, depth, found, dtypes):
     elif depth >= len(shape) or shape[depth] != len(data):
         raise ValueError(f"expected sequence of length {shape[depth] if depth < len(shape) else 0} at dim {depth} (got {len(data)})")
     for item in data:
-        leaves(item, shape, depth + 1, found, dtypes)
+        leaves(item, shape, depth + 1, found, dtypes, typed)
 
 
 def from_array(array, dtype=None):
     """A copy of a NumPy array."""
     name = array.dtype.name
     if dtype is not None and name != dtype:
+        if name in DTYPES:
+            return from_array(array).to(dtype)
         array, name = array.astype(dtype), dtype
     if name not in DTYPES:
         raise TypeError(
@@ -213,19 +256,14 @@ def tensor(data, *, dtype=None, device=None, requires_grad=False, pin_memory=Fal
             if not isinstance(value, (numbers.Real, bool)) and not hasattr(value, "__float__"):
                 raise TypeError(f"new(): invalid data type '{type(value).__name__}'")
         if dtype is None:
-            if "float64" in dtypes:
-                dtype = "float64"
-            elif any(not isinstance(value, numbers.Integral) and not is_flag(value) for value in found) or not found:
-                dtype = "float32"
-            else:
-                dtype = "bool" if all(map(is_flag, found)) else "int64"
-        convert = {"bool": bool, "int64": int}.get(dtype, float)
+            names = {rt.get_default_dtype() if name not in DTYPES else name for name in dtypes}
+            dtype = functools.reduce(rt.promote_types, sorted(names)) if found else rt.get_default_dtype()
+        # PyTorch wraps negative numbers in the unsigned dtypes, but only ints, and not in uint64.
+        if dtype.startswith("uint") and any(value < 0 and (dtype == "uint64" or not isinstance(value, numbers.Integral)) for value in found):
+            raise RuntimeError(f"value cannot be converted to type {dtype} without overflow")
+        convert = bool if dtype == "bool" else float if "float" in dtype else int
         result = Tensor([convert(value) for value in found], shape, dtype)
     return finish(result, device, requires_grad)
-
-
-def is_flag(value):
-    return isinstance(value, bool) or type(value).__name__ == "bool_"
 
 
 def as_tensor(data, dtype=None, device=None):
@@ -261,35 +299,68 @@ def randint_like(input, low, high=None, *, dtype=None, device=None, requires_gra
     return finish(rt.randint(low, high, tuple(input.shape)).to(dtype or input.dtype), device, requires_grad)
 
 
-def eye(n, m=None, *, dtype="float32", device=None, requires_grad=False):
+def eye(n, m=None, *, dtype=None, device=None, requires_grad=False):
     rows, columns = rt.arange(n), rt.arange(n if m is None else m)
-    return finish((rows.unsqueeze(1) == columns).to(dtype or "float32"), device, requires_grad)
+    return finish((rows.unsqueeze(1) == columns).to(dtype or rt.get_default_dtype()), device, requires_grad)
 
 
 def linspace(start, end, steps, *, dtype=None, device=None, requires_grad=False):
     if steps < 0:
         raise RuntimeError("number of steps must be non-negative")
-    if dtype == "int64":
+    dtype = as_dtype(dtype) or rt.get_default_dtype()
+    whole = not DTYPES[dtype].is_floating_point
+    if whole:
         start, end = int(start), int(end)
+        if dtype == "uint8":
+            start, end = tensor([start, end], dtype=dtype).tolist()  # Negative numbers wrap.
     start, end = float(start), float(end)
     step = (end - start) / (steps - 1) if steps > 1 else 0.0
     half = steps // 2
+    if dtype in ("float16", "bfloat16") and steps > 1:
+        # Here every step of PyTorch's calculation rounds.
+        first, last = tensor(start, dtype=dtype), tensor(end, dtype=dtype)
+        step, places = (last - first) / (steps - 1), rt.arange(steps)
+        values = rt.where(places < half, first + step * places.to(dtype), last - step * (steps - 1 - places).to(dtype))
+        return finish(values, device, requires_grad)
     values = [start + step * i if i < half or steps == 1 else end - step * (steps - i - 1) for i in range(steps)]
-    values = [int(value) for value in values] if dtype == "int64" else values
-    return tensor(values, dtype=dtype or "float32", device=device, requires_grad=requires_grad)
+    values = [int(value) for value in values] if whole else values
+    return tensor(values, dtype=dtype, device=device, requires_grad=requires_grad)
 
 
 native_randint = rt.randint
 
 
-def randint(*args, dtype="int64", **options):
+def check_range(low, high, dtype):
+    """Random whole numbers from `low` to `high` - 1 have to fit in the dtype."""
+    if dtype == "bool":
+        least, most = 0, 1
+    else:
+        limits = (rt.finfo if DTYPES[dtype].is_floating_point else rt.iinfo)(dtype)
+        least, most = limits.min, limits.max
+    for name, value in (("from", low), ("to - 1", high - 1)):
+        if not least <= value <= most:
+            raise RuntimeError(f"{name} is out of bounds for {dtype}")
+
+
+def randint(*args, dtype=None, **options):
+    dtype, limits = as_dtype(dtype) or "int64", [value for value in args if isinstance(value, int)]
+    low, high = options.get("low", limits[0] if len(limits) > 1 else 0), options.get("high", limits[-1] if limits else None)
+    if dtype != "int64" and high is not None:
+        check_range(low or 0, high, dtype)
     return native_randint(*args, **options).to(dtype)
 
 
 def randperm(
     n, *, generator=None, dtype=None, device=None, requires_grad=False
 ):
-    order = drawn(generator, rt._randperm, n).to(dtype or "int64")
+    dtype = as_dtype(dtype) or "int64"
+    if dtype == "bool" or dtype.startswith("uint") and dtype != "uint8":
+        raise NotImplementedError(f"randperm is not implemented for {dtype}")
+    if dtype == "float16" and n > 2049:
+        raise RuntimeError("n cannot be greater than 2049 for Half type.")
+    if n > 0:
+        check_range(0, n, dtype)
+    order = drawn(generator, rt._randperm, n).to(dtype)
     return finish(order, device, requires_grad)
 
 
@@ -304,6 +375,8 @@ def to_numpy(self, *, force=False):
     """A copy: unlike in PyTorch, later changes to the array do not reach the tensor."""
     if self.requires_grad and not force:
         raise RuntimeError("Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead.")
+    if self.dtype == "bfloat16":
+        raise TypeError("NumPy has no bfloat16. Convert the tensor first, for example with tensor.float()")
     return self.detach().__array__()
 
 
@@ -356,20 +429,24 @@ def topk(self, k, dim=-1, largest=True, sorted=True):
     return Extremes["topk"](*self._sort(dim, largest, k if self.ndim else 1))
 
 
+def flags(self, result):
+    """As in PyTorch, only uint8 gives uint8 instead of bool."""
+    return result.to("uint8") if self.dtype == "uint8" else result
+
+
 def tensor_all(self, dim=None, keepdim=False):
     if not self.numel():
-        found = (self == 0).to("int64").sum(dim, keepdim)
-        return found == 0
-    return (self != 0).to("int64").amin(dim, keepdim) != 0
+        return flags(self, (self == 0).to("int64").sum(dim, keepdim) == 0)
+    return flags(self, (self != 0).to("int64").amin(dim, keepdim) != 0)
 
 
 def tensor_any(self, dim=None, keepdim=False):
     if not self.numel():
-        found = (self != 0).to("int64").sum(dim, keepdim)
-        return found != 0
-    return (self != 0).to("int64").amax(dim, keepdim) != 0
+        return flags(self, (self != 0).to("int64").sum(dim, keepdim) != 0)
+    return flags(self, (self != 0).to("int64").amax(dim, keepdim) != 0)
 
 
+@in_single
 def norm(self, p=2, dim=None, keepdim=False, *, dtype=None):
     x = self if dtype is None else self.to(dtype)
     if p == "nuc":
@@ -441,7 +518,14 @@ def random_fill(create, normal):
             raise RuntimeError(f"normal expects std >= 0.0, but found std {second}")
         if not normal and first > second:
             raise RuntimeError(f"uniform_ expects to return a [from, to) range, but found from={first} > to={second}")
-        numbers = create(tuple(self.shape), dtype=self.dtype, generator=generator)
+        # PyTorch computes a few normal numbers in float64, whatever the dtype.
+        few = normal and self.numel() < 16
+        numbers = create(tuple(self.shape), dtype="float64" if few else self.dtype, generator=generator)
+        if self.dtype in ("float16", "bfloat16") and not few:
+            # The settings and the width round before the calculation.
+            first, second = tensor([first, second], dtype=self.dtype).tolist()
+            if not normal:
+                return copy_(self, numbers.float() * float(tensor(second - first, dtype=self.dtype)) + first)
         return copy_(self, numbers * second + first if normal else numbers * (second - first) + first)
 
     return fill
@@ -499,7 +583,7 @@ def install():
         "new_zeros": lambda self, *size, **options: rt.zeros(*size, **{"dtype": self.dtype, **options}),
         "new_ones": lambda self, *size, **options: rt.ones(*size, **{"dtype": self.dtype, **options}),
     }
-    for key, dtype_name in (("float", "float32"), ("double", "float64"), ("long", "int64"), ("bool", "bool")):
+    for key, dtype_name in {**SHORT_NAMES, "byte": "uint8", "char": "int8", "bfloat16": "bfloat16", "bool": "bool"}.items():
         methods[key] = lambda self, memory_format=None, dtype_name=dtype_name: self.to(dtype_name)
     for key, method in methods.items():
         setattr(Tensor, key, method)
@@ -532,6 +616,8 @@ def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
         raise RuntimeError("rtol and atol must be greater than or equal to zero")
     if input.dtype == "bool":
         return input == other
+    if not input.is_floating_point():
+        input, other = input.long(), other.long()  # The difference may not fit in the dtype.
     close = (input == other) | (((input - other).abs() <= atol + (rtol * other).abs()) & other.isfinite())
     return close | (input.isnan() & other.isnan()) if equal_nan else close
 

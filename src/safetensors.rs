@@ -1,8 +1,8 @@
 //! Saving and loading tensors in the safetensors format: the length of a JSON header, the
 //! header with each tensor's dtype, shape and position, then the little-endian data.
 
-use crate::backend::reserve;
-use crate::{DType, Element, Tensor, TensorError, layout};
+use crate::backend::{Bytes, for_dtype, reserve};
+use crate::{DType, Tensor, TensorError, layout};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -73,7 +73,7 @@ pub fn load_safetensors(path: impl AsRef<Path>) -> io::Result<Vec<(String, Tenso
     for entry in &entries {
         let bytes = layout(&entry.shape)
             .ok()
-            .and_then(|(count, _)| count.checked_mul(width(entry.dtype)));
+            .and_then(|(count, _)| count.checked_mul(entry.dtype.size()));
         let (start, stop) = entry.range;
         if start != end || bytes.and_then(|bytes| start.checked_add(bytes)) != Some(stop) {
             return Err(invalid(&format!(
@@ -91,12 +91,7 @@ pub fn load_safetensors(path: impl AsRef<Path>) -> io::Result<Vec<(String, Tenso
         name, dtype, shape, ..
     } in entries
     {
-        let tensor = match dtype {
-            DType::Bool => read(&mut file, shape, |[byte]: [u8; 1]| byte != 0),
-            DType::Int64 => read(&mut file, shape, i64::from_le_bytes),
-            DType::Float32 => read(&mut file, shape, f32::from_le_bytes),
-            DType::Float64 => read(&mut file, shape, f64::from_le_bytes),
-        }?;
+        let tensor = for_dtype!(dtype, T => read::<T, { size_of::<T>() }>(&mut file, shape))?;
         tensors.push((name, tensor));
     }
     Ok(tensors)
@@ -113,22 +108,34 @@ fn failed(error: TensorError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 
-fn width(dtype: DType) -> usize {
-    match dtype {
-        DType::Bool => 1,
-        DType::Float32 => 4,
-        DType::Int64 | DType::Float64 => 8,
+/// The dtypes and their names in files, in the order of the official implementation.
+const NAMES: [(DType, &str); 13] = [
+    (DType::UInt64, "U64"),
+    (DType::Int64, "I64"),
+    (DType::Float64, "F64"),
+    (DType::Float32, "F32"),
+    (DType::UInt32, "U32"),
+    (DType::Int32, "I32"),
+    (DType::BFloat16, "BF16"),
+    (DType::Float16, "F16"),
+    (DType::UInt16, "U16"),
+    (DType::Int16, "I16"),
+    (DType::Int8, "I8"),
+    (DType::UInt8, "U8"),
+    (DType::Bool, "BOOL"),
+];
+
+/// Files are little-endian. The same function converts in both directions.
+fn little_endian<const N: usize>(mut bytes: [u8; N]) -> [u8; N] {
+    if cfg!(target_endian = "big") {
+        bytes.reverse();
     }
+    bytes
 }
 
 /// The header, and the tensors in the order of the official implementation.
 fn plan<'a>(tensors: &[(&'a str, &'a Tensor)]) -> io::Result<(String, Vec<&'a Tensor>)> {
-    let rank = |dtype| match dtype {
-        DType::Int64 => 0,
-        DType::Float64 => 1,
-        DType::Float32 => 2,
-        DType::Bool => 3,
-    };
+    let rank = |dtype| NAMES.iter().position(|&(other, _)| other == dtype);
     let mut tensors = tensors.to_vec();
     tensors.sort_by_key(|&(name, tensor)| (rank(tensor.dtype()), name));
     let mut names = HashSet::new();
@@ -140,8 +147,8 @@ fn plan<'a>(tensors: &[(&'a str, &'a Tensor)]) -> io::Result<(String, Vec<&'a Te
                 "tensor name \"{name}\" is reserved or used twice"
             ))));
         }
-        let (dtype, width) = (tensor.dtype(), width(tensor.dtype()));
-        let stop = start + tensor.numel() * width;
+        let dtype = tensor.dtype();
+        let stop = start + tensor.numel() * dtype.size();
         let shape: Vec<_> = tensor.shape.iter().map(usize::to_string).collect();
         if start > 0 || names.len() > 1 {
             header.push(',');
@@ -149,12 +156,7 @@ fn plan<'a>(tensors: &[(&'a str, &'a Tensor)]) -> io::Result<(String, Vec<&'a Te
         quote(name, &mut header);
         header.push_str(&format!(
             ":{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{start},{stop}]}}",
-            match dtype {
-                DType::Bool => "BOOL",
-                DType::Int64 => "I64",
-                DType::Float32 => "F32",
-                DType::Float64 => "F64",
-            },
+            rank(dtype).map_or("", |rank| NAMES[rank].1),
             shape.join(",")
         ));
         start = stop;
@@ -193,21 +195,17 @@ fn write(file: File, header: &str, tensors: &[&Tensor]) -> io::Result<()> {
     file.write_all(&(header.len() as u64).to_le_bytes())?;
     file.write_all(header.as_bytes())?;
     for tensor in tensors {
-        match tensor.dtype() {
-            DType::Bool => write_values(&mut file, tensor, |value: bool| [u8::from(value)]),
-            DType::Int64 => write_values(&mut file, tensor, i64::to_le_bytes),
-            DType::Float32 => write_values(&mut file, tensor, f32::to_le_bytes),
-            DType::Float64 => write_values(&mut file, tensor, f64::to_le_bytes),
-        }?;
+        for_dtype!(tensor.dtype(), T => {
+            write_values::<T, { size_of::<T>() }>(&mut file, tensor)
+        })?;
     }
     // Reports errors that only appear when the data reaches the disk.
     file.into_inner()?.sync_all()
 }
 
-fn write_values<T: Element, const N: usize>(
+fn write_values<T: Bytes<N>, const N: usize>(
     file: &mut impl Write,
     tensor: &Tensor,
-    bytes: impl Fn(T) -> [u8; N],
 ) -> io::Result<()> {
     let data = tensor.dense().map_err(failed)?;
     let values = data
@@ -216,16 +214,19 @@ fn write_values<T: Element, const N: usize>(
     let mut buffer = Vec::with_capacity(CHUNK * N);
     for chunk in values.chunks(CHUNK) {
         buffer.clear();
-        buffer.extend(chunk.iter().flat_map(|&value| bytes(value)));
+        buffer.extend(
+            chunk
+                .iter()
+                .flat_map(|&value| little_endian(value.to_bytes())),
+        );
         file.write_all(&buffer)?;
     }
     Ok(())
 }
 
-fn read<T: Element, const N: usize>(
+fn read<T: Bytes<N>, const N: usize>(
     file: &mut impl Read,
     shape: Vec<usize>,
-    value: impl Fn([u8; N]) -> T,
 ) -> io::Result<Tensor> {
     let count = layout(&shape).map_err(failed)?.0;
     let mut values = reserve(count).map_err(failed)?;
@@ -233,7 +234,13 @@ fn read<T: Element, const N: usize>(
     while values.len() < count {
         let bytes = &mut buffer[..CHUNK.min(count - values.len()) * N];
         file.read_exact(bytes)?;
-        values.extend(bytes.as_chunks::<N>().0.iter().map(|&bytes| value(bytes)));
+        values.extend(
+            bytes
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .map(|&bytes| T::from_bytes(little_endian(bytes))),
+        );
     }
     Tensor::from_vec(values, shape).map_err(failed)
 }
@@ -274,16 +281,10 @@ impl Parser<'_> {
             let (Some(dtype), Some(shape), Some(range)) = (dtype, shape, range) else {
                 return Err(invalid(&format!("tensor \"{name}\" is incomplete")));
             };
-            let dtype = match dtype.as_str() {
-                "BOOL" => DType::Bool,
-                "I64" => DType::Int64,
-                "F32" => DType::Float32,
-                "F64" => DType::Float64,
-                _ => {
-                    return Err(failed(TensorError(format!(
-                        "tensor \"{name}\" has the unsupported dtype {dtype}"
-                    ))));
-                }
+            let Some(&(dtype, _)) = NAMES.iter().find(|(_, code)| *code == dtype) else {
+                return Err(failed(TensorError(format!(
+                    "tensor \"{name}\" has the unsupported dtype {dtype}"
+                ))));
             };
             let &[start, stop] = range.as_slice() else {
                 return Err(invalid("data_offsets must have two numbers"));

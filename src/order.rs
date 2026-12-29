@@ -1,6 +1,7 @@
 //! Sorting rows, and finding only their first elements.
 
-use crate::backend::{COSTLY, Element, reserve};
+use crate::backend::{COSTLY, Element, for_dtype, reserve};
+use crate::half::{Bf16, F16};
 use crate::threads::{collect_rows, no_output};
 use crate::{DType, TensorError};
 
@@ -54,7 +55,19 @@ macro_rules! rank_float {
     };
 }
 
+/// Whole numbers of at most 32 bits.
+macro_rules! rank_small {
+    ($($type:ty),*) => {$(
+        // Moves the negative numbers below the others.
+        rank!($type, u32, u64, |x| (i64::from(x) + if <$type>::MIN == 0 { 0 } else { 1 << 31 }) as u32);
+    )*};
+}
+
 rank!(bool, u32, u64, |x| u32::from(x));
+rank_small!(u8, i8, i16, i32, u16, u32);
+rank!(u64, u64, u128, |x| x);
+rank!(F16, u32, u64, |x| x.to_f32().key(false));
+rank!(Bf16, u32, u64, |x| x.to_f32().key(false));
 rank!(i64, u64, u128, |x| x as u64 ^ 1 << 63);
 rank_float!(f32, i32, u32, u64);
 rank_float!(f64, i64, u64, u128);
@@ -101,15 +114,10 @@ pub(crate) fn first_positions(
         })
     }
     // Four bytes for a position are enough for the short dtypes, except in rows of 16 GB.
-    if u32::try_from(len).is_err() && matches!(storage.dtype(), DType::Bool | DType::Float32) {
+    if u32::try_from(len).is_err() && storage.dtype().size() < 8 {
         return first_positions(&storage.cast(DType::Float64)?, len, count, descending);
     }
-    match storage.dtype() {
-        DType::Bool => run::<bool>(storage.cpu_values(), len, count, descending),
-        DType::Int64 => run::<i64>(storage.cpu_values(), len, count, descending),
-        DType::Float32 => run::<f32>(storage.cpu_values(), len, count, descending),
-        DType::Float64 => run::<f64>(storage.cpu_values(), len, count, descending),
-    }
+    for_dtype!(storage.dtype(), T => run::<T>(storage.cpu_values(), len, count, descending))
 }
 
 /// Fill `list` with the first `count` elements of `row`, in order. Most elements of a long row are

@@ -50,7 +50,7 @@ class UninitializedParameter(Uninitialized, nn.Parameter):
 
     def __new__(cls, requires_grad=True, device=None, dtype=None):
         on_cpu(device)
-        return nn.Parameter.__new__(cls, rt.zeros(0, dtype=dtype or "float32"), requires_grad)
+        return nn.Parameter.__new__(cls, rt.zeros(0, dtype=dtype or rt.get_default_dtype()), requires_grad)
 
 
 class UninitializedBuffer(Uninitialized, Tensor):
@@ -59,7 +59,7 @@ class UninitializedBuffer(Uninitialized, Tensor):
     def __new__(cls, requires_grad=False, device=None, dtype=None, persistent=True):
         on_cpu(device)
         result = Tensor.__new__(cls, [])
-        result._become(rt.zeros(0, dtype=dtype or "float32"))
+        result._become(rt.zeros(0, dtype=dtype or rt.get_default_dtype()))
         result.persistent, result._is_buffer = persistent, True
         return result
 
@@ -136,7 +136,7 @@ class LazyModuleMixin:
             old = getattr(self, name)
             if old is not None:
                 kind = UninitializedParameter if isinstance(old, nn.Parameter) else UninitializedBuffer
-                setattr(self, name, kind(dtype=dtype or "float32"))
+                setattr(self, name, kind(dtype=dtype or rt.get_default_dtype()))
 
     def reset_parameters(self):
         if not self.has_uninitialized_params():
@@ -241,8 +241,8 @@ class Bilinear(Module):
         if in1_features <= 0:
             raise ValueError(f"in1_features must be > 0, but got {in1_features}")
         self.in1_features, self.in2_features, self.out_features = in1_features, in2_features, out_features
-        self.weight = nn.Parameter(rt.zeros(out_features, in1_features, in2_features, dtype=dtype or "float32"))
-        set_optional(self, "bias", rt.zeros(out_features, dtype=dtype or "float32") if bias else None)
+        self.weight = nn.Parameter(rt.zeros(out_features, in1_features, in2_features, dtype=dtype or rt.get_default_dtype()))
+        set_optional(self, "bias", rt.zeros(out_features, dtype=dtype or rt.get_default_dtype()) if bias else None)
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -296,7 +296,7 @@ class RMSNorm(Module):
         on_cpu(device)
         self.normalized_shape = (normalized_shape,) if isinstance(normalized_shape, int) else tuple(normalized_shape)
         self.eps, self.elementwise_affine = eps, elementwise_affine
-        set_optional(self, "weight", rt.ones(self.normalized_shape, dtype=dtype or "float32") if elementwise_affine else None)
+        set_optional(self, "weight", rt.ones(self.normalized_shape, dtype=dtype or rt.get_default_dtype()) if elementwise_affine else None)
 
     def reset_parameters(self):
         if self.elementwise_affine:

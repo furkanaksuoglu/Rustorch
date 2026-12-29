@@ -8,8 +8,7 @@ from collections import namedtuple
 from types import MappingProxyType
 
 import rustorch._native as rt
-from rustorch._operations import no_dtype
-from rustorch._tensors import DTYPES, Tensor, drawn, full, no_grad, not_available, submodule, target, tensor
+from rustorch._tensors import DTYPES, Tensor, drawn, full, in_single, no_grad, not_available, submodule, target, tensor
 
 nn = rt.nn
 F = nn.functional
@@ -310,7 +309,7 @@ def install_module():
     methods = {
         "to": lambda self, *args, **options: convert(self, target(args, **options)), "cpu": lambda self: self, "cuda": not_available,
         "float": lambda self: convert(self, "float32"), "double": lambda self: convert(self, "float64"), "apply": apply,
-        "state_dict": state_dict, "zero_grad": zero_grad, "half": no_dtype("float16", "float()"), "share_memory": lambda self: self,
+        "state_dict": state_dict, "zero_grad": zero_grad, "half": lambda self: convert(self, "float16"), "bfloat16": lambda self: convert(self, "bfloat16"), "share_memory": lambda self: self,
         "type": lambda self, dtype: convert(self, dtype), "compile": lambda self, *args, **options: None,
         "get_parameter": lambda self, target: dict(self.named_parameters())[target], "get_buffer": lambda self, target: dict(self.named_buffers())[target],
         "children": lambda self: (child for _, child in self.named_children()), "modules": lambda self: (module for _, module in self.named_modules()),
@@ -323,7 +322,7 @@ def install_module():
         ),
         "register_load_state_dict_post_hook": hook_adder("loaded"), "load_state_dict": load_state_dict, "get_extra_state": get_extra_state,
         "set_extra_state": set_extra_state, "set_submodule": set_submodule, "named_modules": named_modules, "_apply": change_all,
-        "to_empty": lambda self, *, device, recurse=True: on_cpu(device) or self, "bfloat16": no_dtype("bfloat16", "float()"),
+        "to_empty": lambda self, *, device, recurse=True: on_cpu(device) or self,
         "_get_name": lambda self: type(self).__name__, "_version": 1, "dump_patches": False, "call_super_init": False,
     }
     for key, method in methods.items():
@@ -430,7 +429,7 @@ def reset_scale(self):
 
 
 def random_weights(layer, shape, bias, dtype):
-    weight, bias = rt._random_parameters(shape, bias, dtype or "float32")
+    weight, bias = rt._random_parameters(shape, bias, dtype or rt.get_default_dtype())
     layer.weight = nn.Parameter(weight)
     set_optional(layer, "bias", bias)
 
@@ -548,7 +547,7 @@ class Embedding(Module):
         self.padding_idx, self.max_norm, self.norm_type = padding_idx, max_norm, norm_type
         self.scale_grad_by_freq, self.sparse = scale_grad_by_freq, sparse
         if _weight is None:
-            self.weight = nn.Parameter(rt.randn(num_embeddings, embedding_dim, dtype=dtype or "float32"), requires_grad=not _freeze)
+            self.weight = nn.Parameter(rt.randn(num_embeddings, embedding_dim, dtype=dtype or rt.get_default_dtype()), requires_grad=not _freeze)
             if padding_idx is not None:
                 self.weight.data[padding_idx] = 0
         elif tuple(_weight.shape) != (num_embeddings, embedding_dim):
@@ -587,7 +586,7 @@ class LayerNorm(Module):
         on_cpu(device)
         self.normalized_shape = (normalized_shape,) if isinstance(normalized_shape, int) else tuple(normalized_shape)
         self.eps, self.elementwise_affine = eps, elementwise_affine
-        shape, dtype = self.normalized_shape, dtype or "float32"
+        shape, dtype = self.normalized_shape, dtype or rt.get_default_dtype()
         set_optional(self, "weight", rt.ones(shape, dtype=dtype) if elementwise_affine else None)
         set_optional(self, "bias", rt.zeros(shape, dtype=dtype) if elementwise_affine and bias else None)
 
@@ -617,7 +616,7 @@ class BatchNorm(Module):
         on_cpu(device)
         self.num_features, self.eps, self.momentum = num_features, eps, momentum
         self.affine, self.track_running_stats = affine, track_running_stats
-        ones, zeros = (create(num_features, dtype=dtype or "float32") for create in (rt.ones, rt.zeros))
+        ones, zeros = (create(num_features, dtype=dtype or rt.get_default_dtype()) for create in (rt.ones, rt.zeros))
         set_optional(self, "weight", ones if affine else None)
         set_optional(self, "bias", zeros if affine else None)
         self.register_buffer("running_mean", zeros.clone() if track_running_stats else None)
@@ -794,11 +793,13 @@ def leaky_relu(input, negative_slope=0.01, inplace=False):
     return input._leaky_relu(negative_slope)
 
 
+@in_single
 def elu(input, alpha=1.0, inplace=False):
     # The other branch must not reach the exponential, or its infinity would spoil the gradient.
     return rt.where(input > 0, input, alpha * (input.clamp(max=0).exp() - 1))
 
 
+@in_single
 def silu(input, inplace=False):
     return input * input.sigmoid()
 
@@ -813,19 +814,23 @@ def hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     return rt.where(outside, input.detach().clamp(min_val, max_val), input)
 
 
+@in_single
 def hardsigmoid(input, inplace=False):
     return hardtanh(input + 3, 0.0, 6.0) / 6
 
 
+@in_single
 def hardswish(input, inplace=False):
     return input._hardswish()
 
 
+@in_single
 def softplus(input, beta=1.0, threshold=20.0):
     scaled = input * beta
     return rt.where(scaled > threshold, input, (1 + scaled.clamp(max=threshold).exp()).log() / beta)
 
 
+@in_single
 def gelu(input, approximate="none"):
     return native_gelu(input, approximate=approximate)
 
@@ -844,6 +849,9 @@ def reduced(losses, reduction):
 
 def class_losses(input, target, weight, ignore_index, reduction, smoothing=0.0):
     """The losses of log-probabilities for the classes in `target`."""
+    if target.dtype not in ("int64", "uint8"):
+        raise RuntimeError(f"expected scalar type Long but found {target.dtype}")
+    target = target.long()
     dim = min(input.ndim, 2) - 1
     kept = target != ignore_index
     index = rt.where(kept, target, 0).unsqueeze(dim)
@@ -862,6 +870,7 @@ native_cross_entropy = F.cross_entropy
 native_mse_loss = F.mse_loss
 
 
+@in_single
 def cross_entropy(input, target, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean", label_smoothing=0.0):
     if not 0.0 <= label_smoothing <= 1.0:
         raise ValueError(f"label_smoothing must be between 0.0 and 1.0. Got: {label_smoothing}")
@@ -874,12 +883,14 @@ def cross_entropy(input, target, weight=None, size_average=None, ignore_index=-1
             losses = losses * weight.reshape((-1,) + (1,) * (input.ndim - dim - 1))
         losses = losses.sum(dim)
         return losses.sum() / (input.numel() / classes) if reduction == "mean" else reduced(losses, reduction)
+    target = target.long() if target.dtype == "uint8" else target
     if weight is None and label_smoothing == 0:
         return native_cross_entropy(input, target, ignore_index=ignore_index, reduction=reduction)
     native_cross_entropy(input.detach(), target, ignore_index=ignore_index, reduction="none")  # Checks the arguments.
     return class_losses(input.log_softmax(min(input.ndim, 2) - 1), target, weight, ignore_index, reduction, label_smoothing)
 
 
+@in_single
 def nll_loss(input, target, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean"):
     return class_losses(input, target, weight, ignore_index, reduction)
 
@@ -895,23 +906,27 @@ def weighted_mean(losses, input, weight, reduction):
     return losses.sum() / weight.sum() if reduction == "mean" else reduced(losses, reduction)
 
 
+@in_single
 def mse_loss(input, target, size_average=None, reduce=None, reduction="mean", weight=None):
     if weight is not None:
         return weighted_mean((input - target).square(), input, weight, reduction)
     return native_mse_loss(input, target, reduction=reduction)
 
 
+@in_single
 def l1_loss(input, target, size_average=None, reduce=None, reduction="mean", weight=None):
     distance = (input - target).abs()
     return reduced(distance, reduction) if weight is None else weighted_mean(distance, input, weight, reduction)
 
 
+@in_single
 def huber_loss(input, target, reduction="mean", delta=1.0, weight=None):
     distance = (input - target).abs()
     losses = rt.where(distance < delta, 0.5 * distance.square(), delta * (distance - 0.5 * delta))
     return reduced(losses if weight is None else weighted(losses, input, weight), reduction)
 
 
+@in_single
 def smooth_l1_loss(input, target, size_average=None, reduce=None, reduction="mean", beta=1.0):
     return huber_loss(input, target, reduction, beta) / beta if beta else l1_loss(input, target, reduction=reduction)
 
@@ -921,6 +936,7 @@ def same_size(input, target):
         raise ValueError(f"Target size ({target.shape}) must be the same as input size ({input.shape})")
 
 
+@in_single
 def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=None, reduction="mean"):
     same_size(input, target)
     if input.numel() and not bool(((input >= 0) & (input <= 1)).all()):
@@ -929,6 +945,7 @@ def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=N
     return reduced(losses if weight is None else losses * weight, reduction)
 
 
+@in_single
 def binary_cross_entropy_with_logits(input, target, weight=None, size_average=None, reduce=None, reduction="mean", pos_weight=None):
     same_size(input, target)
     # log(1 + exp(-input)) without an infinity.
@@ -949,6 +966,7 @@ def one_hot(tensor, num_classes=-1):
     return (tensor.unsqueeze(-1) == rt.arange(num_classes)).long()
 
 
+@in_single
 def normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
     result = input / input.norm(p, dim, True).clamp(min=eps)
     return result if out is None else out.copy_(result)

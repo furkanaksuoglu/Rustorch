@@ -1,4 +1,4 @@
-use rustorch::{DType, Tensor};
+use rustorch::{DType, F16, Tensor};
 
 #[test]
 fn constructors_record_their_dtype() {
@@ -104,12 +104,32 @@ fn matmul_requires_matching_dtypes() {
 }
 
 #[test]
+fn small_dtypes_go_around_and_round_once() {
+    let bytes = Tensor::from_vec(vec![250u8, 3], vec![2]).unwrap();
+    let sum = bytes.add_scalar(10i64).unwrap();
+    assert_eq!(sum.cpu_values::<u8>().unwrap(), &[4, 13]);
+    let total = bytes.sum().unwrap();
+    assert_eq!(total.cpu_values::<i64>().unwrap(), &[253]);
+    let signed = Tensor::from_vec(vec![-1i8, 3], vec![2]).unwrap();
+    let mixed = bytes.add(&signed).unwrap();
+    assert_eq!(mixed.cpu_values::<i16>().unwrap(), &[249, 6]);
+
+    let halves = Tensor::new(vec![0.1, 70000.0], vec![2]).unwrap();
+    let halves = halves.to(DType::Float16).unwrap();
+    let values = halves.cpu_values::<F16>().unwrap();
+    let bits: Vec<u16> = values.iter().map(|half| half.to_bits()).collect();
+    assert_eq!(bits, [0x2e66, 0x7c00]);
+    let brain = Tensor::ones_dtype(vec![2], DType::BFloat16).unwrap();
+    assert_eq!(halves.add(&brain).unwrap().dtype(), DType::Float32);
+}
+
+#[test]
 fn dtype_names_and_repr() {
     for dtype in DType::ALL {
         assert_eq!(dtype.name().parse::<DType>().unwrap(), dtype);
         assert_eq!(dtype.to_string(), dtype.name());
     }
-    assert!("float16".parse::<DType>().is_err());
+    assert!("complex64".parse::<DType>().is_err());
 
     let floats = Tensor::new(vec![1.5], vec![1]).unwrap();
     assert_eq!(

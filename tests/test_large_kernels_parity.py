@@ -217,14 +217,18 @@ def test_gelu_is_accurate():
     assert ((result - exact).abs() <= 6e-7).all()
     positive = x > 0
     assert ((result - exact).abs() / exact)[positive].max() < 5e-7
-    for lib in (torch, rustorch):
-        assert str(F[lib].gelu(lib.tensor([NAN, INF, 0.0, 100.0])).tolist()) == "[nan, inf, 0.0, 100.0]"
+    # PyTorch is not asked: on some Intel and AMD processors its answer for infinity is NaN.
+    assert str(F[rustorch].gelu(rustorch.tensor([NAN, INF, 0.0, 100.0])).tolist()) == "[nan, inf, 0.0, 100.0]"
 
 
 @pytest.mark.parametrize("name", ["maximum", "minimum"])
 def test_extremes_of_unusual_pairs(name):
     numbers = [NAN, -NAN, INF, -INF, 0.0, -0.0, 1.0, -1.0]
-    pairs = [(a, b) for a in numbers for b in numbers]
+    # Of two zeros with different signs, PyTorch takes the second one on Intel and AMD.
+    mixed = ["(0.0, -0.0)", "(-0.0, 0.0)"]
+    pairs = [(a, b) for a in numbers for b in numbers if repr((a, b)) not in mixed]
     left, right = zip(*pairs, strict=True)
     results = [getattr(lib, name)(lib.tensor(left), lib.tensor(right)).tolist() for lib in (torch, rustorch)]
     assert repr(results[0]) == repr(results[1])
+    zeros = getattr(rustorch, name)(rustorch.tensor([0.0, -0.0]), rustorch.tensor([-0.0, 0.0]))
+    assert repr(zeros.tolist()) == ("[0.0, 0.0]" if name == "maximum" else "[-0.0, -0.0]")

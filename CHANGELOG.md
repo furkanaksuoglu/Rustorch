@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — Distributions and special functions
+
+- `rustorch.distributions` with everything PyTorch has there: 42 distributions such as `Normal`, `Categorical`, `Gamma`, `Dirichlet`, `MultivariateNormal`, `Wishart` and `MixtureSameFamily`, all transforms and constraints, `biject_to`, `transform_to`, `kl_divergence` for all pairs of PyTorch, and `register_kl` for your own. Samples have gradients wherever PyTorch has them.
+- `rustorch.special` with all 56 functions of PyTorch, such as `i0e`, `erfcx`, `ndtri`, `log_ndtr`, `zeta`, the Bessel functions, `airy_ai` and the Chebyshev, Hermite, Laguerre and Legendre polynomials.
+- **Changed:** `poisson`, `binomial`, `geometric_`, `log_normal_` and the samples of all distributions are the same as in PyTorch for the same `manual_seed`. Before, the first four gave other numbers. Exceptions: `Wishart`, and `Exponential`, `Bernoulli`, `Pareto`, `Weibull` and a single sample of `Categorical` where PyTorch uses Intel's MKL, as on most Linux and Windows computers.
+- **Changed:** `backward` through a function without a derivative raises `NotImplementedError`, as in PyTorch, and no longer `ValueError`.
+- Fixed: `zeta` with huge exponents was nan, `softplus` of numbers below -30 lost its digits and became 0, and `binomial` was not exact for counts above a billion.
+- Different from PyTorch 2.9.1, whose results are wrong there: `Wishart` draws samples again if they are singular, not if they are good, and its `kl_divergence` is never negative. `Kumaraswamy.mode` is a number, and `Weibull.mode` is 0 for concentrations below 1. `GeneralizedPareto` takes `float64`. `kl_divergence` from `Pareto` to `Normal` marks the right rows as infinite. The Bessel functions `j0`, `j1`, `y0`, `y1` and `airy_ai` are exact near their zeros, `ndtr` is not 0 for numbers below -6, `i0` and `i1` of infinity are infinite and not nan, and the gradients of `log_ndtr` and of samples of `Gamma`, `Beta` and `Dirichlet` have more correct digits.
+- Slower than PyTorch: the gradients of samples of `Gamma`, `Beta`, `Dirichlet` and those that use them, about 2 to 10 times, because they are computed to 8 digits and not to 4.
+- Missing: gradients of `ExponentialFamily.entropy` and of the general `kl_divergence` for your own subclasses of `ExponentialFamily`, which need gradients of gradients. `backward` raises an error there. The distributions of PyTorch have formulas of their own and are not affected.
+
 ## Unreleased — Linear algebra
 
 - `rustorch.linalg` with all functions of PyTorch except `eig` and `eigvals`, whose results are complex numbers: equations (`solve`, `lstsq`, `solve_triangular`, `lu_solve`, `ldl_solve`), decompositions (`svd`, `eigh`, `qr`, `lu`, `cholesky`, `ldl_factor`), `inv`, `pinv`, `det`, `slogdet`, `matrix_exp`, `matrix_rank`, `cond`, all matrix norms and others. They work on batches, and have gradients wherever PyTorch has them.

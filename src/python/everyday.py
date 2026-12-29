@@ -7,7 +7,7 @@ import types
 import warnings
 
 import rustorch._native as rt
-from rustorch import _blocks, _data, _functional, _functions, _helpers, _layers, _linalg, _modules, _operations, _optim, _sequences, _tensors
+from rustorch import _blocks, _data, _distributions, _functional, _functions, _helpers, _layers, _linalg, _special, _modules, _operations, _optim, _sequences, _tensors
 from rustorch._files import load, save
 from rustorch._tensors import no_grad, submodule
 
@@ -191,6 +191,8 @@ def install():
     rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
     _functions.install()
     _linalg.install()
+    _special.install()
+    _distributions.install()
     _modules.refuse_uninitialized()
     name_functions()
     # `rustorch.nothing` then says where to look.

@@ -2,6 +2,7 @@
 
 use crate::backend::reserve;
 use crate::half::{Bf16, F16};
+use crate::special::ln_gamma;
 use crate::{DType, Element, Tensor, TensorError, layout};
 use std::f64::consts::PI;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -301,7 +302,186 @@ pub(crate) fn random_seed() -> u64 {
     with_generator(|generator| generator.below(1 << 63))
 }
 
+/// A distribution whose samples need a varying number of random numbers. Each has one or two
+/// parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Draw {
+    /// By shape, for the scale 1.
+    Gamma,
+    /// By rate.
+    Poisson,
+    /// By the number of tries and the probability.
+    Binomial,
+    /// By mean and spread.
+    Normal,
+}
+
+/// The method of Marsaglia and Tsang.
+fn gamma(generator: &mut Generator, shape: f64) -> f64 {
+    if shape == 0.0 || !shape.is_finite() {
+        return shape;
+    }
+    let mut scale = 1.0;
+    let mut shape = shape;
+    if shape < 1.0 {
+        scale = (1.0 - generator.uniform_f64()).powf(1.0 / shape);
+        shape += 1.0;
+    }
+    // PyTorch also rounds this third to float32.
+    let d = shape - f64::from(1.0f32 / 3.0);
+    let c = 1.0 / (9.0 * d).sqrt();
+    // With nan, nothing would ever be accepted.
+    if !(d.is_finite() && d > 0.0) {
+        return f64::NAN;
+    }
+    loop {
+        let x = generator.normal();
+        let root = 1.0 + c * x;
+        if root <= 0.0 {
+            continue;
+        }
+        let cube = root * root * root;
+        let uniform = 1.0 - generator.uniform_f64();
+        let square = x * x;
+        if uniform < 1.0 - 0.0331 * square * square
+            || uniform.ln() < 0.5 * square + d * (1.0 - cube + cube.ln())
+        {
+            return scale * d * cube;
+        }
+    }
+}
+
+/// Hörmann's transformed rejection: numbers around `center`, until `accept` takes one. It gets the
+/// number and the logarithm of the height there.
+fn transformed_rejection(
+    generator: &mut Generator,
+    center: f64,
+    [a, b, quick, height]: [f64; 4],
+    mut accept: impl FnMut(f64, f64) -> bool,
+) -> f64 {
+    loop {
+        let u = generator.uniform_f64() - 0.5;
+        let v = generator.uniform_f64();
+        let edge = 0.5 - u.abs();
+        let k = ((2.0 * a / edge + b) * u + center).floor();
+        if edge >= 0.07 && v <= quick {
+            return k;
+        }
+        if k >= 0.0 && accept(k, (v * height / (a / (edge * edge) + b)).ln()) {
+            return k;
+        }
+    }
+}
+
+fn poisson(generator: &mut Generator, rate: f64) -> f64 {
+    if rate.is_nan() {
+        return rate;
+    }
+    if rate >= 10.0 {
+        let b = 0.931 + 2.53 * rate.sqrt();
+        let shape = [
+            -0.059 + 0.02483 * b,
+            b,
+            0.9277 - 3.6224 / (b - 2.0),
+            1.1239 + 1.1328 / (b - 3.4),
+        ];
+        return transformed_rejection(generator, rate + 0.43, shape, |k, height| {
+            height <= k * rate.ln() - rate - ln_gamma(k + 1.0)
+        });
+    }
+    if rate == 0.0 {
+        return 0.0;
+    }
+    let (limit, mut product, mut count) = ((-rate).exp(), 1.0, 0.0);
+    loop {
+        product *= generator.uniform_f64();
+        if product <= limit {
+            return count;
+        }
+        count += 1.0;
+    }
+}
+
+/// The logarithm of `k!` without the large parts that `binomial` adds together.
+fn stirling_rest(k: f64) -> f64 {
+    let next = k + 1.0;
+    if k < 10.0 {
+        return ln_gamma(next) - (k + 0.5) * next.ln() + next - (2.0 * PI).ln() / 2.0;
+    }
+    let square = next * next;
+    (1.0 / 12.0 - (1.0 / 360.0 - 1.0 / 1260.0 / square) / square) / next
+}
+
+fn binomial(generator: &mut Generator, count: f64, probability: f64) -> f64 {
+    if count.is_nan() || probability.is_nan() {
+        return f64::NAN;
+    }
+    if probability > 0.5 && probability < 1.0 {
+        return count - binomial(generator, count, 1.0 - probability);
+    }
+    if count <= 0.0 || probability <= 0.0 {
+        return 0.0;
+    }
+    if probability >= 1.0 {
+        return count;
+    }
+    if count * probability >= 10.0 {
+        let spread = (count * probability * (1.0 - probability)).sqrt();
+        let b = 1.15 + 2.53 * spread;
+        let shape = [
+            -0.0873 + 0.0248 * b + 0.01 * probability,
+            b,
+            0.92 - 4.2 / b,
+            (2.83 + 5.1 / b) * spread,
+        ];
+        let middle = ((count + 1.0) * probability).floor();
+        let odds = probability / (1.0 - probability);
+        // These logarithms are small, so large counts do not lose their digits.
+        let rest = |k: f64| stirling_rest(k) + stirling_rest(count - k);
+        let left = |k: f64| count - k + 1.0;
+        let top = (middle + 0.5) * ((middle + 1.0) / (odds * left(middle))).ln() + rest(middle);
+        return transformed_rejection(generator, count * probability + 0.5, shape, |k, height| {
+            k <= count
+                && height
+                    <= top - rest(k)
+                        + (count + 1.0) * (left(middle) / left(k)).ln()
+                        + (k + 0.5) * (odds * left(k) / (k + 1.0)).ln()
+        });
+    }
+    // How many tries there are up to each success.
+    let (base, mut tries, mut successes) = ((-probability).ln_1p(), 0.0, 0.0);
+    loop {
+        tries += (generator.uniform_f64().ln() / base).ceil();
+        if tries > count {
+            return successes;
+        }
+        successes += 1.0;
+    }
+}
+
 impl Tensor {
+    /// One sample for each element of the parameters, which are float64 and have the same shape.
+    pub fn draw(kind: Draw, first: &Self, second: Option<&Self>) -> Result<Self, TensorError> {
+        let second = second.unwrap_or(first);
+        let wrong = || TensorError("the parameters must be float64 and share a shape".into());
+        if first.shape != second.shape {
+            return Err(wrong());
+        }
+        let (a, b) = (first.dense()?, second.dense()?);
+        let a = a.cpu_values::<f64>().ok_or_else(wrong)?;
+        let b = b.cpu_values::<f64>().ok_or_else(wrong)?;
+        let mut samples = reserve(a.len())?;
+        with_generator(|generator| {
+            samples.extend(a.iter().zip(b).map(|(&a, &b)| match kind {
+                Draw::Gamma => gamma(generator, a),
+                Draw::Poisson => poisson(generator, a),
+                Draw::Binomial => binomial(generator, a, b),
+                Draw::Normal => generator.normal() * b + a,
+            }));
+        });
+        Self::from_vec(samples, first.shape.clone())
+    }
+
     /// Uniform random numbers in [0, 1) of a float `dtype`.
     pub fn rand(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
         let len = layout(&shape)?.0;

@@ -102,10 +102,10 @@ cargo run --release --example edits
 
 | | Works | Missing |
 |---|---|---|
-| Layers | `Linear`, `Conv1d`, `Conv2d` and `ConvTranspose2d` with all their options, batch, layer, group and instance normalization, pooling, padding, `Upsample`, `Embedding`, `LSTM`, `GRU`, `RNN`, `MultiheadAttention`, `Transformer` with its encoder and decoder, `Dropout`, the usual activations and containers, your own `Module` classes | `Conv3d`, 3-D pooling, packed sequences |
-| Training | gradients, `SGD`, `Adam`, `AdamW`, `RMSprop`, `Adagrad`, `Adadelta`, `Adamax`, `NAdam`, `RAdam`, learning rate schedules, the usual losses, gradient clipping, `nn.init` | gradients of gradients, `LBFGS`, your own `autograd.Function`, tensor hooks, mixed precision |
+| Layers | the layers, losses and functions of `torch.nn`: for example `Linear`, convolutions, pooling and padding in 1 to 3 dimensions, all normalizations, `Embedding`, `LSTM`, `GRU`, `RNN` with packed sequences, `MultiheadAttention`, `Transformer`, lazy layers, `CTCLoss`; `nn.init`; `nn.utils` with pruning and parametrizations; your own `Module` classes with hooks | hooks for gradients, `parametrizations.orthogonal` |
+| Training | gradients, all optimizers of `torch.optim` except one, such as `SGD`, `AdamW`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping | gradients of gradients, your own `autograd.Function`, hooks of tensors, mixed precision, `SparseAdam` |
 | Data | `Dataset`, `DataLoader`, samplers, `random_split`, NumPy arrays | `torchvision`; `num_workers` is accepted, but the samples are loaded in one process |
-| Tensors | `bool`, `int64`, `float32`, `float64`; about 250 of the usual operations | other dtypes such as `uint8`, `int32` and `float16`; `linalg` except `norm`, `fft`, `distributions` |
+| Tensors | `bool`, `int64`, `float32`, `float64`; more than 560 functions, most of them also as methods and in place | other dtypes such as `uint8`, `int32`, `float16` and complex numbers; `linalg` except `norm`, `fft`, `special`, `distributions`, sparse tensors |
 | Files | `rustorch.save` and `rustorch.load` in PyTorch's `.pt` format, for tensors and `state_dict`s; `safetensors` | whole pickled models, `jit`, `onnx` |
 | Devices | CPU, with several threads | GPU |
 
@@ -118,6 +118,8 @@ Something that is missing raises an error; it is not left out silently. These th
   is an error. `x[0] = x[0] + y` works.
 - `print` shows tensors in another form.
 - Among equal values, `topk` and `argsort` can choose other positions.
+- `SGD`, `Adam` and `AdamW` take the learning rate also as a tensor, but their other options only as numbers.
+- `as_strided` makes a copy if its elements overlap.
 
 The [changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) lists smaller differences.
 

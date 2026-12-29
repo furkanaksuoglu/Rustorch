@@ -1,6 +1,7 @@
 """`rustorch.nn`: the layers, losses, functions and starting weights."""
 
 import functools
+import inspect
 import itertools
 import math
 from collections import namedtuple
@@ -63,13 +64,40 @@ def register_parameter(self, name, parameter):
     native_register_parameter(self, name, parameter)
 
 
+def every_module(module, prefix=""):
+    """This module and everything inside it, also those that appear several times."""
+    yield prefix, module
+    for name, child in module._members.items():
+        if isinstance(child, Module):
+            yield from every_module(child, f"{prefix}.{name}" if prefix else name)
+
+
+def own_tensors(module, buffers):
+    names = module._buffer_names
+    return [(name, value) for name, value in module._members.items() if isinstance(value, Tensor) and (name in names) == buffers]
+
+
+def named_modules(self, memo=None, prefix="", remove_duplicate=True):
+    if memo is None and not prefix and remove_duplicate:
+        return native_named_modules(self)
+    if not remove_duplicate:
+        return every_module(self, prefix)
+    memo = set() if memo is None else memo
+    return [(name, module) for name, module in every_module(self, prefix) if module not in memo and not memo.add(module)].__iter__()
+
+
+native_named_modules = Module.named_modules
+
+
 def named_tensors(native, kind):
     """`named_parameters` or `named_buffers` with the options of PyTorch."""
 
     def named(self, prefix="", recurse=True, remove_duplicate=True):
-        if not remove_duplicate:
-            raise NotImplementedError(f"named_{kind}(remove_duplicate=False) is not supported")
-        found = native(self)
+        if remove_duplicate:
+            found = native(self)
+        else:
+            whole = ((path + "." if path else "", module) for path, module in every_module(self))
+            found = ((path + name, value) for path, module in whole for name, value in own_tensors(module, kind == "buffers"))
         if not recurse:
             found = iter([(name, value) for name, value in found if "." not in name])
         return ((f"{prefix}.{name}", value) for name, value in found) if prefix else found
@@ -92,12 +120,128 @@ def members(kind):
     return property(find)
 
 
-native_state_dict, native_zero_grad = Module.state_dict, Module.zero_grad
+native_state_dict, native_load, native_zero_grad = Module.state_dict, Module.load_state_dict, Module.zero_grad
 
 
-def state_dict(self, *, destination=None, prefix="", keep_vars=False):
-    if keep_vars:
-        raise NotImplementedError("state_dict(keep_vars=True) is not supported")
+def has_extra_state(module):
+    return type(module).get_extra_state is not Module.get_extra_state
+
+
+def is_special(module):
+    """Whether saving and loading needs more than copying all numbers."""
+    lazy = any(nn.parameter.is_lazy(value) for value in module._members.values())
+    return lazy or has_extra_state(module) or module._hooks is not None and any(module._hooks[2:])
+
+
+def save_state(module, destination, prefix, keep_vars):
+    for hook in hooks_of(module, "save"):
+        hook(module, prefix, keep_vars)
+    unsaved = module._non_persistent_buffers_set
+    for name, value in own_tensors(module, False) + own_tensors(module, True):
+        if name not in unsaved:
+            destination[prefix + name] = value if keep_vars or nn.parameter.is_lazy(value) else value.detach()
+    if has_extra_state(module):
+        destination[f"{prefix}_extra_state"] = module.get_extra_state()
+    for name, child in module._members.items():
+        if isinstance(child, Module):
+            save_state(child, destination, f"{prefix}{name}.", keep_vars)
+    for hook in hooks_of(module, "saved"):
+        changed = hook(module, destination, prefix, {})
+        destination = destination if changed is None else changed
+    return destination
+
+
+def load_state_dict(self, state_dict, strict=True, assign=False):
+    """Copies the values into this module, or with `assign` uses these tensors themselves."""
+    paths = [(f"{path}." if path else "", module) for path, module in every_module(self)]
+    if not assign and not any(is_special(module) for _, module in paths) or not hasattr(state_dict, "items"):
+        return native_load(self, state_dict, strict)
+    state, missing, unexpected, errors, extras = type(native_state_dict(nn.Identity()))(state_dict), [], [], [], []
+    for prefix, module in paths:
+        for hook in hooks_of(module, "load"):
+            hook(module, state, prefix, {}, strict, missing, unexpected, errors)
+        for name, own in own_tensors(module, False) + own_tensors(module, True):
+            new = state.get(prefix + name)
+            if new is None:
+                continue
+            if nn.parameter.is_lazy(own) and nn.parameter.is_lazy(new):
+                state[prefix + name] = own
+            elif nn.parameter.is_lazy(own):
+                own.materialize(new.shape)
+            if assign and tuple(new.shape) == tuple(own.shape):
+                setattr(module, name, nn.Parameter(new, own.requires_grad) if isinstance(own, nn.Parameter) else new)
+        if has_extra_state(module):
+            key = f"{prefix}_extra_state"
+            if key in state:
+                extras.append((module, state.pop(key)))
+            else:
+                missing.append(key)
+    result = native_load(self, state, False)
+    result = _IncompatibleKeys(missing + result.missing_keys, unexpected + result.unexpected_keys)
+    for module, extra in extras:
+        module.set_extra_state(extra)
+    for module in children_first(self):
+        for hook in hooks_of(module, "loaded"):
+            if hook(module, result) is not None:
+                raise AssertionError("Hooks registered with `register_load_state_dict_post_hook` have to change the keys in place, not return new ones")
+    # Only now, because a hook can forgive missing keys.
+    if strict:
+        kinds = ("Unexpected", result.unexpected_keys), ("Missing", result.missing_keys)
+        errors = [f"{kind} key(s) in state_dict: " + ", ".join(f'"{name}"' for name in names) + ". " for kind, names in kinds if names][::-1] + errors
+    if errors:
+        raise RuntimeError(f"Error(s) in loading state_dict for {type(self).__name__}:\n\t" + "\n\t".join(errors))
+    return result
+
+
+def children_first(module):
+    for child in module._members.values():
+        if isinstance(child, Module):
+            yield from children_first(child)
+    yield module
+
+
+def without_result(hook, *args):
+    if hook(*args) is not None:
+        raise RuntimeError("state_dict post-hook must return None")
+
+
+def register_state_dict_post_hook(self, hook):
+    # Not a function inside of this one, which pickle could not save.
+    return self._register_state_dict_hook(functools.partial(without_result, hook))
+
+
+def get_extra_state(self):
+    raise RuntimeError("Reached a code path in Module.get_extra_state() that should never be called.")
+
+
+def set_extra_state(self, state):
+    raise RuntimeError("Reached a code path in Module.set_extra_state() that should never be called.")
+
+
+def set_submodule(self, target, module, strict=False):
+    if not target:
+        raise ValueError("Cannot set the submodule without a target name!")
+    path, _, name = target.rpartition(".")
+    parent = get_submodule(self, path)
+    if (strict or path) and not isinstance(getattr(parent, name, None), Module) and strict:
+        raise AttributeError(f"{type(parent).__name__} has no attribute `{name}`")
+    if not isinstance(module, Module):
+        raise ValueError(f"`module` is not an nn.Module, found {type(module)}")
+    setattr(parent, name, module)
+
+
+def change_all(self, function, recurse=True):
+    """PyTorch's `_apply`: replaces the values of all parameters and buffers."""
+    for value in itertools.chain(self.parameters(recurse), self.buffers(recurse)):
+        value._become(function(value.detach()))
+    return self
+
+
+def state_dict(self, *old, destination=None, prefix="", keep_vars=False):
+    if old:  # The old order without names.
+        destination, prefix, keep_vars = (*old, prefix, keep_vars)[:3] if len(old) < 3 else old[:3]
+    if keep_vars or any(is_special(module) for _, module in every_module(self)):
+        return save_state(self, type(native_state_dict(nn.Identity()))() if destination is None else destination, prefix, keep_vars)
     state = native_state_dict(self)
     if not prefix and destination is None:
         return state
@@ -171,24 +315,54 @@ def install_module():
         "get_parameter": lambda self, target: dict(self.named_parameters())[target], "get_buffer": lambda self, target: dict(self.named_buffers())[target],
         "children": lambda self: (child for _, child in self.named_children()), "modules": lambda self: (module for _, module in self.named_modules()),
         "requires_grad_": requires_grad_, "get_submodule": get_submodule, "register_parameter": register_parameter,
-        "register_module": Module.add_module, "register_forward_pre_hook": hook_adder(0), "register_forward_hook": hook_adder(1),
+        "register_module": Module.add_module, "register_forward_pre_hook": hook_adder("before"), "register_forward_hook": hook_adder("after"),
+        "register_state_dict_pre_hook": hook_adder("save"), "register_state_dict_post_hook": register_state_dict_post_hook,
+        "_register_state_dict_hook": hook_adder("saved"), "register_load_state_dict_pre_hook": hook_adder("load"),
+        "_register_load_state_dict_pre_hook": lambda self, hook, with_module=False: self.register_load_state_dict_pre_hook(
+            hook if with_module else lambda module, *args: hook(*args)
+        ),
+        "register_load_state_dict_post_hook": hook_adder("loaded"), "load_state_dict": load_state_dict, "get_extra_state": get_extra_state,
+        "set_extra_state": set_extra_state, "set_submodule": set_submodule, "named_modules": named_modules, "_apply": change_all,
+        "to_empty": lambda self, *, device, recurse=True: on_cpu(device) or self, "bfloat16": no_dtype("bfloat16", "float()"),
+        "_get_name": lambda self: type(self).__name__, "_version": 1, "dump_patches": False, "call_super_init": False,
     }
     for key, method in methods.items():
         setattr(Module, key, method)
 
 
+HOOKS = ("before", "after", "save", "saved", "load", "loaded")
+
+
+def hooks_of(module, kind):
+    return [] if module._hooks is None else [hook for hook, *_ in module._hooks[HOOKS.index(kind)].values()]
+
+
 def call_with_hooks(module, args, options):
     """Calls `forward` between the functions that `register_forward_pre_hook` and `register_forward_hook` added."""
-    before, after = module._hooks
-    for hook in list(before.values()):
-        changed = hook(module, args)
-        if changed is not None:
-            args = changed if isinstance(changed, tuple) else (changed,)
-    result = module.forward(*args, **(options or {}))
-    for hook in list(after.values()):
-        changed = hook(module, args, result)
-        result = result if changed is None else changed
-    return result
+    before, after, *_ = module._hooks
+    options, called = options or {}, set()
+    try:
+        for hook, with_options, _ in list(before.values()):
+            changed = hook(module, args, options) if with_options else hook(module, args)
+            if changed is None:
+                continue
+            if with_options:
+                if not isinstance(changed, tuple) or len(changed) != 2:
+                    raise RuntimeError(f"forward pre-hook must return None or a tuple of (new_args, new_kwargs), but got {changed}.")
+                args, options = changed
+            else:
+                args = changed if isinstance(changed, tuple) else (changed,)
+        result = module.forward(*args, **options)
+        for handle, (hook, with_options, _) in list(after.items()):
+            called.add(handle)
+            changed = hook(module, args, options, result) if with_options else hook(module, args, result)
+            result = result if changed is None else changed
+        return result
+    except Exception:
+        for handle, (hook, with_options, always) in list(after.items()):
+            if always and handle not in called:
+                hook(module, args, options, None) if with_options else hook(module, args, None)
+        raise
 
 
 class RemovableHandle:
@@ -207,15 +381,33 @@ class RemovableHandle:
         self.remove()
 
 
-def hook_adder(place):
-    def register(self, hook):
+def add_hook(hooks, hook, prepend=False):
+    handle = RemovableHandle(hooks)
+    others = dict(hooks) if prepend else {}
+    if prepend:
+        hooks.clear()
+    hooks[handle] = hook
+    hooks.update(others)
+    return handle
+
+
+def hook_adder(kind):
+    def register(self, hook, *, prepend=False, with_kwargs=False, always_call=False):
         if self._hooks is None:
-            self._hooks = ({}, {})
-        handle = RemovableHandle(self._hooks[place])
-        handle.hooks[handle] = hook
-        return handle
+            self._hooks = tuple({} for _ in HOOKS)
+        return add_hook(self._hooks[HOOKS.index(kind)], (hook, with_kwargs, always_call), prepend)
 
     return register
+
+
+def several(name, value, dims):
+    """`value` for each dimension."""
+    if isinstance(value, (tuple, list)):
+        if len(value) not in (1, dims):
+            raise RuntimeError(f"{name} must be one int or {dims}, but got {list(value)}")
+        value = tuple(value)
+        return value * dims if len(value) == 1 else value
+    return (value,) * dims
 
 
 def number_pair(name, value):
@@ -254,13 +446,6 @@ def set_optional(layer, name, value):
 def on_cpu(device):
     if device is not None:
         rt.device(device)
-
-
-def not_supported(name, **options):
-    """Fails for options that would change the result."""
-    for option, (value, default) in options.items():
-        if value != default:
-            raise NotImplementedError(f"{name} with {option}={value!r} is not supported, only {default!r}")
 
 
 class Linear(Module):
@@ -341,9 +526,8 @@ class Conv2d(Module):
 native_embedding = F.embedding
 
 
-def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False):
+def embedding(input, weight, padding_idx=None):
     """The rows of `weight`. The row `padding_idx` gets no gradient."""
-    not_supported("embedding", max_norm=(max_norm, None), scale_grad_by_freq=(scale_grad_by_freq, False))
     result = native_embedding(input, weight)
     if padding_idx is None:
         return result
@@ -351,21 +535,30 @@ def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, sca
 
 
 class Embedding(Module):
-    def __init__(self, num_embeddings, embedding_dim, padding_idx=None, *, device=None, dtype=None):
+    def __init__(
+        self, num_embeddings, embedding_dim, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False, _weight=None,
+        _freeze=False, device=None, dtype=None,
+    ):
         super().__init__()
         on_cpu(device)
         if padding_idx is not None:
             if not -num_embeddings <= padding_idx < num_embeddings:
                 raise AssertionError("Padding_idx must be within num_embeddings")
             padding_idx %= num_embeddings
-        self.padding_idx = padding_idx
-        self.weight = nn.Parameter(rt.randn(num_embeddings, embedding_dim, dtype=dtype or "float32"))
-        if padding_idx is not None:
-            self.weight.data[padding_idx] = 0
+        self.padding_idx, self.max_norm, self.norm_type = padding_idx, max_norm, norm_type
+        self.scale_grad_by_freq, self.sparse = scale_grad_by_freq, sparse
+        if _weight is None:
+            self.weight = nn.Parameter(rt.randn(num_embeddings, embedding_dim, dtype=dtype or "float32"), requires_grad=not _freeze)
+            if padding_idx is not None:
+                self.weight.data[padding_idx] = 0
+        elif tuple(_weight.shape) != (num_embeddings, embedding_dim):
+            raise AssertionError("Shape of weight does not match num_embeddings and embedding_dim")
+        else:
+            self.weight = nn.Parameter(_weight.detach(), requires_grad=not _freeze)
         self.num_embeddings, self.embedding_dim = num_embeddings, embedding_dim
 
     def forward(self, input):
-        return embedding(input, self.weight, self.padding_idx)
+        return F.embedding(input, self.weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse)
 
     def reset_parameters(self):
         self.weight.data.normal_()
@@ -373,14 +566,17 @@ class Embedding(Module):
             self.weight.data[self.padding_idx] = 0
 
     @classmethod
-    def from_pretrained(cls, embeddings, freeze=True, padding_idx=None):
-        result = cls(*embeddings.shape, padding_idx, dtype=embeddings.dtype)
-        result.weight = nn.Parameter(embeddings.detach(), requires_grad=not freeze)
-        return result
+    def from_pretrained(cls, embeddings, freeze=True, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False):
+        if embeddings.ndim != 2:
+            raise AssertionError("Embeddings parameter is expected to be 2-dimensional")
+        return cls(*embeddings.shape, padding_idx, max_norm, norm_type, scale_grad_by_freq, sparse, embeddings, freeze)
 
     def extra_repr(self):
-        padding = "" if self.padding_idx is None else f", padding_idx={self.padding_idx}"
-        return f"{self.num_embeddings}, {self.embedding_dim}{padding}"
+        text = f"{self.num_embeddings}, {self.embedding_dim}"
+        for name, usual in (("padding_idx", None), ("max_norm", None), ("norm_type", 2), ("scale_grad_by_freq", False)):
+            if getattr(self, name) != usual:
+                text += f", {name}={getattr(self, name)}"
+        return text + (", sparse=True" if self.sparse else "")
 
 
 class LayerNorm(Module):
@@ -406,7 +602,13 @@ class BatchNorm(Module):
     """Normalizes each channel with the mean and the variance of the batch, and in `eval` mode with the
     averages of those that it has seen."""
 
-    reset_parameters = reset_running_stats = reset_scale
+    reset_parameters = reset_scale
+
+    def reset_running_stats(self):
+        if self.track_running_stats:
+            self.running_mean.zero_()
+            self.running_var.fill_(1)
+            self.num_batches_tracked.zero_()
 
     def __init__(
         self, num_features, eps=1e-5, momentum=0.1, affine=True, track_running_stats=True, device=None, dtype=None,
@@ -450,48 +652,7 @@ class BatchNorm2d(BatchNorm):
     dimensions, expected = (4,), "4D"
 
 
-native_max_pool2d, native_avg_pool2d, native_dropout, native_gelu = F.max_pool2d, F.avg_pool2d, F.dropout, F.gelu
-
-
-def max_pool2d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False):
-    not_supported("max_pool2d", dilation=(dilation, 1), ceil_mode=(ceil_mode, False), return_indices=(return_indices, False))
-    return native_max_pool2d(input, kernel_size, stride, padding)
-
-
-def avg_pool2d(input, kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True, divisor_override=None):
-    not_supported("avg_pool2d", ceil_mode=(ceil_mode, False), divisor_override=(divisor_override, None))
-    return native_avg_pool2d(input, kernel_size, stride, padding, count_include_pad=count_include_pad)
-
-
-class MaxPool2d(Module):
-    def __init__(self, kernel_size, stride=None, padding=0, dilation=1, return_indices=False, ceil_mode=False):
-        super().__init__()
-        self.kernel_size, self.stride = kernel_size, kernel_size if stride is None else stride
-        self.padding, self.dilation, self.return_indices, self.ceil_mode = padding, dilation, return_indices, ceil_mode
-        not_supported("MaxPool2d", dilation=(dilation, 1), return_indices=(return_indices, False), ceil_mode=(ceil_mode, False))
-
-    def forward(self, input):
-        return native_max_pool2d(input, self.kernel_size, self.stride, self.padding)
-
-    def extra_repr(self):
-        return (
-            f"kernel_size={self.kernel_size}, stride={self.stride}, padding={self.padding}, dilation={self.dilation}, "
-            f"ceil_mode={self.ceil_mode}"
-        )
-
-
-class AvgPool2d(Module):
-    def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True, divisor_override=None):
-        super().__init__()
-        self.kernel_size, self.stride, self.padding = kernel_size, kernel_size if stride is None else stride, padding
-        self.ceil_mode, self.count_include_pad, self.divisor_override = ceil_mode, count_include_pad, divisor_override
-        not_supported("AvgPool2d", ceil_mode=(ceil_mode, False), divisor_override=(divisor_override, None))
-
-    def forward(self, input):
-        return native_avg_pool2d(input, self.kernel_size, self.stride, self.padding, count_include_pad=self.count_include_pad)
-
-    def extra_repr(self):
-        return f"kernel_size={self.kernel_size}, stride={self.stride}, padding={self.padding}"
+native_dropout, native_gelu = F.dropout, F.gelu
 
 
 class AdaptiveAvgPool2d(Module):
@@ -576,18 +737,26 @@ class ModuleDict(Module):
         return len(self.keys())
 
 
+REQUIRED = object()
+
+
 def layer(name, function, text="", **defaults):
     """A layer without weights that calls `function` with its settings."""
+    settings = {"self": REQUIRED, **defaults}
+    kind = inspect.Parameter.POSITIONAL_OR_KEYWORD
+    signature = inspect.Signature([inspect.Parameter(key, kind, default=inspect.Parameter.empty if value is REQUIRED else value) for key, value in settings.items()])
 
     def init(self, *args, **options):
         Module.__init__(self)
-        if len(args) > len(defaults) or set(options) - set(defaults):
-            raise TypeError(f"{name}() got unexpected arguments; it takes {', '.join(defaults) or 'none'}")
-        settings = {**defaults, **dict(zip(defaults, args)), **options}
-        for key, value in settings.items():
-            if value is REQUIRED:
-                raise TypeError(f"{name}() missing required argument: '{key}'")
-            setattr(self, key, value)
+        try:
+            bound = signature.bind(self, *args, **options)
+        except TypeError as error:
+            raise TypeError(f"{name}() {error}; it takes {', '.join(defaults) or 'none'}") from None
+        bound.apply_defaults()
+        for key in defaults:
+            setattr(self, key, bound.arguments[key])
+
+    init.__signature__ = signature
 
     def forward(self, input):
         return function(input, **{key: getattr(self, key) for key in defaults if key != "inplace"})
@@ -598,9 +767,6 @@ def layer(name, function, text="", **defaults):
         return shown + (", inplace=True" if shown else "inplace=True") if values.get("inplace") else shown
 
     return type(name, (Module,), {"__init__": init, "forward": forward, "extra_repr": extra_repr, "__module__": "rustorch.nn"})
-
-
-REQUIRED = object()
 
 
 # Functions of rustorch.nn.functional. `inplace` is accepted, but the input keeps its values.
@@ -643,8 +809,8 @@ def relu6(input, inplace=False):
 
 def hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     # `clamp` also passes the gradient on at the limits.
-    inside = (input > min_val) & (input < max_val)
-    return rt.where(inside, input, input.detach().clamp(min_val, max_val))
+    outside = (input <= min_val) | (input >= max_val)
+    return rt.where(outside, input.detach().clamp(min_val, max_val), input)
 
 
 def hardsigmoid(input, inplace=False):
@@ -718,17 +884,32 @@ def nll_loss(input, target, weight=None, size_average=None, ignore_index=-100, r
     return class_losses(input, target, weight, ignore_index, reduction)
 
 
-def mse_loss(input, target, size_average=None, reduce=None, reduction="mean"):
+def weighted(losses, input, weight):
+    if weight.shape != input.shape:
+        raise ValueError("Weights and input must have the same size.")
+    return losses * weight
+
+
+def weighted_mean(losses, input, weight, reduction):
+    losses = weighted(losses, input, weight)
+    return losses.sum() / weight.sum() if reduction == "mean" else reduced(losses, reduction)
+
+
+def mse_loss(input, target, size_average=None, reduce=None, reduction="mean", weight=None):
+    if weight is not None:
+        return weighted_mean((input - target).square(), input, weight, reduction)
     return native_mse_loss(input, target, reduction=reduction)
 
 
-def l1_loss(input, target, size_average=None, reduce=None, reduction="mean"):
-    return reduced((input - target).abs(), reduction)
-
-
-def huber_loss(input, target, reduction="mean", delta=1.0):
+def l1_loss(input, target, size_average=None, reduce=None, reduction="mean", weight=None):
     distance = (input - target).abs()
-    return reduced(rt.where(distance < delta, 0.5 * distance.square(), delta * (distance - 0.5 * delta)), reduction)
+    return reduced(distance, reduction) if weight is None else weighted_mean(distance, input, weight, reduction)
+
+
+def huber_loss(input, target, reduction="mean", delta=1.0, weight=None):
+    distance = (input - target).abs()
+    losses = rt.where(distance < delta, 0.5 * distance.square(), delta * (distance - 0.5 * delta))
+    return reduced(losses if weight is None else weighted(losses, input, weight), reduction)
 
 
 def smooth_l1_loss(input, target, size_average=None, reduce=None, reduction="mean", beta=1.0):
@@ -768,8 +949,9 @@ def one_hot(tensor, num_classes=-1):
     return (tensor.unsqueeze(-1) == rt.arange(num_classes)).long()
 
 
-def normalize(input, p=2.0, dim=1, eps=1e-12):
-    return input / input.norm(p, dim, True).clamp(min=eps)
+def normalize(input, p=2.0, dim=1, eps=1e-12, out=None):
+    result = input / input.norm(p, dim, True).clamp(min=eps)
+    return result if out is None else out.copy_(result)
 
 
 def pad(input, pad, mode="constant", value=None):
@@ -843,21 +1025,6 @@ def init_huber(self, reduction="mean", delta=1.0):
     Loss.__init__(self, None, reduction, delta=delta)
 
 
-def clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, foreach=None):
-    parameters = [parameters] if isinstance(parameters, Tensor) else list(parameters)
-    gradients = [parameter.grad for parameter in parameters if parameter.grad is not None]
-    if not gradients:
-        return tensor(0.0)
-    total = rt.stack([gradient.norm(norm_type) for gradient in gradients]).norm(norm_type)
-    if error_if_nonfinite and not bool(total.isfinite()):
-        raise RuntimeError(f"The total norm of order {norm_type} for gradients from `parameters` is non-finite, so it cannot be clipped")
-    factor = (max_norm / (total + 1e-6)).clamp(max=1.0)
-    with no_grad():
-        for gradient in gradients:
-            gradient.mul_(factor.to(gradient.dtype))
-    return total
-
-
 def clip_grad_value_(parameters, clip_value, foreach=None):
     for parameter in [parameters] if isinstance(parameters, Tensor) else parameters:
         if parameter.grad is not None:
@@ -881,7 +1048,7 @@ def install():
         "relu": activation("relu"), "sigmoid": activation("sigmoid"), "tanh": activation("tanh"), "softmax": softmax, "log_softmax": log_softmax,
         "leaky_relu": leaky_relu, "elu": elu, "silu": silu, "relu6": relu6, "hardtanh": hardtanh, "hardsigmoid": hardsigmoid, "hardswish": hardswish,
         "softplus": softplus, "dropout2d": dropout2d, "cross_entropy": cross_entropy, "nll_loss": nll_loss, "mse_loss": mse_loss, "l1_loss": l1_loss,
-        "max_pool2d": max_pool2d, "avg_pool2d": avg_pool2d, "huber_loss": huber_loss, "smooth_l1_loss": smooth_l1_loss, "binary_cross_entropy": binary_cross_entropy, "one_hot": one_hot,
+        "huber_loss": huber_loss, "smooth_l1_loss": smooth_l1_loss, "binary_cross_entropy": binary_cross_entropy, "one_hot": one_hot,
         "binary_cross_entropy_with_logits": binary_cross_entropy_with_logits, "normalize": normalize, "pad": pad,
     }
     for name, function in functions.items():
@@ -889,17 +1056,16 @@ def install():
         setattr(F, name, function)
 
     classes = [
-        Linear, Conv2d, Embedding, LayerNorm, BatchNorm1d, BatchNorm2d, MaxPool2d, AvgPool2d, AdaptiveAvgPool2d, Dropout, Dropout2d,
+        Linear, Conv2d, Embedding, LayerNorm, BatchNorm1d, BatchNorm2d, AdaptiveAvgPool2d, Dropout, Dropout2d,
         Identity, ModuleDict, layer("ReLU", lambda input: input.relu(), inplace=False), layer("Sigmoid", lambda input: input.sigmoid()),
         layer("Tanh", lambda input: input.tanh()), layer("GELU", gelu, "approximate={approximate!r}", approximate="none"),
         layer("Softmax", softmax, "dim={dim}", dim=REQUIRED), layer("LogSoftmax", log_softmax, "dim={dim}", dim=REQUIRED),
         layer("Flatten", lambda input, start_dim, end_dim: input.flatten(start_dim, end_dim), "start_dim={start_dim}, end_dim={end_dim}", start_dim=1, end_dim=-1),
         layer("LeakyReLU", leaky_relu, "negative_slope={negative_slope}", negative_slope=0.01, inplace=False),
-        layer("ELU", elu, "alpha={alpha}", alpha=1.0, inplace=False), layer("SiLU", silu, inplace=False), layer("ReLU6", relu6, inplace=False),
+        layer("ELU", elu, "alpha={alpha}", alpha=1.0, inplace=False), layer("SiLU", silu, inplace=False), layer("ReLU6", lambda input: F.relu6(input), inplace=False),
         layer("Hardswish", hardswish, inplace=False), layer("Hardsigmoid", hardsigmoid, inplace=False),
         layer("Softplus", softplus, "beta={beta}, threshold={threshold}", beta=1.0, threshold=20.0),
-        layer("Hardtanh", hardtanh, "min_val={min_val}, max_val={max_val}", min_val=-1.0, max_val=1.0, inplace=False),
-        layer("ZeroPad2d", lambda input, padding: pad(input, (padding,) * 4 if isinstance(padding, int) else padding), "{padding}", padding=REQUIRED),
+        layer("Hardtanh", lambda input, **limits: F.hardtanh(input, **limits), "min_val={min_val}, max_val={max_val}", min_val=-1.0, max_val=1.0, inplace=False),
         loss("CrossEntropyLoss", cross_entropy, ("weight", "ignore_index", "label_smoothing"), init_cross_entropy),
         loss("NLLLoss", nll_loss, ("weight", "ignore_index"), init_nll), loss("MSELoss", mse_loss), loss("L1Loss", l1_loss),
         loss("BCELoss", binary_cross_entropy, ("weight",), init_bce),
@@ -909,9 +1075,8 @@ def install():
     for kind in classes:
         kind.__module__ = "rustorch.nn"
         setattr(nn, kind.__name__, kind)
-    F.embedding = embedding
     submodule(
-        "nn.utils", clip_grad_norm_=clip_grad_norm_, clip_grad_norm=clip_grad_norm_, clip_grad_value_=clip_grad_value_,
+        "nn.utils", clip_grad_value_=clip_grad_value_,
         parameters_to_vector=parameters_to_vector, vector_to_parameters=vector_to_parameters,
     )
     init_names = """calculate_gain uniform_ normal_ constant_ zeros_ ones_ xavier_uniform_ xavier_normal_ kaiming_uniform_ kaiming_normal_

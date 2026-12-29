@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — Many more functions, layers and optimizers
+
+- About 300 more functions of tensors, such as `scatter_reduce`, `cummax`, `searchsorted`, `histogram`, `tensordot`, `as_strided`, `lgamma`, `igamma` and `poisson`, most of them also as methods and in place, and `out=`.
+- All layers and losses of PyTorch: `Conv3d`, `ConvTranspose3d`, pooling and padding in 1 to 3 dimensions with all options, `LazyLinear` and the other lazy layers, `Bilinear`, `EmbeddingBag`, `RMSNorm`, `AdaptiveLogSoftmaxWithLoss`, `CTCLoss` and many others, and functions such as `grid_sample`, `fold` and `interpolate` with `bicubic` and `antialias`.
+- `LSTM`, `GRU` and `RNN` take packed sequences, and `LSTM` has `proj_size`. `MultiheadAttention` has `kdim`, `vdim`, `add_bias_kv` and `add_zero_attn`.
+- `nn.utils` has `weight_norm`, `spectral_norm`, `parametrize`, `prune`, `rnn` and the functions that join a layer with its `BatchNorm`. `func.functional_call` calls a module with other parameters.
+- Modules have hooks for saving and loading, `get_extra_state`, `load_state_dict(assign=True)`, `state_dict(keep_vars=True)`, and the options `prepend`, `with_kwargs` and `always_call` for hooks.
+- The optimizers `ASGD`, `Rprop`, `Adafactor`, `Muon` and `LBFGS`, the schedules `CyclicLR` and `ChainedScheduler`, `optim.swa_utils`, hooks of optimizers, and parameters with names. The options in `param_groups` and the order in `state_dict` are those of PyTorch. The learning rate can be a tensor with one number.
+- Tensors can have attributes and weak references, and `nn.Parameter` can have subclasses.
+- Fixed: the sign of infinity, `diagonal`, which was a copy and not a view, `remainder` and `fmod` of large numbers with gradients, `logsigmoid` of infinity, small values of `sinh`, `BatchNorm.reset_running_stats`, which also reset the weights, and functions such as `F.relu` can be pickled.
+- Different from PyTorch: with `scale_grad_by_freq=True`, `embedding_bag` divides the gradient of each row by how often this row appears, as PyTorch describes it; PyTorch 2.9.1 uses the count of another row. With `include_last_offset=True` and a table of rows, it returns all bags, and PyTorch leaves out the last one. An `LBFGS` that loads the state of another one does not change that one.
+- Different from PyTorch: `Muon` computes its directions with 32 or 64 bits, PyTorch with 16, so the results only agree to about two digits. A copy of a layer with parametrizations keeps them when they are removed from the first one.
+
 ## Unreleased — Safer files
 
 - `rustorch.load` refuses harmful files that it read before. Small files could crash Python with very many tuples inside of each other, hang it with tuples that share others, with huge keys or with many keys of the same hash, or need very much memory: with compressed parts, parts that share the same bytes, a false size, or many copies of a long shape, a dict or a set. Instructions that change lists, dicts and sets no longer work on tensors. A `Size` in a file can only have whole numbers.

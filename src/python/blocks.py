@@ -4,10 +4,10 @@ import functools
 import math
 
 import rustorch._native as rt
-from rustorch._layers import REQUIRED, BatchNorm, Conv2d, Linear, Loss, Module, layer, loss, not_supported, on_cpu, reduced, set_optional
+from rustorch._layers import REQUIRED, BatchNorm, Conv2d, Module, layer, on_cpu, reduced, set_optional, several
 from rustorch._layers import pad as constant_pad
 from rustorch._operations import along, update
-from rustorch._tensors import Tensor, full, tensor
+from rustorch._tensors import Tensor, full
 
 nn = rt.nn
 F = nn.functional
@@ -27,7 +27,7 @@ def celu(input, alpha=1.0, inplace=False):
 def logsigmoid(input):
     # The exponentials stay finite, and both sides have the derivative of 0 at 0.
     negative = input < 0
-    return rt.where(negative, input, 0.0 * input.detach()) - rt.where(negative, input, -input).exp().log1p()
+    return rt.where(negative, input, 0.0) - rt.where(negative, input, -input).exp().log1p()
 
 
 def mish(input, inplace=False):
@@ -79,7 +79,7 @@ class PReLU(Module):
         self.weight = nn.Parameter(full((num_parameters,), init, dtype=dtype or "float32"))
 
     def forward(self, input):
-        return prelu(input, self.weight)
+        return F.prelu(input, self.weight)
 
     def extra_repr(self):
         return f"num_parameters={self.num_parameters}"
@@ -97,6 +97,10 @@ def pad(input, pad, mode="constant", value=None):
         raise NotImplementedError(f"Only the last dimensions can be padded with mode='{mode}': got {len(pad)} numbers for {input.ndim}D input")
     for index in range(len(pad) // 2):
         dim, before, after = input.ndim - 1 - index, pad[2 * index], pad[2 * index + 1]
+        if mode == "circular" and min(before, after) < 0:
+            # Only what is left takes turns.
+            input = input[along(dim, input.ndim, slice(max(-before, 0), input.shape[dim] - max(-after, 0)))]
+            before, after = max(before, 0), max(after, 0)
         size = input.shape[dim]
         if mode == "reflect" and max(before, after) >= size or mode == "circular" and max(before, after) > size:
             raise RuntimeError(f"Padding size should be less than the corresponding input dimension, but got: padding ({before}, {after}) at dimension {dim} of input")
@@ -114,15 +118,23 @@ def pad(input, pad, mode="constant", value=None):
 
 
 def padding_layer(name, dims, mode):
-    def init(self, padding, *value):
+    needs_value = mode == "constant"
+
+    def init(self, padding, value=None):
         Module.__init__(self)
+        if needs_value == (value is None):
+            raise TypeError(f"{name}() takes a padding and " + ("a value" if needs_value else "nothing else"))
         self.padding = (padding,) * (2 * dims) if isinstance(padding, int) else tuple(padding)
-        if value:
-            self.value = value[0]
+        if needs_value:
+            self.value = value
 
     def forward(self, input):
+        if mode == "circular" and input.ndim not in (dims + 1, dims + 2):
+            raise ValueError(f"expected {dims + 1}D or {dims + 2}D input (got {input.ndim}D input)")
         return pad(input, self.padding, mode, getattr(self, "value", 0))
 
+    if mode == "zero":
+        mode = "constant"
     return type(name, (Module,), {"__init__": init, "forward": forward, "extra_repr": lambda self: f"padding={self.padding}, value={self.value}" if hasattr(self, "value") else str(self.padding)})
 
 
@@ -188,7 +200,7 @@ class ConvTranspose2d(Module):
             "kernel_size": kernel_size, "stride": stride, "padding": padding, "output_padding": output_padding, "dilation": dilation,
         }
         for name, value in settings.items():
-            setattr(self, name, rt._size_pair(name, value) if self.dims == 2 else (one(value),))
+            setattr(self, name, several(name, value, self.dims))
         self.in_channels, self.out_channels, self.groups, self.padding_mode = in_channels, out_channels, groups, padding_mode
         shape = [in_channels, out_channels // groups, *self.kernel_size]
         self.weight = nn.Parameter(rt._random_parameters(shape, False, dtype or "float32")[0])
@@ -214,8 +226,7 @@ class ConvTranspose2d(Module):
             extra = tuple(wanted - size for wanted, size in zip(output_size[-self.dims :], smallest))
             if any(not 0 <= more < step for more, step in zip(extra, self.stride)):
                 raise ValueError(f"requested an output size of {list(output_size)}, but valid sizes start at {smallest}")
-        function = conv_transpose2d if self.dims == 2 else conv_transpose1d
-        return function(input, self.weight, self.bias, self.stride, self.padding, extra, self.groups, self.dilation)
+        return getattr(F, f"conv_transpose{self.dims}d")(input, self.weight, self.bias, self.stride, self.padding, extra, self.groups, self.dilation)
 
     def extra_repr(self):
         text = f"{self.in_channels}, {self.out_channels}, kernel_size={self.kernel_size}, stride={self.stride}"
@@ -252,54 +263,12 @@ def sizes_of(kernel_size, stride, padding):
     return kernel, kernel if stride is None else rt._size_pair("stride", stride), rt._size_pair("padding", padding)
 
 
-def max_pool2d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False):
-    not_supported("max_pool2d", dilation=(dilation, 1), return_indices=(return_indices, False))
+def max_pool2d(input, kernel_size, stride=None, padding=0, ceil_mode=False):
     if ceil_mode:
         below, right = larger_sizes(input, *sizes_of(kernel_size, stride, padding))
         if below or right:
             input = constant_pad(input, (0, right, 0, below), value=-math.inf)
     return native_max_pool2d(input, kernel_size, stride, padding)
-
-
-def avg_pool2d(input, kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True, divisor_override=None):
-    kernel, stride, padding = sizes_of(kernel_size, stride, padding)
-    if divisor_override is not None:
-        if divisor_override == 0:
-            raise RuntimeError("divisor must be not zero")
-        scale = kernel[0] * kernel[1] / divisor_override
-        parts = avg_pool2d(input, kernel, stride, padding, False, True) * scale
-        if not ceil_mode or not any(larger_sizes(input, kernel, stride, padding)):
-            return parts
-        raise NotImplementedError("avg_pool2d with ceil_mode and divisor_override is not supported")
-    below, right = larger_sizes(input, kernel, stride, padding) if ceil_mode else (0, 0)
-    if not below and not right:
-        return native_avg_pool2d(input, kernel, stride, padding, count_include_pad=count_include_pad)
-    # The space of `ceil_mode` never counts for the average.
-    border = (padding[1], padding[1], padding[0], padding[0])
-    counted = rt.ones(1, *input.shape[-2:], dtype=input.dtype)
-    counted = constant_pad(counted, border, value=1.0 if count_include_pad else 0.0)
-    shares = native_avg_pool2d(constant_pad(counted, (0, right, 0, below)), kernel, stride)
-    outside = (padding[1], padding[1] + right, padding[0], padding[0] + below)
-    return native_avg_pool2d(constant_pad(input, outside), kernel, stride) / shares
-
-
-def adaptive_max_pool2d(input, output_size, return_indices=False):
-    not_supported("adaptive_max_pool2d", return_indices=(return_indices, False))
-    sizes = [size if wanted is None else wanted for size, wanted in zip(input.shape[-2:], pair_or_none(output_size))]
-    height, width = input.shape[-2:]
-    if input.ndim not in (3, 4) or not height or not width:
-        raise RuntimeError("adaptive_max_pool2d(): Expected 3D or 4D tensor with a non-empty image")
-    rows = [input[..., row * height // sizes[0] : -(-(row + 1) * height // sizes[0]), :] for row in range(sizes[0])]
-    cells = [
-        part[..., column * width // sizes[1] : -(-(column + 1) * width // sizes[1])].flatten(-2).max(-1).values
-        for part in rows
-        for column in range(sizes[1])
-    ]
-    return rt.stack(cells, -1).reshape(*input.shape[:-2], *sizes)
-
-
-def pair_or_none(value):
-    return tuple(value) if isinstance(value, (tuple, list)) else (value, value)
 
 
 def flat_pool(function):
@@ -312,25 +281,25 @@ def flat_pool(function):
     return pool
 
 
-max_pool1d, avg_pool1d = flat_pool(max_pool2d), flat_pool(avg_pool2d)
+max_pool1d = flat_pool(max_pool2d)
 
 
 def adaptive_avg_pool1d(input, output_size):
     return F.adaptive_avg_pool2d(input.unsqueeze(-2), (1, one(output_size))).squeeze(-2)
 
 
-def adaptive_max_pool1d(input, output_size, return_indices=False):
-    return adaptive_max_pool2d(input.unsqueeze(-2), (1, one(output_size)), return_indices).squeeze(-2)
-
-
 def pool_layer(name, function, text, **defaults):
     kind = layer(name, function, text, **defaults)
     init = kind.__init__
 
+    @functools.wraps(init)
     def filled(self, *args, **options):
         init(self, *args, **options)
         if "stride" in defaults and self.stride is None:
             self.stride = self.kernel_size
+        if name == "AvgPool1d":  # The only one that always keeps tuples.
+            for key in ("kernel_size", "stride", "padding"):
+                setattr(self, key, several(key, getattr(self, key), 1))
 
     kind.__init__ = filled
     return kind
@@ -383,7 +352,7 @@ class Upsample(Module):
         self.scale_factor = tuple(map(float, scale_factor)) if isinstance(scale_factor, tuple) else scale_factor and float(scale_factor)
 
     def forward(self, input):
-        return interpolate(input, self.size, self.scale_factor, self.mode, self.align_corners, self.recompute_scale_factor)
+        return F.interpolate(input, self.size, self.scale_factor, self.mode, self.align_corners, self.recompute_scale_factor)
 
     def extra_repr(self):
         size = f"size={self.size}" if self.scale_factor is None else f"scale_factor={self.scale_factor}"
@@ -395,7 +364,7 @@ def pixel_shuffle(input, upscale_factor):
     if channels % upscale_factor**2:
         raise RuntimeError(f"pixel_shuffle expects its input's 'channel' dimension to be divisible by the square of upscale_factor, but {channels} is not")
     outer, count = tuple(input.shape[:-3]), channels // upscale_factor**2
-    parts = input.reshape(-1, count, upscale_factor, upscale_factor, height, width).permute(0, 1, 4, 2, 5, 3)
+    parts = input.reshape(math.prod(outer), count, upscale_factor, upscale_factor, height, width).permute(0, 1, 4, 2, 5, 3)
     return parts.reshape(*outer, count, height * upscale_factor, width * upscale_factor)
 
 
@@ -404,7 +373,7 @@ def pixel_unshuffle(input, downscale_factor):
     if height % downscale_factor or width % downscale_factor:
         raise RuntimeError("pixel_unshuffle expects height and width to be divisible by downscale_factor")
     outer, small = tuple(input.shape[:-3]), (height // downscale_factor, width // downscale_factor)
-    parts = input.reshape(-1, channels, small[0], downscale_factor, small[1], downscale_factor).permute(0, 1, 3, 5, 2, 4)
+    parts = input.reshape(math.prod(outer), channels, small[0], downscale_factor, small[1], downscale_factor).permute(0, 1, 3, 5, 2, 4)
     return parts.reshape(*outer, channels * downscale_factor**2, *small)
 
 
@@ -420,7 +389,7 @@ def unfold(input, kernel_size, dilation=1, padding=0, stride=1):
         starts = rt.arange(0, input.shape[2 + axis] - apart[axis] * (kernel[axis] - 1), step[axis])
         keys.append(rt.arange(kernel[axis]).unsqueeze(1) * apart[axis] + starts)
     patches = input[:, :, keys[0]][..., keys[1]]  # batch, channels, kernel rows, rows, kernel columns, columns
-    return patches.permute(0, 1, 2, 4, 3, 5).reshape(input.shape[0], input.shape[1] * kernel[0] * kernel[1], -1)
+    return patches.permute(0, 1, 2, 4, 3, 5).reshape(input.shape[0], input.shape[1] * kernel[0] * kernel[1], keys[0].shape[1] * keys[1].shape[1])
 
 
 # Normalization
@@ -431,9 +400,9 @@ def group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
         raise RuntimeError(f"Expected num groups to be greater than 0, got {num_groups}")
     if input.ndim < 2 or input.shape[1] % num_groups:
         raise RuntimeError(f"Expected number of channels in input to be divisible by num_groups, but got input of shape {list(input.shape)} and num_groups={num_groups}")
-    if math.prod(input.shape) <= num_groups:
+    if input.shape[0] * input.shape[1] // num_groups * math.prod(input.shape[2:]) == 1:
         raise ValueError(f"Expected more than 1 value per channel when training, got input size {input.shape}")
-    return rt._group_norm(input, num_groups, weight, bias, eps)
+    return rt._group_norm(input, num_groups, weight, bias, eps) if input.numel() else input * 1
 
 
 class GroupNorm(Module):
@@ -458,26 +427,21 @@ class GroupNorm(Module):
         return f"{self.num_groups}, {self.num_channels}, eps={self.eps}, affine={self.affine}"
 
 
-def instance_norm(input, running_mean=None, running_var=None, weight=None, bias=None, use_input_stats=True, momentum=0.1, eps=1e-5):
-    if running_mean is not None or running_var is not None or not use_input_stats:
-        raise NotImplementedError("instance_norm with running statistics is not supported")
-    if math.prod(input.shape[2:]) <= 1:
-        raise ValueError(f"Expected more than 1 spatial element when training, got input size {input.shape}")
-    return group_norm(input, input.shape[1], weight, bias, eps)
-
-
 class InstanceNorm2d(BatchNorm):
     dimensions, expected = (3, 4), "3D or 4D"
 
     def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=False, track_running_stats=False, device=None, dtype=None):
-        not_supported("InstanceNorm", track_running_stats=(track_running_stats, False))
-        super().__init__(num_features, eps, momentum, affine, False, device, dtype)
+        super().__init__(num_features, eps, momentum, affine, track_running_stats, device, dtype)
 
     def forward(self, input):
         if input.ndim not in self.dimensions:
             raise ValueError(f"expected {self.expected} input (got {input.ndim}D input)")
         single = input.ndim == self.dimensions[0]
-        result = instance_norm(input.unsqueeze(0) if single else input, weight=self.weight, bias=self.bias, eps=self.eps)
+        input = input.unsqueeze(0) if single else input
+        if self.affine and input.shape[1] != self.num_features:
+            raise ValueError(f"expected input's size at dim=1 to match num_features ({self.num_features}), but got: {input.shape[1]}.")
+        own = self.training or not self.track_running_stats
+        result = F.instance_norm(input, self.running_mean, self.running_var, self.weight, self.bias, own, self.momentum or 0.0, self.eps)
         return result.squeeze(0) if single else result
 
 
@@ -496,9 +460,10 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean", log_
     if log_target:
         losses = target.exp() * (target - input)
     else:
-        positive = target > 0
-        losses = rt.where(positive, target * (rt.where(positive, target, 1.0).log() - input), target * 0)
-    return losses.sum() / input.shape[0] if reduction == "batchmean" else reduced(losses, reduction)
+        losses = rt.xlogy(target, target) - target * input
+    if reduction == "batchmean":
+        return losses.sum() / (input.shape[0] if input.ndim else 1)
+    return reduced(losses, reduction)
 
 
 def cosine_similarity(x1, x2, dim=1, eps=1e-8):
@@ -518,7 +483,7 @@ def triplet_margin_loss(anchor, positive, negative, margin=1.0, p=2, eps=1e-6, s
 
 
 def margin_ranking_loss(input1, input2, target, margin=0, size_average=None, reduce=None, reduction="mean"):
-    return reduced((-target * (input1 - input2) + margin).clamp(min=0), reduction)
+    return reduced((-target * (input1 - input2) + float(margin)).clamp(min=0), reduction)
 
 
 def cosine_embedding_loss(input1, input2, target, margin=0, size_average=None, reduce=None, reduction="mean"):
@@ -664,20 +629,15 @@ class DataParallel(Module):
 def install():
     functions = [
         selu, celu, logsigmoid, mish, glu, softsign, softmin, tanhshrink, hardshrink, softshrink, threshold, prelu, pad, conv1d, conv_transpose1d,
-        conv_transpose2d, max_pool2d, avg_pool2d, adaptive_max_pool2d, adaptive_avg_pool1d, adaptive_max_pool1d, interpolate, pixel_shuffle,
-        pixel_unshuffle, unfold, group_norm, instance_norm, kl_div, cosine_similarity, pairwise_distance, triplet_margin_loss, margin_ranking_loss,
+        conv_transpose2d, adaptive_avg_pool1d, interpolate, pixel_shuffle, pixel_unshuffle, unfold, group_norm, kl_div, cosine_similarity, pairwise_distance, triplet_margin_loss, margin_ranking_loss,
         cosine_embedding_loss, hinge_embedding_loss, soft_margin_loss,
     ]
     for function in functions:
         setattr(F, function.__name__, function)
-    F.max_pool1d, F.avg_pool1d, F.upsample = max_pool1d, avg_pool1d, interpolate
     F.dropout1d = F.dropout3d = F.dropout2d
     for name in ("relu", "elu", "leaky_relu", "hardtanh", "selu", "celu", "threshold"):
         setattr(F, f"{name}_", functools.partial(lambda name, input, *args, **options: update(input, getattr(F, name)(input, *args, **options)), name))
 
-    pools = dict(kernel_size=REQUIRED, stride=None, padding=0)
-    ceil = "kernel_size={kernel_size}, stride={stride}, padding={padding}, dilation={dilation}, ceil_mode={ceil_mode}"
-    average = "kernel_size={kernel_size}, stride={stride}, padding={padding}"
     classes = [
         PReLU, Conv1d, ConvTranspose1d, ConvTranspose2d, Upsample, GroupNorm, InstanceNorm1d, InstanceNorm2d, BatchNorm3d, Unflatten, ParameterList,
         ParameterDict, DataParallel, layer("SELU", selu, inplace=False), layer("CELU", celu, "alpha={alpha}", alpha=1.0, inplace=False),
@@ -685,19 +645,10 @@ def install():
         layer("Tanhshrink", tanhshrink), layer("Softmax2d", lambda input: input.softmax(-3)), layer("Softmin", softmin, "dim={dim}", dim=None),
         layer("Hardshrink", hardshrink, "{lambd}", lambd=0.5), layer("Softshrink", softshrink, "{lambd}", lambd=0.5),
         layer("Threshold", threshold, "threshold={threshold}, value={value}", threshold=REQUIRED, value=REQUIRED, inplace=False),
-        pool_layer("MaxPool2d", max_pool2d, ceil, **pools, dilation=1, return_indices=False, ceil_mode=False),
-        pool_layer("MaxPool1d", max_pool1d, ceil, **pools, dilation=1, return_indices=False, ceil_mode=False),
-        pool_layer("AvgPool2d", avg_pool2d, average, **pools, ceil_mode=False, count_include_pad=True, divisor_override=None),
-        pool_layer("AvgPool1d", avg_pool1d, "kernel_size=({kernel_size},), stride=({stride},), padding=({padding},)", **pools, ceil_mode=False, count_include_pad=True),
         layer("AdaptiveAvgPool1d", adaptive_avg_pool1d, "output_size={output_size}", output_size=REQUIRED),
-        layer("AdaptiveMaxPool1d", adaptive_max_pool1d, "output_size={output_size}", output_size=REQUIRED, return_indices=False),
-        layer("AdaptiveMaxPool2d", adaptive_max_pool2d, "output_size={output_size}", output_size=REQUIRED, return_indices=False),
         layer("PixelShuffle", pixel_shuffle, "upscale_factor={upscale_factor}", upscale_factor=REQUIRED),
         layer("PixelUnshuffle", pixel_unshuffle, "downscale_factor={downscale_factor}", downscale_factor=REQUIRED),
         layer("Unfold", unfold, "kernel_size={kernel_size}, dilation={dilation}, padding={padding}, stride={stride}", kernel_size=REQUIRED, dilation=1, padding=0, stride=1),
-        padding_layer("ReflectionPad1d", 1, "reflect"), padding_layer("ReflectionPad2d", 2, "reflect"), padding_layer("ReplicationPad1d", 1, "replicate"),
-        padding_layer("ReplicationPad2d", 2, "replicate"), padding_layer("CircularPad2d", 2, "circular"), padding_layer("ZeroPad1d", 1, "constant"),
-        padding_layer("ConstantPad1d", 1, "constant"), padding_layer("ConstantPad2d", 2, "constant"),
         type("Dropout1d", (nn.Dropout2d,), {"forward": drop_channels(2)}), type("Dropout3d", (nn.Dropout2d,), {"forward": drop_channels(4)}),
         binary_losses("TripletMarginLoss", triplet_margin_loss, margin=1.0, p=2.0, eps=1e-6, swap=False),
         binary_losses("MarginRankingLoss", margin_ranking_loss, margin=0.0), binary_losses("CosineEmbeddingLoss", cosine_embedding_loss, margin=0.0),

@@ -2,8 +2,8 @@
 
 use crate::optim::NamedTensors;
 use crate::{
-    Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd, SgdOptions, Tensor,
-    TensorError, TensorIndex,
+    Accumulation, Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd,
+    SgdOptions, Special, SpecialPair, Tensor, TensorError, TensorIndex,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::basic::CompareOp;
@@ -569,6 +569,12 @@ impl Tensor {
     }
 }
 
+/// The attributes that a program added to a tensor, for pickle, or None.
+fn added_attributes<'py>(tensor: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let attributes = tensor.getattr("__dict__")?;
+    Ok((!attributes.is_empty()?).then_some(attributes))
+}
+
 #[pymethods]
 impl Tensor {
     /// Values must already match `dtype`; element conversion raises TypeError.
@@ -783,8 +789,9 @@ impl Tensor {
     /// For `copy.deepcopy(model.state_dict())`, which keeps the current weights.
     fn __deepcopy__<'py>(
         slf: &Bound<'py, Self>,
-        _memo: &Bound<'_, PyAny>,
+        memo: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
         let tensor = slf.borrow();
         if !tensor.is_leaf() {
             return Err(PyRuntimeError::new_err(
@@ -797,10 +804,22 @@ impl Tensor {
         if let Some(gradient) = tensor.grad() {
             copy.keep_grad(gradient.snapshot()?)?;
         }
-        match slf.is_instance_of::<nn::Parameter>() {
-            true => Ok(nn::parameter(slf.py(), copy)?.into_any()),
-            false => Ok(Bound::new(slf.py(), copy)?.into_any()),
+        // As in PyTorch, the copy of a parameter has none of the attributes that programs added.
+        if slf.is_instance_of::<nn::Parameter>() {
+            return Ok(nn::parameter(py, copy)?.into_any());
         }
+        let copy = Bound::new(py, copy)?.into_any();
+        let attributes = slf.getattr("__dict__")?;
+        if !attributes.is_empty()? {
+            // First, because an attribute can lead back to this tensor.
+            memo.set_item(slf.as_ptr() as usize, &copy)?;
+            let attributes = py
+                .import("copy")?
+                .call_method1("deepcopy", (attributes, memo))?;
+            copy.getattr("__dict__")?
+                .call_method1("update", (attributes,))?;
+        }
+        Ok(copy)
     }
 
     /// A copy for NumPy. Without this, NumPy would call `float` and lose the shape.
@@ -1117,7 +1136,7 @@ impl Tensor {
         let (dtype, shape) = (tensor.dtype().name(), tensor.shape.clone());
         let grad = tensor.requires_grad();
         let arguments = (tensor._bytes(py)?, dtype, 0, shape, py.None(), grad);
-        (create, arguments).into_bound_py_any(py)
+        (create, arguments, added_attributes(slf.as_any())?).into_bound_py_any(py)
     }
 
     #[pyo3(name = "neg")]
@@ -1151,14 +1170,16 @@ impl Tensor {
     }
 
     /// A copy with its own data.
-    #[pyo3(name = "clone")]
-    fn py_clone(&self) -> Result<Self, TensorError> {
+    #[pyo3(name = "clone", signature = (*, memory_format = None))]
+    fn py_clone(&self, memory_format: Option<&Bound<'_, PyAny>>) -> Result<Self, TensorError> {
+        let _ = memory_format; // There is only one.
         self.validate()?;
         Ok(self.clone())
     }
 
-    #[pyo3(name = "contiguous")]
-    fn py_contiguous(&self) -> Result<Self, TensorError> {
+    #[pyo3(name = "contiguous", signature = (memory_format = None))]
+    fn py_contiguous(&self, memory_format: Option<&Bound<'_, PyAny>>) -> Result<Self, TensorError> {
+        let _ = memory_format;
         self.contiguous()
     }
 
@@ -1348,6 +1369,106 @@ impl Tensor {
     #[pyo3(name = "log10")]
     fn py_log10(&self) -> Result<Self, TensorError> {
         self.log10()
+    }
+
+    /// A function of `Special` by its lowercase name, without a derivative.
+    fn _special(&self, name: &str) -> PyResult<Self> {
+        let function = match name {
+            "asin" => Special::Asin,
+            "acos" => Special::Acos,
+            "asinh" => Special::Asinh,
+            "sinh" => Special::Sinh,
+            "cosh" => Special::Cosh,
+            "acosh" => Special::Acosh,
+            "atanh" => Special::Atanh,
+            "erfc" => Special::Erfc,
+            "erfinv" => Special::Erfinv,
+            "lgamma" => Special::Lgamma,
+            "digamma" => Special::Digamma,
+            "trigamma" => Special::Trigamma,
+            "sinc" => Special::Sinc,
+            "i0" => Special::I0,
+            "i1" => Special::I1,
+            _ => return Err(PyValueError::new_err(format!("no function {name}"))),
+        };
+        Ok(self.special(function)?)
+    }
+
+    /// The same for `SpecialPair`.
+    fn _special_with(&self, other: &Self, name: &str) -> PyResult<Self> {
+        let function = match name {
+            "atan2" => SpecialPair::Atan2,
+            "hypot" => SpecialPair::Hypot,
+            "copysign" => SpecialPair::Copysign,
+            "nextafter" => SpecialPair::Nextafter,
+            "logaddexp" => SpecialPair::Logaddexp,
+            "logaddexp2" => SpecialPair::Logaddexp2,
+            "xlogy" => SpecialPair::Xlogy,
+            "zeta" => SpecialPair::Zeta,
+            "igamma" => SpecialPair::Igamma,
+            "igammac" => SpecialPair::Igammac,
+            "gcd" => SpecialPair::Gcd,
+            "lcm" => SpecialPair::Lcm,
+            "shift_left" => SpecialPair::ShiftLeft,
+            "shift_right" => SpecialPair::ShiftRight,
+            _ => return Err(PyValueError::new_err(format!("no function {name}"))),
+        };
+        Ok(self.special_with(other, function)?)
+    }
+
+    /// `join` is "sum", "prod", "amax" or "amin".
+    fn _accumulate(&self, positions: &Self, values: &Self, join: &str) -> PyResult<Self> {
+        let join = match join {
+            "sum" => Accumulation::Sum,
+            "prod" => Accumulation::Prod,
+            "amax" => Accumulation::Amax,
+            "amin" => Accumulation::Amin,
+            _ => return Err(PyValueError::new_err(format!("no accumulation {join}"))),
+        };
+        Ok(self.accumulate(positions, values, join)?)
+    }
+
+    fn _searchsorted(&self, values: &Self, right: bool) -> PyResult<Self> {
+        Ok(self.searchsorted(values, right)?)
+    }
+
+    fn _cumulative_extremum(
+        &self,
+        #[pyo3(from_py_with = int_dim)] dim: isize,
+        largest: bool,
+    ) -> PyResult<Self> {
+        Ok(self.cumulative_extremum(dim, largest)?)
+    }
+
+    fn _combined_view(
+        &self,
+        start: Vec<usize>,
+        shape: Vec<usize>,
+        steps: Vec<Vec<usize>>,
+    ) -> PyResult<Self> {
+        Ok(self.combined_view(&start, &shape, &steps)?)
+    }
+
+    fn _largest_positions(&self, windows: Vec<Vec<(usize, usize, usize)>>) -> PyResult<Self> {
+        Ok(self.largest_positions(&windows)?)
+    }
+
+    /// Where the first element is in the memory.
+    fn storage_offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The whole memory as a row.
+    fn _storage(&self) -> Self {
+        self.detach().view_of(0, vec![self.storage.len()], vec![1])
+    }
+
+    fn _without_derivative(&self, input: &Self, name: &str) -> PyResult<Self> {
+        Ok(self.without_derivative(input, name)?)
+    }
+
+    fn _with_gradient_of(&self, other: &Self) -> PyResult<Self> {
+        Ok(self.with_gradient_of(other)?)
     }
 
     /// `kind` is "floor_divide", "remainder" or "fmod". `reversed` swaps the operands.
@@ -2012,6 +2133,19 @@ fn _use_generator(generator: Option<PyRef<'_, PyGenerator>>) {
     crate::random::use_generator(generator.map(|generator| Arc::clone(&generator.generator)));
 }
 
+/// Everything that decides the next random numbers of this thread.
+#[pyfunction]
+fn _generator_state() -> Result<Tensor, TensorError> {
+    let state = crate::random::generator_state();
+    let shape = vec![state.len()];
+    Tensor::from_vec(state, shape)
+}
+
+#[pyfunction]
+fn _set_generator_state(state: PyRef<'_, Tensor>) -> Result<(), TensorError> {
+    crate::random::set_generator_state(&state.cpu_values::<i64>().unwrap_or_default())
+}
+
 /// A seed for another generator.
 #[pyfunction]
 fn _random_seed() -> u64 {
@@ -2363,6 +2497,8 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_use_generator, module)?)?;
     module.add_function(wrap_pyfunction!(_set_grad_enabled, module)?)?;
     module.add_function(wrap_pyfunction!(_random_seed, module)?)?;
+    module.add_function(wrap_pyfunction!(_generator_state, module)?)?;
+    module.add_function(wrap_pyfunction!(_set_generator_state, module)?)?;
     add_submodules(module)?;
     module.add_class::<PyGenerator>()?;
     module.add_function(wrap_pyfunction!(nn::_size_pair, module)?)?;
@@ -2375,9 +2511,13 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     for (name, code) in [
         ("tensors", include_str!("python/tensors.py")),
         ("operations", include_str!("python/operations.py")),
+        ("functions", include_str!("python/functions.py")),
         ("layers", include_str!("python/layers.py")),
         ("blocks", include_str!("python/blocks.py")),
         ("sequences", include_str!("python/sequences.py")),
+        ("functional", include_str!("python/functional.py")),
+        ("modules", include_str!("python/modules.py")),
+        ("helpers", include_str!("python/helpers.py")),
         ("optim", include_str!("python/optim.py")),
         ("data", include_str!("python/data.py")),
         ("files", include_str!("python/files.py")),

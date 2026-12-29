@@ -1,6 +1,6 @@
 //! `rustorch.nn`: `Parameter`, `Module`, `Sequential`, `ModuleList` and the layers.
 
-use super::{int_args, type_name};
+use super::{added_attributes, int_args, type_name};
 use crate::{ConvOptions, Padding, RunningStatistics, Tensor};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{
@@ -45,7 +45,7 @@ impl Drop for Nested {
 }
 
 /// A tensor that `Module.parameters` finds. It shares its memory with `data`.
-#[pyclass(module = "rustorch.nn", extends = Tensor)]
+#[pyclass(module = "rustorch.nn", extends = Tensor, subclass)]
 pub(super) struct Parameter;
 
 #[pymethods]
@@ -64,7 +64,9 @@ impl Parameter {
             tensor.as_super().detach(),
             tensor.as_super().requires_grad(),
         );
-        (slf.get_type(), state).into_bound_py_any(slf.py())
+        // As in PyTorch, also for subclasses, whose arguments are not known.
+        let create = slf.py().get_type::<Self>();
+        (create, state, added_attributes(slf.as_any())?).into_bound_py_any(slf.py())
     }
 
     fn __repr__(slf: PyRef<'_, Self>) -> String {
@@ -98,6 +100,12 @@ pub(super) struct Module {
 }
 
 impl Module {
+    /// The member of this name is no buffer any more.
+    fn forget_buffer(&mut self, name: &str) {
+        self.buffers.remove(name);
+        self.unsaved.remove(name);
+    }
+
     fn with_members(members: Bound<'_, PyDict>) -> Self {
         Self {
             training: true,
@@ -360,7 +368,7 @@ impl Module {
                 plain.del_item(name)?;
             }
             // So would a class attribute, and the parameter could never be read.
-            slf.borrow_mut().buffers.remove(&*name.to_cow()?);
+            slf.borrow_mut().forget_buffer(&name.to_cow()?);
             let is_new = value.is_instance_of::<Parameter>() && !members.contains(name)?;
             if is_new && slf.hasattr(name)? {
                 return Err(PyKeyError::new_err(format!(
@@ -380,13 +388,38 @@ impl Module {
                 type_name(value)
             )));
         }
+        let marked = match value.is_instance_of::<Tensor>() {
+            true => value.getattr_opt("_is_buffer")?,
+            false => None,
+        };
+        if marked.is_some_and(|marked| marked.is_truthy().unwrap_or(false)) {
+            let persistent = value.getattr("persistent")?.extract()?;
+            let buffer = Some(value.cast::<Tensor>()?);
+            return Self::register_buffer(slf, &name.to_cow()?, buffer, persistent);
+        }
         set_plain_attribute(slf, name, Some(value))
+    }
+
+    /// The parameters, buffers and modules by name. Changes count, and are not checked.
+    #[getter]
+    fn _members(&self, py: Python<'_>) -> Py<PyDict> {
+        self.members.clone_ref(py)
+    }
+
+    #[getter]
+    fn _buffer_names(&self) -> HashSet<String> {
+        self.buffers.clone()
+    }
+
+    #[getter]
+    fn _non_persistent_buffers_set(&self) -> HashSet<String> {
+        self.unsaved.clone()
     }
 
     fn __delattr__(slf: &Bound<'_, Self>, name: &Bound<'_, PyString>) -> PyResult<()> {
         let members = Self::members(slf);
         if members.contains(name)? {
-            slf.borrow_mut().buffers.remove(&*name.to_cow()?);
+            slf.borrow_mut().forget_buffer(&name.to_cow()?);
             return members.del_item(name);
         }
         set_plain_attribute(slf, name, None)
@@ -489,7 +522,7 @@ impl Module {
                 "attribute '{name}' already exists"
             )));
         }
-        slf.borrow_mut().buffers.remove(name);
+        slf.borrow_mut().forget_buffer(name);
         members.set_item(name, slf.py().None())
     }
 

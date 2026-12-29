@@ -180,7 +180,7 @@ const REDUCED: usize = 65_536;
 /// How many multiplications of a matrix product are worth another thread.
 pub(super) const PRODUCTS: usize = 65_536;
 
-fn convert<S: Element, T: Element>(
+pub(super) fn convert<S: Element, T: Element>(
     input: &[S],
     grain: usize,
     convert: impl Fn(S) -> T + Copy + Sync,
@@ -215,7 +215,7 @@ fn convert_all<S: Copy + Sync, T: Element>(
     })
 }
 
-fn zip_map<S: Element, T: Element>(
+pub(super) fn zip_map<S: Element, T: Element>(
     left: &[S],
     right: &[S],
     grain: usize,
@@ -729,7 +729,7 @@ impl Arith for i64 {
 // number at a time; write a vector `erf` for f64 if float64 `gelu` must be fast.
 unsafe extern "C" {
     /// Takes and returns plain numbers, so nothing can go wrong.
-    safe fn erf(x: f64) -> f64;
+    pub(super) safe fn erf(x: f64) -> f64;
 }
 
 macro_rules! float_arith {
@@ -2616,7 +2616,7 @@ fn gather_flipped<T: Element>(
 }
 
 /// Apply `function` to each pair of broadcast operand elements, in output order.
-fn broadcast_map<T: Element, U: Element>(
+pub(super) fn broadcast_map<T: Element, U: Element>(
     left: &[T],
     right: &[T],
     layout: &BroadcastLayout<'_>,

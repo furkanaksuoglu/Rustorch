@@ -341,13 +341,9 @@ def tensor_sort(self, dim=-1, descending=False, stable=False):
 
 
 def topk(self, k, dim=-1, largest=True, sorted=True):
-    values, indices = self._sort(dim, largest)
-    if self.ndim == 0:
-        return Extremes["topk"](values, indices)
-    if not 0 <= k <= self.shape[dim]:
+    if self.ndim and -self.ndim <= dim < self.ndim and not 0 <= k <= self.shape[dim]:
         raise RuntimeError("selected index k out of range")
-    index = (slice(None),) * (dim % self.ndim) + (slice(k),)
-    return Extremes["topk"](values[index], indices[index])
+    return Extremes["topk"](*self._sort(dim, largest, k if self.ndim else 1))
 
 
 def tensor_all(self, dim=None, keepdim=False):

@@ -1,6 +1,6 @@
 //! Two-dimensional convolution and pooling.
 
-use crate::autograd::{Rule, tracks};
+use crate::autograd::{self, Rule};
 use crate::backend::{Mix, Region, Regions, Resizing, Windows, reserve};
 use crate::nn::random_parameters;
 use crate::{DType, Tensor, TensorError, layout};
@@ -176,12 +176,9 @@ pub fn conv2d_with(
     layout(&[&shape[..], &[channels], &kernel].concat())?;
     let positions = output[0] * output[1];
     let patch = channels * kernel[0] * kernel[1];
-    // Only the gradient needs the patches themselves.
-    let result = if groups == 1 && !tracks(&[input, weight]) {
-        input.dense()?.convolve(&*weight.dense()?, &windows)?
-    } else {
-        None
-    };
+    let result = input
+        .dense()?
+        .convolve(&*weight.dense()?, &windows, groups)?;
     // A convolution is a linear layer that sees one patch of the image at a time.
     let mut result = if let Some(storage) = result {
         let shape = vec![images, filters, positions];
@@ -192,6 +189,13 @@ pub fn conv2d_with(
             strides: layout(&shape)?.1,
             shape,
         }
+        .recorded(&[weight, input], |_| {
+            Ok(Rule::Convolution(
+                windows,
+                groups,
+                autograd::saved(weight, input)?,
+            ))
+        })?
     } else if groups == 1 {
         weight
             .reshape(&[filters as isize, patch as isize])?
@@ -700,7 +704,7 @@ fn average(
 
 /// The elements under the filter at each of its positions: a tensor of shape (batch, elements of
 /// a filter, positions).
-fn patches(input: &Tensor, windows: Windows) -> Result<Tensor, TensorError> {
+pub(crate) fn patches(input: &Tensor, windows: Windows) -> Result<Tensor, TensorError> {
     let ([channels, ..], kernel, output) = (windows.image, windows.kernel, windows.output);
     // Checks that none of the products below overflows, even if there are no elements.
     layout(&[

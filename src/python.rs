@@ -1033,12 +1033,26 @@ impl Tensor {
         })
     }
 
+    #[pyo3(signature = (dim, descending, count = usize::MAX))]
     fn _sort(
         &self,
         #[pyo3(from_py_with = int_dim)] dim: isize,
         descending: bool,
+        count: usize,
     ) -> PyResult<(Self, Self)> {
-        Ok(self.sort(dim, descending)?)
+        Ok(self.first_sorted(dim, descending, count)?)
+    }
+
+    fn _leaky_relu(&self, slope: f64) -> PyResult<Self> {
+        Ok(self.leaky_relu(slope)?)
+    }
+
+    fn _hardswish(&self) -> PyResult<Self> {
+        Ok(self.hardswish()?)
+    }
+
+    fn _cumsum(&self, #[pyo3(from_py_with = int_dim)] dim: isize) -> PyResult<Self> {
+        Ok(self.cumsum(dim)?)
     }
 
     /// The variance, or with `root` the standard deviation.
@@ -2290,6 +2304,7 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(nn::_conv_transpose2d, module)?)?;
     module.add_function(wrap_pyfunction!(nn::_interpolate2d, module)?)?;
     module.add_function(wrap_pyfunction!(nn::_attention, module)?)?;
+    module.add_function(wrap_pyfunction!(nn::_group_norm, module)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_batch_norm, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_max_pool2d, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_avg_pool2d, &functional)?)?;

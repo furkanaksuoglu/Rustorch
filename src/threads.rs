@@ -148,33 +148,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// wrong number.
 const MOST_THREADS: usize = 256;
 
+/// The next job with work left. Looks for it for a while before sleeping, because the next operation
+/// often follows at once, also if the others were faster to finish the last one.
+fn next_job() -> Arc<Job> {
+    let mut spins = 0;
+    let mut jobs = lock(&TEAM.jobs);
+    loop {
+        let seen = TEAM.added.load(Ordering::Relaxed);
+        // Seats change only while the list is locked.
+        let open = jobs.iter().find(|job| {
+            job.next.load(Ordering::Relaxed) < job.parts && job.seats.load(Ordering::Relaxed) > 0
+        });
+        if let Some(job) = open {
+            job.seats.fetch_sub(1, Ordering::Relaxed);
+            return Arc::clone(job);
+        }
+        if spins < SPINS {
+            drop(jobs);
+            while spins < SPINS && TEAM.added.load(Ordering::Relaxed) == seen {
+                spins += 1;
+                std::hint::spin_loop();
+            }
+            jobs = lock(&TEAM.jobs);
+        } else {
+            jobs = TEAM.wake.wait(jobs).unwrap_or_else(PoisonError::into_inner);
+            spins = 0;
+        }
+    }
+}
+
 /// The endless loop of a helper.
 fn help() {
     loop {
-        let job = {
-            let mut jobs = lock(&TEAM.jobs);
-            loop {
-                // Seats change only while the list is locked.
-                let open = jobs.iter().find(|job| {
-                    job.next.load(Ordering::Relaxed) < job.parts
-                        && job.seats.load(Ordering::Relaxed) > 0
-                });
-                if let Some(job) = open {
-                    job.seats.fetch_sub(1, Ordering::Relaxed);
-                    break Arc::clone(job);
-                }
-                jobs = TEAM.wake.wait(jobs).unwrap_or_else(PoisonError::into_inner);
-            }
-        };
-        let seen = TEAM.added.load(Ordering::Relaxed);
-        job.work();
-        // The next operation often follows at once.
-        for _ in 0..SPINS {
-            if TEAM.added.load(Ordering::Relaxed) != seen {
-                break;
-            }
-            std::hint::spin_loop();
-        }
+        next_job().work();
     }
 }
 
@@ -334,7 +340,9 @@ pub fn for_rows<A: Send, B: Send>(
     if parts <= 1 {
         return write(0, first, second);
     }
-    let size = count.div_ceil(parts);
+    // Rather a few more parts than uneven ones: 11 rows in parts of 2 would keep one of 4 threads
+    // busy with 4 rows.
+    let size = count / parts;
     rows(
         first,
         size * width,

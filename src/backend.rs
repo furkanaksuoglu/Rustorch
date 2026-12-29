@@ -190,6 +190,31 @@ fn convert<S: Element, T: Element>(
     })
 }
 
+/// Whether `test` holds for all values. Without stopping early, for vector instructions.
+pub(super) fn all<T: Sync>(
+    values: &[T],
+    test: impl Fn(&T) -> bool + Sync,
+) -> Result<bool, TensorError> {
+    let blocks = collect(values.len().div_ceil(COSTLY), 8, |range| {
+        range.map(|block| {
+            let values = values[block * COSTLY..].iter().take(COSTLY);
+            values.fold(true, |all, value| all & test(value))
+        })
+    })?;
+    Ok(!blocks.contains(&false))
+}
+
+/// `convert` for a type that is not an element.
+fn convert_all<S: Copy + Sync, T: Element>(
+    input: &[S],
+    grain: usize,
+    convert: impl Fn(S) -> T + Copy + Sync,
+) -> Result<Vec<T>, TensorError> {
+    collect(input.len(), grain, |range| {
+        input[range].iter().map(move |&value| convert(value))
+    })
+}
+
 fn zip_map<S: Element, T: Element>(
     left: &[S],
     right: &[S],
@@ -200,6 +225,19 @@ fn zip_map<S: Element, T: Element>(
         let pairs = left[range.clone()].iter().zip(&right[range]);
         pairs.map(move |(&x, &y)| function(x, y))
     })
+}
+
+/// `zip_map` where `left` can be a single number for all elements.
+fn each_of<T: Element>(
+    left: &[T],
+    right: &[T],
+    grain: usize,
+    function: impl Fn(T, T) -> T + Copy + Sync,
+) -> Result<Vec<T>, TensorError> {
+    match *left {
+        [x] => convert(right, grain, move |y| function(x, y)),
+        _ => zip_map(left, right, grain, function),
+    }
 }
 
 fn cast_values<S: Element + Cast>(input: &[S], dtype: DType) -> Result<CpuData, TensorError> {
@@ -447,11 +485,23 @@ pub(super) trait Arith: Element + PartialOrd {
     fn sqrt(self) -> Self;
     fn tanh(self) -> Self;
     fn erf(self) -> Self;
+    /// The share of the normal distribution below this number; floats only.
+    fn normal(self) -> Self {
+        unreachable!("gelu rejects integer and bool input")
+    }
+    /// `exp` of a number up to 0, with 0 for tiny results; floats only.
+    fn exp_below_one(self) -> Self {
+        unreachable!("gelu rejects integer and bool input")
+    }
     fn floor(self) -> Self;
     fn ceil(self) -> Self;
     fn round(self) -> Self;
     fn sin(self) -> Self;
     fn cos(self) -> Self;
+    /// `sin`, or `cos` if `cosine`, of all elements with vector instructions, if there is a way.
+    fn vector_sines(_: &[Self], _cosine: bool) -> Option<Result<Vec<Self>, TensorError>> {
+        None
+    }
     /// The largest or smallest number, with a faster method that only some types and CPUs have.
     fn vector_extremum(_: &[Self], _largest: bool) -> Option<Self> {
         None
@@ -682,7 +732,7 @@ unsafe extern "C" {
 }
 
 macro_rules! float_arith {
-    ($($type:ty, $math:ident, $ln:expr, $erf:expr, $extremum:expr, $extremes:expr);*) => {$(
+    ($($type:ty, $math:ident, $ln:expr, $sin:expr, $cos:expr, $sines:expr, $erf:expr, $normal:expr, $extremum:expr, $extremes:expr);*) => {$(
         impl Arith for $type {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -719,19 +769,19 @@ macro_rules! float_arith {
             }
             /// IEEE 754-2019 maximum: NaN-propagating and ordering -0.0 below +0.0.
             fn maximum(self, other: Self) -> Self {
-                // Only signed zeros compare equal with different bits. There is no branch, so that
-                // this compiles to vector instructions.
-                let first = (self > other) | ((self == other) & self.is_sign_positive());
-                let nan = self.is_nan() | other.is_nan();
-                let larger = std::hint::select_unpredictable(first, self, other);
-                std::hint::select_unpredictable(nan, <$type>::NAN, larger)
+                // This compiles to vector instructions. NaN fails comparisons, which chooses `other`.
+                let larger = if self > other { self } else { other };
+                // Only signed zeros compare equal with different bits.
+                let both = <$type>::from_bits(self.to_bits() & other.to_bits());
+                let larger = if self == other { both } else { larger };
+                if self.is_nan() { <$type>::NAN } else { larger }
             }
             /// IEEE 754-2019 minimum: NaN-propagating and ordering -0.0 below +0.0.
             fn minimum(self, other: Self) -> Self {
-                let first = (self < other) | ((self == other) & self.is_sign_negative());
-                let nan = self.is_nan() | other.is_nan();
-                let smaller = std::hint::select_unpredictable(first, self, other);
-                std::hint::select_unpredictable(nan, <$type>::NAN, smaller)
+                let smaller = if self < other { self } else { other };
+                let both = <$type>::from_bits(self.to_bits() | other.to_bits());
+                let smaller = if self == other { both } else { smaller };
+                if self.is_nan() { <$type>::NAN } else { smaller }
             }
             fn neg(self) -> Self {
                 -self
@@ -761,10 +811,10 @@ macro_rules! float_arith {
                 self.round_ties_even()
             }
             fn sin(self) -> Self {
-                self.sin()
+                $sin(self)
             }
             fn cos(self) -> Self {
-                self.cos()
+                $cos(self)
             }
             fn pow(self, exponent: Self) -> Self {
                 self.powf(exponent)
@@ -814,6 +864,18 @@ macro_rules! float_arith {
             fn erf(self) -> Self {
                 $erf(self)
             }
+            fn normal(self) -> Self {
+                $normal(self)
+            }
+            fn exp_below_one(self) -> Self {
+                vecmath::$math::exp_below_one(self)
+            }
+            fn vector_sines(
+                input: &[Self],
+                cosine: bool,
+            ) -> Option<Result<Vec<Self>, TensorError>> {
+                $sines(input, cosine)
+            }
             fn vector_extremum(values: &[Self], largest: bool) -> Option<Self> {
                 $extremum(values, largest)
             }
@@ -826,9 +888,25 @@ macro_rules! float_arith {
 
 // SAFETY: this C function takes and returns plain numbers.
 float_arith!(
-    f32, single, vecmath::ln, vecmath::erf, vecmath::extremum, vecmath::extremes;
-    f64, double, f64::ln, |x| unsafe { erf(x) }, |_, _| None, |_, _, _| 0
+    f32, single, vecmath::ln, vecmath::sin, vecmath::cos,
+    |x, cosine| Some(vecmath::sines(x, cosine)), vecmath::erf, vecmath::normal, vecmath::extremum,
+    vecmath::extremes;
+    f64, double, f64::ln, f64::sin, f64::cos, |_, _| None, |x| unsafe { erf(x) },
+    |x| 0.5 * (1.0 + unsafe { erf(x * std::f64::consts::FRAC_1_SQRT_2) }), |_, _| None, |_, _, _| 0
 );
+
+/// Functions of `Storage::activation`.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Activation {
+    Gelu {
+        approximate: bool,
+    },
+    /// The slope below 0.
+    LeakyRelu(f64),
+    HardSwish,
+    /// `x * x * x`
+    Cube,
+}
 
 /// What an optimizer does to each element `x`, given an element of two other storages.
 #[derive(Clone, Copy, Debug)]
@@ -1002,15 +1080,20 @@ fn branch<T>(mut values: &[T], levels: u32, index: usize) -> &[T] {
     values
 }
 
-/// `pairwise_sum` by several threads: each adds up some branches of the same tree, so that the
-/// result is the same.
 fn shared_sum<T: Arith>(values: &[T]) -> T {
-    let levels = levels_of(values.len(), values.len(), LONGEST_SUM);
+    shared_sum_by(values, values, |x, _| x)
+}
+
+/// `pairwise_sum_by` by several threads: each adds up some branches of the same tree, so that the
+/// result is the same.
+fn shared_sum_by<T: Arith>(left: &[T], right: &[T], term: impl Fn(T, T) -> T + Copy + Sync) -> T {
+    let levels = levels_of(left.len(), left.len(), LONGEST_SUM);
     let mut sums = [T::ZERO; 1 << MOST_LEVELS];
     let count = 1 << levels;
     for_rows((&mut sums[..count], 1), no_output(), 1, |first, sums, _| {
         (first..).zip(sums).for_each(|(index, sum)| {
-            *sum = pairwise_sum(branch(values, levels, index));
+            let [left, right] = [left, right].map(|values| branch(values, levels, index));
+            *sum = pairwise_sum_by(left, right, term);
         });
     });
     let mut count = count;
@@ -1048,6 +1131,28 @@ pub(super) fn pairwise_sum_by<T: Arith>(
         fold_halves(sums, T::add).add(in_order(left_rest, right_rest))
     };
     sum_in_halves(left, right, &blocks)
+}
+
+/// The sums of `x - mean` and of its square, in the order of `pairwise_sum`.
+fn moments<T: Arith>(row: &[T], mean: T) -> [T; 2] {
+    if row.len() > LONGEST_SUM {
+        let (left, right) = row.split_at(row.len() / 2);
+        let (left, right) = (moments(left, mean), moments(right, mean));
+        return [left[0].add(right[0]), left[1].add(right[1])];
+    }
+    // Two sums need twice the registers.
+    const WIDTH: usize = SIDE_BY_SIDE / 2;
+    let (mut sums, mut squares) = ([T::ZERO; WIDTH], [T::ZERO; WIDTH]);
+    let (blocks, rest) = row.as_chunks::<WIDTH>();
+    // The rest is shorter than a block.
+    for block in blocks.iter().map(|block| &block[..]).chain([rest]) {
+        for ((sum, square), &x) in sums.iter_mut().zip(&mut squares).zip(block) {
+            let moved = x.sub(mean);
+            *sum = sum.add(moved);
+            *square = square.add(moved.mul(moved));
+        }
+    }
+    [sums, squares].map(|sums| fold_halves(sums, T::add))
 }
 
 /// The most elements that are added without splitting them first.
@@ -1179,6 +1284,11 @@ fn gather_reduce<T: Arith>(
             },
         );
     } else {
+        // All runs of elements that are next to each other are as long as the first one.
+        let gap = offsets.iter().zip(0..).position(|(&offset, i)| offset != i);
+        let run = gap.filter(|&run| {
+            run >= SIDE_BY_SIDE && matches!(operation, ReduceOp::Sum | ReduceOp::Mean)
+        });
         for_rows((&mut output, 1), no_output(), grain, |first, output, _| {
             if dense && offsets.len() < SIDE_BY_SIDE / 2 {
                 return reduce_short(input, operation, &bases[first..], offsets.len(), output);
@@ -1187,6 +1297,15 @@ fn gather_reduce<T: Arith>(
             for (output, &base) in output.iter_mut().zip(&bases[first..]) {
                 let result = if dense {
                     operation.apply(&input[base..base + offsets.len()])
+                } else if let Some(run) = run {
+                    let starts = offsets.iter().step_by(run).map(|&offset| base + offset);
+                    slice.clear();
+                    slice.extend(starts.map(|start| pairwise_sum(&input[start..start + run])));
+                    let sum = pairwise_sum(&slice);
+                    Ok(match operation {
+                        ReduceOp::Mean => sum.div_len(offsets.len()),
+                        _ => sum,
+                    })
                 } else {
                     slice.clear();
                     slice.extend(offsets.iter().map(|&offset| input[base + offset]));
@@ -1523,6 +1642,43 @@ fn matmul_values<T: Arith>(
     Ok(output)
 }
 
+/// Products of a matrix, stored as `rows` rows of `k` elements, and a vector: one result for each
+/// row. `starts` are the places of the matrix and the vector for each product.
+fn dots<T: Arith>(
+    matrix: &[T],
+    vector: &[T],
+    (rows, k): (usize, usize),
+    starts: impl ExactSizeIterator<Item = (usize, usize)>,
+) -> Result<Vec<T>, TensorError> {
+    let starts: Vec<_> = starts.collect();
+    let product = |x: T, y: T| x.mul(y);
+    let results = rows * starts.len();
+    if let ([(matrix_start, vector_start)], 1) = (&starts[..], rows) {
+        let (row, vector) = (&matrix[*matrix_start..][..k], &vector[*vector_start..][..k]);
+        return Ok(vec![shared_sum_by(row, vector, product)]);
+    }
+    collect(results, (PRODUCTS / k).max(1), |range| {
+        range.map(|index| {
+            let (matrix_start, vector_start) = starts[index / rows];
+            let row = &matrix[matrix_start + index % rows * k..][..k];
+            let vector = &vector[vector_start..][..k];
+            if k >= 2 * SIDE_BY_SIDE {
+                return pairwise_sum_by(row, vector, product);
+            }
+            let ((row, row_rest), (vector, vector_rest)) =
+                (row.as_chunks::<8>(), vector.as_chunks::<8>());
+            let mut sums = [T::ZERO; 8];
+            for (row, vector) in row.iter().zip(vector) {
+                for ((sum, &x), &y) in sums.iter_mut().zip(row).zip(vector) {
+                    *sum = sum.add(x.mul(y));
+                }
+            }
+            let rest = row_rest.iter().zip(vector_rest);
+            rest.fold(fold_halves(sums, T::add), |sum, (&x, &y)| sum.add(x.mul(y)))
+        })
+    })
+}
+
 /// The grain of `for_matrices` for `count` products that add up `k` numbers for each result: the
 /// threads share the matrices, or the rows of each if there are only a few.
 fn matrix_grain(count: usize, k: usize) -> usize {
@@ -1531,6 +1687,58 @@ fn matrix_grain(count: usize, k: usize) -> usize {
     } else {
         (PRODUCTS / k).max(1)
     }
+}
+
+/// Products of `m x 1` and `1 x n` matrices.
+fn outer<T: Arith>(
+    left: &[T],
+    right: &[T],
+    (m, n): (usize, usize),
+    starts: &[(usize, usize)],
+) -> Result<Vec<T>, TensorError> {
+    let size = (starts.len() * m * n, n);
+    collect_rows(size, no_output(), CHEAP, |first, output, _| {
+        for index in first..first + output.len() / n {
+            let (left_start, right_start) = starts[index / m];
+            let x = left[left_start + index % m];
+            // Adding to +0.0 like every other product.
+            let row = right[right_start..][..n].iter();
+            output.extend(row.map(move |&y| x.mul(y).add(T::ZERO)));
+        }
+    })
+}
+
+/// Whether `column_products` is faster than packing the left matrix for so few columns.
+fn few_columns(n: usize, k: usize) -> bool {
+    n < 4 && k >= 2 * SIDE_BY_SIDE
+}
+
+/// Products of matrices with only a few columns on the right: each element is the sum over a row
+/// and a column. `flipped` if the right matrices are stored column by column.
+fn column_products<T: Arith>(
+    left: &[T],
+    right: &[T],
+    (m, k, n): (usize, usize, usize),
+    starts: &[(usize, usize)],
+    flipped: bool,
+) -> Result<Vec<T>, TensorError> {
+    let columns = |&(_, start): &(usize, usize)| {
+        let right = &right[start..start + k * n];
+        if flipped {
+            Ok(right.to_vec())
+        } else {
+            by_rows(right, n)
+        }
+    };
+    let columns = starts.iter().map(columns).collect::<Result<Vec<_>, _>>()?;
+    let len = starts.len() * m * n;
+    collect(len, (PRODUCTS / k).max(1), |range| {
+        range.map(|index| {
+            let (product, row, column) = (index / (m * n), index / n % m, index % n);
+            let row = &left[starts[product].0 + row * k..][..k];
+            pairwise_sum_by(row, &columns[product][column * k..][..k], T::mul)
+        })
+    })
 }
 
 /// The same with `library_product`, for sizes that `reads_flipped` accepts.
@@ -1621,6 +1829,45 @@ mod accelerate {
             output: *mut f64,
             output_row: c_int,
         );
+        fn cblas_sdot(
+            len: c_int,
+            left: *const f32,
+            left_step: c_int,
+            right: *const f32,
+            right_step: c_int,
+        ) -> f32;
+        fn cblas_ddot(
+            len: c_int,
+            left: *const f64,
+            left_step: c_int,
+            right: *const f64,
+            right_step: c_int,
+        ) -> f64;
+    }
+
+    /// The sum of the products of `len` elements of two float vectors that begin at `starts`; None
+    /// for other dtypes and for sizes above Accelerate's limit.
+    pub fn dot(
+        left: &Storage,
+        right: &Storage,
+        len: usize,
+        starts: (usize, usize),
+    ) -> Option<Storage> {
+        let size = len.try_into().ok()?;
+        // SAFETY: both slices have `len` elements, and Accelerate reads only those.
+        Some(Storage::Cpu(match (left, right) {
+            (Storage::Cpu(CpuData::Float32(left)), Storage::Cpu(CpuData::Float32(right))) => {
+                let (left, right) = (&left[starts.0..][..len], &right[starts.1..][..len]);
+                let sum = unsafe { cblas_sdot(size, left.as_ptr(), 1, right.as_ptr(), 1) };
+                CpuData::Float32(vec![sum])
+            }
+            (Storage::Cpu(CpuData::Float64(left)), Storage::Cpu(CpuData::Float64(right))) => {
+                let (left, right) = (&left[starts.0..][..len], &right[starts.1..][..len]);
+                let sum = unsafe { cblas_ddot(size, left.as_ptr(), 1, right.as_ptr(), 1) };
+                CpuData::Float64(vec![sum])
+            }
+            _ => return None,
+        }))
     }
 
     /// `Storage::matmul` for floats; None for other dtypes and for sizes above Accelerate's limit.
@@ -1766,6 +2013,7 @@ pub(crate) fn reads_flipped(dtype: DType, (m, k, n): (usize, usize, usize)) -> b
 
 /// The positions of a filter that slides over images of the shape (channels, height, width).
 /// The other pairs are for the height and the width.
+#[derive(Clone, Copy)]
 pub(crate) struct Windows {
     pub batch: usize,
     pub image: [usize; 3],
@@ -1875,18 +2123,57 @@ impl Windows {
         })
     }
 
-    /// One image with the zeros of the padding around it, as large as `span`.
-    fn padded<T: Arith>(&self, image: &[T]) -> Result<Vec<T>, TensorError> {
+    /// The place of a pixel in a row of a `padded` image.
+    fn place(&self, column: usize) -> usize {
+        let step = self.stride[1];
+        column / step + column % step * self.span()[1].div_ceil(step)
+    }
+
+    /// The length of a row of a `padded` image.
+    fn row(&self) -> usize {
+        let (step, columns) = (self.stride[1], self.span()[1]);
+        columns.div_ceil(step) * step.min(columns)
+    }
+
+    /// Where the pixel under each element of a filter is in a `padded` image, for the first position.
+    fn offsets(&self) -> Result<Vec<usize>, TensorError> {
+        let ([channels, ..], [rows, _]) = (self.image, self.span());
+        let mut offsets = reserve(channels * self.kernel[0] * self.kernel[1])?;
+        for channel in 0..channels {
+            for row in 0..self.kernel[0] {
+                let start = (channel * rows + row * self.dilation[0]) * self.row();
+                let columns = 0..self.kernel[1];
+                offsets.extend(columns.map(|column| start + self.place(column * self.dilation[1])));
+            }
+        }
+        Ok(offsets)
+    }
+
+    /// One image with the zeros of the padding around it. If the filters move by more than one
+    /// column, the pixels of a row are in the order in which the positions need them: first those
+    /// that are whole steps from the first pixel, then those from the second one, and so on.
+    /// `more` zeros follow at the end.
+    fn padded<T: Arith>(&self, image: &[T], more: usize) -> Result<Vec<T>, TensorError> {
         let ([channels, height, width], [rows, columns]) = (self.image, self.span());
-        let [above, before] = self.padding;
-        let mut padded = reserve_zeroed(channels * rows * columns)?;
+        let ([above, before], step, row_len) = (self.padding, self.stride[1], self.row());
+        let mut padded = reserve_zeroed(channels * rows * row_len + more)?;
         let len = width.min(columns.saturating_sub(before));
         if len > 0 {
             for channel in 0..channels {
                 for row in 0..height.min(rows.saturating_sub(above)) {
-                    let to = (channel * rows + above + row) * columns + before;
+                    let to = (channel * rows + above + row) * row_len;
                     let from = (channel * height + row) * width;
-                    padded[to..to + len].copy_from_slice(&image[from..from + len]);
+                    let pixels = &image[from..from + len];
+                    for first in 0..step.min(len) {
+                        let to = to + self.place(before + first);
+                        if step == 1 {
+                            padded[to..to + len].copy_from_slice(pixels);
+                        } else {
+                            let pixels = pixels[first..].iter().step_by(step);
+                            let targets = padded[to..].iter_mut().zip(pixels);
+                            targets.for_each(|(to, &pixel)| *to = pixel);
+                        }
+                    }
                 }
             }
         }
@@ -1899,37 +2186,23 @@ impl Windows {
         &self,
         tiles: &mut [T],
         padded: &[T],
-        elements: Range<usize>,
+        offsets: &[usize],
         positions: Range<usize>,
     ) {
-        let ([rows, columns], step) = (self.span(), self.stride[1]);
-        let [kernel_rows, kernel_columns] = self.kernel;
-        // The pixel under this element of the filter at the first position.
-        let pixel = |element: usize| {
-            let (element, column) = (element / kernel_columns, element % kernel_columns);
-            let (channel, row) = (element / kernel_rows, element % kernel_rows);
-            (channel * rows + row * self.dilation[0]) * columns + column * self.dilation[1]
-        };
         let width = T::COLUMNS;
         let firsts = positions.clone().step_by(width);
-        for (tile, first) in tiles.chunks_exact_mut(elements.len() * width).zip(firsts) {
+        for (tile, first) in tiles.chunks_exact_mut(offsets.len() * width).zip(firsts) {
             let end = positions.end.min(first + width);
             let mut place = first;
             // The positions of a tile can lie in several rows of the image.
             while place < end {
                 let (row, column) = (place / self.output[1], place % self.output[1]);
                 let len = (self.output[1] - column).min(end - place);
-                let start = row * self.stride[0] * columns + column * step;
+                let start = row * self.stride[0] * self.row() + column;
                 let to = place - first;
-                for (tile, element) in tile.chunks_exact_mut(width).zip(elements.clone()) {
-                    let pixels = &padded[start + pixel(element)..][..(len - 1) * step + 1];
-                    if step > 1 {
-                        let pixels = pixels.iter().step_by(step);
-                        tile[to..]
-                            .iter_mut()
-                            .zip(pixels)
-                            .for_each(|(to, &x)| *to = x);
-                    } else if len == width {
+                for (tile, &offset) in tile.chunks_exact_mut(width).zip(offsets) {
+                    let pixels = &padded[start + offset..][..len];
+                    if len == width {
                         // A copy of a fixed size is only a few instructions.
                         tile[..T::COLUMNS].copy_from_slice(&pixels[..T::COLUMNS]);
                     } else {
@@ -1941,15 +2214,62 @@ impl Windows {
         }
     }
 
+    /// The convolution of images with only a few filters for each group of channels: every row of
+    /// the result is a sum of rows of the image. The filters move by one column at a time.
+    fn convolve_few<T: products::Float>(
+        &self,
+        input: &[T],
+        filters: &[T],
+        groups: usize,
+    ) -> Result<Vec<T>, TensorError> {
+        let [channels, height, width] = self.image;
+        let group = Self {
+            batch: 1,
+            image: [channels / groups, height, width],
+            ..*self
+        };
+        let pixels = group.image.iter().product::<usize>();
+        let k = group.image[0] * self.kernel[0] * self.kernel[1];
+        let (m, n) = (filters.len() / groups / k, self.output[0] * self.output[1]);
+        let offsets = group.offsets()?;
+        let mut output = reserve_zeroed::<T>(self.batch * groups * m * n)?;
+        for_matrices(
+            (&mut output, m * n),
+            no_output(),
+            (PRODUCTS / k).max(1),
+            |index, output, _| {
+                let image = group.padded(&input[index * pixels..(index + 1) * pixels], 0)?;
+                let filters = filters[index % groups * m * k..].chunks_exact(k);
+                for (output, filter) in output.chunks_exact_mut(n).zip(filters) {
+                    for (top, sums) in output.chunks_exact_mut(self.output[1]).enumerate() {
+                        let image = &image[top * self.stride[0] * self.row()..];
+                        products::add_parts(sums, filter, image, &offsets);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(output)
+    }
+
     /// The convolution of images with filters that see all channels: for each image, the matrix
     /// product of the filters and the patches.
     fn convolve<T: products::Float>(
         &self,
         input: &[T],
         filters: &[T],
+        groups: usize,
+        few: bool,
     ) -> Result<Vec<T>, TensorError> {
+        if few {
+            return self.convolve_few(input, filters, groups);
+        }
         let k = self.image[0] * self.kernel[0] * self.kernel[1];
         let (m, n) = (filters.len() / k, self.output[0] * self.output[1]);
+        // The end of a short row would waste most of a tile.
+        let width = self.output[1];
+        let direct = width.next_multiple_of(T::COLUMNS) * 4 <= width * 5;
+        let offsets = self.offsets()?;
         let pixels = self.image.iter().product::<usize>();
         let filters = products::pack_left(filters, (m, k))?;
         let mut output = reserve_zeroed::<T>(self.batch * m * n)?;
@@ -1958,13 +2278,25 @@ impl Windows {
             no_output(),
             matrix_grain(self.batch, k),
             |index, output, _| {
-                let image = self.padded(&input[index * pixels..(index + 1) * pixels])?;
+                let image = &input[index * pixels..(index + 1) * pixels];
+                let image = self.padded(image, T::COLUMNS)?;
+                if direct {
+                    let positions = products::Positions {
+                        image: &image,
+                        offsets: &offsets,
+                        // With a single row, the step can be huge, but it is not used.
+                        step: self.stride[0].saturating_mul(self.row()),
+                        size: self.output,
+                    };
+                    products::add_from_image(output, &filters, m, &positions);
+                    return Ok(());
+                }
                 T::add_packed(
                     output,
                     products::Left::Packed(&filters),
                     (m, k, n),
                     |tiles, elements, positions| {
-                        self.pack(tiles, &image, elements, positions);
+                        self.pack(tiles, &image, &offsets[elements], positions);
                     },
                 )
             },
@@ -2073,8 +2405,12 @@ fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, Ten
         UnaryOp::Floor => convert(input, CHEAP, T::floor),
         UnaryOp::Ceil => convert(input, CHEAP, T::ceil),
         UnaryOp::Round => convert(input, CHEAP, T::round),
-        UnaryOp::Sin => convert(input, COSTLY, T::sin),
-        UnaryOp::Cos => convert(input, COSTLY, T::cos),
+        UnaryOp::Sin => {
+            T::vector_sines(input, false).unwrap_or_else(|| convert(input, COSTLY, T::sin))
+        }
+        UnaryOp::Cos => {
+            T::vector_sines(input, true).unwrap_or_else(|| convert(input, COSTLY, T::cos))
+        }
         UnaryOp::Tan => convert(input, COSTLY, |x| x.precisely(f64::tan)),
         UnaryOp::Atan => convert(input, COSTLY, |x| x.precisely(f64::atan)),
         UnaryOp::Log1p => convert(input, COSTLY, |x| x.precisely(f64::ln_1p)),
@@ -2420,6 +2756,17 @@ fn concat_values<T: Element>(
         .map(|(storage, block)| storage.cpu_values::<T>().map(|values| (values, *block)))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| TensorError("Concatenated storages must share a dtype".into()))?;
+    if outer == 1 {
+        // The threads share the only row.
+        return collect_rows((len, 1), no_output(), CHEAP, |mut start, data, _| {
+            for &(values, block) in &parts {
+                let from = start.min(block);
+                let to = block.min(from + data.len());
+                data.extend(values[from..to].iter().copied());
+                start -= from;
+            }
+        });
+    }
     collect_rows(
         (len, len / outer.max(1)),
         no_output(),
@@ -2526,10 +2873,16 @@ impl Storage {
     /// A new storage holding the `len` elements from `start`.
     pub fn slice(&self, start: usize, len: usize) -> Result<Self, TensorError> {
         Ok(keep_dtype!(self, input => {
-            let mut output = reserve(len)?;
-            output.extend_from_slice(&input[start..start + len]);
-            output
+            let input = &input[start..start + len];
+            collect_rows((len, 1), no_output(), CHEAP, |first, output, _| {
+                output.extend(input[first..first + output.len()].iter().copied());
+            })?
         }))
+    }
+
+    /// The values themselves if nothing else has them, or else a copy.
+    pub fn take(this: Arc<Self>) -> Result<Self, TensorError> {
+        Arc::try_unwrap(this).or_else(|shared| shared.slice(0, shared.len()))
     }
 
     /// The elements of a view, in row-major order.
@@ -2601,9 +2954,93 @@ impl Storage {
     /// A new storage holding the elements at `offsets`, in order.
     pub fn gather(&self, offsets: &[usize]) -> Result<Self, TensorError> {
         Ok(keep_dtype!(self, input => {
-            let mut output = reserve(offsets.len())?;
-            output.extend(offsets.iter().map(|&offset| input[offset]));
-            output
+            convert_all(offsets, COSTLY, |offset| input[offset])?
+        }))
+    }
+
+    /// The elements at the places `row(index)`, for `len` elements in rows of `width`.
+    pub fn gather_rows<I: ExactSizeIterator<Item = usize>>(
+        &self,
+        (len, width): (usize, usize),
+        row: impl Fn(usize) -> I + Sync,
+    ) -> Result<Self, TensorError> {
+        Ok(keep_dtype!(self, input => {
+            collect_rows((len, width), no_output(), COSTLY, |first, output, _| {
+                for index in first..first + output.len() / width {
+                    output.extend(row(index).map(|place| input[place]));
+                }
+            })?
+        }))
+    }
+
+    /// The sums of all elements up to each one along an axis of `len` elements, `inner` places
+    /// apart; from the end if `reverse`.
+    pub fn cumsum(&self, len: usize, inner: usize, reverse: bool) -> Result<Self, TensorError> {
+        /// Adds up in a wider type `S`, as PyTorch does.
+        fn compute<T: Element, S: Copy + Default>(
+            input: &[T],
+            (len, inner): (usize, usize),
+            reverse: bool,
+            add: impl Fn(S, T) -> S + Sync,
+            narrow: impl Fn(S) -> T + Sync,
+        ) -> Result<Vec<T>, TensorError> {
+            let block = len * inner;
+            let mut output = reserve_zeroed(input.len())?;
+            for_rows(
+                (&mut output, block),
+                no_output(),
+                CHEAP,
+                |first, output, _| {
+                    let mut sums = vec![S::default(); inner];
+                    let blocks = input[first * block..].chunks_exact(block);
+                    for (output, input) in output.chunks_exact_mut(block).zip(blocks) {
+                        if inner == 1 {
+                            // A single sum can stay in a register.
+                            let mut sum = S::default();
+                            let step = |(output, &x): (&mut T, &T)| {
+                                sum = add(sum, x);
+                                *output = narrow(sum);
+                            };
+                            let pairs = output.iter_mut().zip(input);
+                            if reverse {
+                                pairs.rev().for_each(step);
+                            } else {
+                                pairs.for_each(step);
+                            }
+                            continue;
+                        }
+                        sums.fill(S::default());
+                        for index in 0..len {
+                            let row = if reverse { len - 1 - index } else { index } * inner;
+                            let (output, input) =
+                                (&mut output[row..][..inner], &input[row..][..inner]);
+                            for ((output, &x), sum) in output.iter_mut().zip(input).zip(&mut sums) {
+                                *sum = add(*sum, x);
+                                *output = narrow(*sum);
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(output)
+        }
+        let (Self::Cpu(input), sizes) = (self, (len, inner));
+        Ok(Self::Cpu(match input {
+            CpuData::Float32(input) => {
+                let add = |sum: f64, x| sum + f64::from(x);
+                CpuData::Float32(compute(input, sizes, reverse, add, |sum| sum as f32)?)
+            }
+            CpuData::Float64(input) => CpuData::Float64(compute(
+                input,
+                sizes,
+                reverse,
+                |sum: f64, x| sum + x,
+                |x| x,
+            )?),
+            CpuData::Int64(input) => {
+                CpuData::Int64(compute(input, sizes, reverse, i64::wrapping_add, |x| x)?)
+            }
+            CpuData::Bool(_) => return Err(TensorError("cumsum needs numbers".into())),
         }))
     }
 
@@ -2688,22 +3125,34 @@ impl Storage {
 
     /// The convolution of images with `filters` that see all channels, a matrix (filters, elements)
     /// stored row by row. None if `take_windows` and `matmul` are the way to do it.
-    pub fn convolve(&self, filters: &Self, windows: &Windows) -> Result<Option<Self>, TensorError> {
-        let elements = windows.image[0] * windows.kernel[0] * windows.kernel[1];
+    pub fn convolve(
+        &self,
+        filters: &Self,
+        windows: &Windows,
+        groups: usize,
+    ) -> Result<Option<Self>, TensorError> {
+        let elements = windows.image[0] / groups * windows.kernel[0] * windows.kernel[1];
         let sizes = [
             windows.batch,
             elements,
             windows.output[0],
             windows.output[1],
         ];
-        // Accelerate cannot read tiles, and packing is too much work for a few filters. `matmul`
-        // has another way for a single column, which rounds differently.
-        if cfg!(target_os = "macos")
-            || !products::available()
+        // `matmul` has another way for a few columns, which rounds differently.
+        if !products::available()
             || sizes.contains(&0)
-            || windows.output == [1, 1]
-            || filters.len() < products::ROWS * elements
+            || windows.output[0].saturating_mul(windows.output[1]) < 4
         {
+            return Ok(None);
+        }
+        // Packing is too much work for a few filters. Accelerate cannot read tiles, and it is only
+        // slow for many small products.
+        let few = filters.len() / groups < products::ROWS * elements;
+        let fits = match (few, groups) {
+            (_, 1) => cfg!(not(target_os = "macos")),
+            (few, _) => few,
+        };
+        if !fits {
             return Ok(None);
         }
         // Large steps over a lot of padding: the zeros would need more memory than the patches.
@@ -2714,12 +3163,12 @@ impl Storage {
             return Ok(None);
         }
         Ok(match (self, filters) {
-            (Self::Cpu(CpuData::Float32(input)), Self::Cpu(CpuData::Float32(filters))) => {
-                Some(CpuData::Float32(windows.convolve(input, filters)?))
-            }
-            (Self::Cpu(CpuData::Float64(input)), Self::Cpu(CpuData::Float64(filters))) => {
-                Some(CpuData::Float64(windows.convolve(input, filters)?))
-            }
+            (Self::Cpu(CpuData::Float32(input)), Self::Cpu(CpuData::Float32(filters))) => Some(
+                CpuData::Float32(windows.convolve(input, filters, groups, few)?),
+            ),
+            (Self::Cpu(CpuData::Float64(input)), Self::Cpu(CpuData::Float64(filters))) => Some(
+                CpuData::Float64(windows.convolve(input, filters, groups, few)?),
+            ),
             _ => None,
         }
         .map(Self::Cpu))
@@ -3181,15 +3630,62 @@ impl Storage {
         }))
     }
 
+    /// The sums of the products with `other` over runs of `run` elements, one sum for each of `count`
+    /// runs that follow each other, and then the first sum again.
+    pub fn sum_products(
+        &self,
+        other: &Self,
+        run: usize,
+        count: usize,
+    ) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(
+            left: &[T],
+            right: &[T],
+            run: usize,
+            count: usize,
+        ) -> Result<Vec<T>, TensorError> {
+            let rounds = left.len() / (run * count);
+            collect(count, (REDUCED / (rounds * run)).max(1), |range| {
+                range.map(|index| {
+                    let sums: Vec<T> = (0..rounds)
+                        .map(|round| {
+                            let part = (round * count + index) * run..;
+                            let (left, right) = (&left[part.clone()][..run], &right[part][..run]);
+                            pairwise_sum_by(left, right, T::mul)
+                        })
+                        .collect();
+                    pairwise_sum(&sums)
+                })
+            })
+        }
+        same_dtype!(self, other, (left, right) => compute(left, right, run, count)?)
+    }
+
+    /// The gradient of `Activation::LeakyRelu` from the gradient of its result, `self`, which can be a
+    /// single number for all elements, and its input.
+    pub fn leaky_relu_gradient(&self, input: &Self, slope: f64) -> Result<Self, TensorError> {
+        fn compute<T: Arith>(g: &[T], x: &[T], slope: T) -> Result<Vec<T>, TensorError> {
+            each_of(
+                g,
+                x,
+                CHEAP,
+                move |g, x| {
+                    if x > T::ZERO { g } else { g.mul(slope) }
+                },
+            )
+        }
+        same_dtype!(self, input, (g, x) => compute(g, x, rounded(slope))?)
+    }
+
     /// The gradient of a unary operation from the gradient of its result, `self`, and the value
-    /// it saved, with PyTorch's formulas.
+    /// it saved, with PyTorch's formulas. `self` can be a single number for all elements.
     pub fn unary_gradient(&self, saved: &Self, operation: UnaryOp) -> Result<Self, TensorError> {
         fn each<T: Arith>(
             g: &[T],
             s: &[T],
             f: impl Fn(T, T) -> T + Copy + Sync,
         ) -> Result<Vec<T>, TensorError> {
-            zip_map(g, s, CHEAP, f)
+            each_of(g, s, CHEAP, f)
         }
         fn compute<T: Arith>(
             g: &[T],
@@ -3212,18 +3708,20 @@ impl Storage {
                 UnaryOp::Relu => each(g, s, move |g, s| if s <= zero { zero } else { g }),
                 UnaryOp::Sigmoid => each(g, s, move |g, s| g.mul(one.sub(s)).mul(s)),
                 UnaryOp::Tanh => each(g, s, move |g, s| g.mul(one.sub(s.mul(s)))),
-                UnaryOp::Erf => zip_map(g, s, COSTLY, move |g, s| {
+                UnaryOp::Erf => each_of(g, s, COSTLY, move |g, s| {
                     s.mul(s).neg().exp().mul(two_over_sqrt_pi).mul(g)
                 }),
-                UnaryOp::Sin => zip_map(g, s, COSTLY, move |g, s| g.mul(s.cos())),
-                UnaryOp::Cos => zip_map(g, s, COSTLY, move |g, s| g.mul(s.sin().neg())),
-                UnaryOp::Tan => zip_map(g, s, COSTLY, move |g, s| {
+                UnaryOp::Sin => each(g, &unary_values(s, UnaryOp::Cos)?, T::mul),
+                UnaryOp::Cos => each(g, &unary_values(s, UnaryOp::Sin)?, move |g, sin| {
+                    g.mul(sin.neg())
+                }),
+                UnaryOp::Tan => each_of(g, s, COSTLY, move |g, s| {
                     let tan = s.precisely(f64::tan);
                     g.mul(one.add(tan.mul(tan)))
                 }),
                 UnaryOp::Atan => each(g, s, move |g, s| g.div(one.add(s.mul(s)))),
                 UnaryOp::Log1p => each(g, s, move |g, s| g.div(one.add(s))),
-                UnaryOp::Expm1 => zip_map(g, s, COSTLY, move |g, s| g.mul(s.exp())),
+                UnaryOp::Expm1 => each_of(g, s, COSTLY, move |g, s| g.mul(s.exp())),
                 UnaryOp::Log2 => each(g, s, move |g, s| {
                     g.div(s.precisely(|x| x * std::f64::consts::LN_2))
                 }),
@@ -3248,14 +3746,15 @@ impl Storage {
         }))
     }
 
-    /// `gelu` of each element in one pass, and its slope there if `with_slope`.
-    pub fn gelu(
+    /// An activation of each element in one pass, and its slope there if `with_slope`.
+    pub fn activation(
         &self,
-        approximate: bool,
+        activation: Activation,
         with_slope: bool,
     ) -> Result<(Self, Option<Self>), TensorError> {
         fn both<T: Arith>(
             input: &[T],
+            grain: usize,
             function: impl Fn(T) -> (T, T) + Sync,
         ) -> Result<(Vec<T>, Vec<T>), TensorError> {
             let len = input.len();
@@ -3263,7 +3762,7 @@ impl Storage {
             for_rows(
                 (&mut output.spare_capacity_mut()[..len], 1),
                 (&mut slopes.spare_capacity_mut()[..len], 1),
-                COSTLY,
+                grain,
                 |first, output, slopes| {
                     let pairs = output.iter_mut().zip(slopes);
                     for ((output, slope), &x) in pairs.zip(&input[first..]) {
@@ -3283,11 +3782,51 @@ impl Storage {
         }
         fn compute<T: Arith>(
             input: &[T],
-            approximate: bool,
+            activation: Activation,
             with_slope: bool,
         ) -> Result<(Vec<T>, Option<Vec<T>>), TensorError> {
             use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
             let [one, half] = [1.0, 0.5].map(rounded::<T>);
+            let approximate = match activation {
+                Activation::Gelu { approximate } => approximate,
+                Activation::Cube => {
+                    let three = rounded::<T>(3.0);
+                    let value = |x: T| x.mul(x).mul(x);
+                    if !with_slope {
+                        return Ok((convert(input, CHEAP, value)?, None));
+                    }
+                    let slope = move |x: T| x.mul(x).mul(three);
+                    let (output, slopes) = both(input, CHEAP, |x| (value(x), slope(x)))?;
+                    return Ok((output, Some(slopes)));
+                }
+                Activation::LeakyRelu(slope) => {
+                    let slope = rounded::<T>(slope);
+                    let slope = move |x: T| if x > T::ZERO { one } else { slope };
+                    let value = move |x: T| x.mul(slope(x));
+                    // `leaky_relu_gradient` finds the slopes again, which is faster than storing them.
+                    return Ok((convert(input, CHEAP, value)?, None));
+                }
+                Activation::HardSwish => {
+                    let [zero, three, six] = [0.0, 3.0, 6.0].map(rounded::<T>);
+                    let below = three.neg();
+                    let value = move |x: T| {
+                        // Between 0 and 6, and NaN for NaN.
+                        let factor = x.add(three);
+                        let factor = if factor < zero { zero } else { factor };
+                        let factor = if factor > six { six } else { factor };
+                        x.mul(factor).div(six)
+                    };
+                    if !with_slope {
+                        return Ok((convert(input, CHEAP, value)?, None));
+                    }
+                    let (output, slopes) = both(input, CHEAP, |x| {
+                        let bent = x.add(x).add(three).div(six);
+                        let slope = if x <= below { zero } else { bent };
+                        (value(x), if x >= three { one } else { slope })
+                    })?;
+                    return Ok((output, Some(slopes)));
+                }
+            };
             if approximate {
                 let [cubic, scale] = [0.044715, FRAC_2_SQRT_PI * FRAC_1_SQRT_2].map(rounded::<T>);
                 let steeper = rounded::<T>(3.0 * 0.044715);
@@ -3296,7 +3835,7 @@ impl Storage {
                 if !with_slope {
                     return Ok((convert(input, COSTLY, |x| value(x, share(x)))?, None));
                 }
-                let (output, slopes) = both(input, |x| {
+                let (output, slopes) = both(input, COSTLY, |x| {
                     let tanh = share(x);
                     let inner = one.add(x.mul(x).mul(steeper)).mul(scale);
                     let change = one.sub(tanh.mul(tanh)).mul(inner).mul(half);
@@ -3304,15 +3843,13 @@ impl Storage {
                 })?;
                 return Ok((output, Some(slopes)));
             }
-            let [scale, density] =
-                [FRAC_1_SQRT_2, FRAC_2_SQRT_PI * FRAC_1_SQRT_2 * 0.5].map(rounded::<T>);
-            let below = move |x: T| x.mul(scale).erf().add(one).mul(half);
+            let density = rounded::<T>(FRAC_2_SQRT_PI * FRAC_1_SQRT_2 * 0.5);
             if !with_slope {
-                return Ok((convert(input, COSTLY, |x| x.mul(below(x)))?, None));
+                return Ok((convert(input, COSTLY, |x| x.mul(x.normal()))?, None));
             }
-            let (output, slopes) = both(input, |x| {
-                let below = below(x);
-                let density = x.mul(x).mul(half).neg().exp().mul(density);
+            let (output, slopes) = both(input, COSTLY, |x| {
+                let below = x.normal();
+                let density = x.mul(x).mul(half).neg().exp_below_one().mul(density);
                 (x.mul(below), below.add(x.mul(density)))
             })?;
             Ok((output, Some(slopes)))
@@ -3320,14 +3857,14 @@ impl Storage {
         let Self::Cpu(input) = self;
         let (output, slopes) = match input {
             CpuData::Float32(input) => {
-                let (output, slopes) = compute(input, approximate, with_slope)?;
+                let (output, slopes) = compute(input, activation, with_slope)?;
                 (CpuData::Float32(output), slopes.map(CpuData::Float32))
             }
             CpuData::Float64(input) => {
-                let (output, slopes) = compute(input, approximate, with_slope)?;
+                let (output, slopes) = compute(input, activation, with_slope)?;
                 (CpuData::Float64(output), slopes.map(CpuData::Float64))
             }
-            _ => return Err(TensorError("gelu needs a float dtype".into())),
+            _ => return Err(TensorError("an activation needs a float dtype".into())),
         };
         Ok((Self::Cpu(output), slopes.map(Self::Cpu)))
     }
@@ -3448,6 +3985,8 @@ impl Storage {
             let size = rows.len() * columns.len();
             let mut output = reserve_zeroed(input.len() / image * size)?;
             let grain = (CHEAP * size / image).max(1);
+            let covers = |regions: &[Region], len: usize| matches!(regions, [region] if region.to - region.from == len && region.size == len);
+            let whole = covers(rows, image / width) && covers(columns, width);
             for_rows(
                 (&mut output, size),
                 no_output(),
@@ -3455,6 +3994,10 @@ impl Storage {
                 |first, output, _| {
                     let images = input[first * image..].chunks_exact(image);
                     for (output, image) in output.chunks_exact_mut(size).zip(images) {
+                        if whole {
+                            output[0] = pairwise_sum(image).div_len(image.len());
+                            continue;
+                        }
                         for (output, row) in output.chunks_exact_mut(columns.len()).zip(rows) {
                             // Adding whole rows reads the memory in order.
                             for line in image.chunks_exact(width).take(row.to).skip(row.from) {
@@ -3516,26 +4059,54 @@ impl Storage {
 
     /// Scale each row of `len` elements to mean 0 and variance 1, adding `eps` to the variance.
     /// Also returns what each row was multiplied by, its mean and its variance.
-    pub fn normalize_rows(&self, len: usize, eps: f64) -> Result<(Self, [Self; 3]), TensorError> {
+    ///
+    /// With `affine`, the output is then multiplied by its first storage and the second is added:
+    /// one number of each for every `run` elements, and from the first again after the last one.
+    pub fn normalize_rows(
+        &self,
+        len: usize,
+        eps: f64,
+        affine: Option<([&Self; 2], usize)>,
+    ) -> Result<(Self, [Self; 3]), TensorError> {
         fn compute<T: Arith>(
             input: &[T],
             len: usize,
             eps: T,
+            affine: Option<([&[T]; 2], usize)>,
         ) -> Result<(Vec<T>, [Vec<T>; 3]), TensorError> {
             // The three numbers of each row.
             let mut all = reserve_zeroed(input.len() / len * 3)?;
             let (size, second) = ((input.len(), len), (&mut all[..], 3));
             let output = collect_rows(size, second, COSTLY, |first, output, all| {
                 let rows = input[first * len..].chunks_exact(len);
-                for (row, to) in rows.zip(all.as_chunks_mut::<3>().0) {
+                for ((row, to), index) in rows.zip(all.as_chunks_mut::<3>().0).zip(first..) {
                     let mean = pairwise_sum(row).div_len(len);
-                    let output = output.extend(row.iter().map(move |&x| x.sub(mean)));
                     // Twice, because the first mean is rounded: equal numbers must become exactly 0.
-                    let rest = pairwise_sum(output).div_len(len);
-                    output.iter_mut().for_each(move |x| *x = x.sub(rest));
-                    let variance = pairwise_sum_by(output, output, T::mul).div_len(len);
+                    let [rest, squares] = moments(row, mean).map(|sum| sum.div_len(len));
+                    let moved = move |x: T| x.sub(mean).sub(rest);
+                    // `rest` is tiny, but for large equal numbers rounding could go below 0.
+                    let variance = squares.sub(rest.mul(rest));
+                    let variance = if variance < T::ZERO {
+                        T::ZERO
+                    } else {
+                        variance
+                    };
                     let scale = T::ONE.div(variance.add(eps).sqrt());
-                    output.iter_mut().for_each(move |x| *x = x.mul(scale));
+                    let scaled = move |x: T| moved(x).mul(scale);
+                    match affine {
+                        None => drop(output.extend(row.iter().map(move |&x| scaled(x)))),
+                        Some(([weight, bias], 1)) if weight.len() == len => {
+                            let row = row.iter().zip(weight).zip(bias);
+                            output.extend(row.map(move |((&x, &w), &b)| scaled(x).mul(w).add(b)));
+                        }
+                        Some(([weight, bias], run)) => {
+                            for (row, place) in row.chunks_exact(run).zip(index * (len / run)..) {
+                                let place = place % weight.len();
+                                let (w, b) = (weight[place], bias[place]);
+                                output.extend(row.iter().map(move |&x| scaled(x).mul(w).add(b)));
+                            }
+                        }
+                    }
                     *to = [scale, mean.add(rest), variance];
                 }
             })?;
@@ -3543,16 +4114,32 @@ impl Storage {
             Ok((output, [0, 1, 2].map(column)))
         }
         let Self::Cpu(input) = self;
+        macro_rules! affine {
+            ($type:ty) => {{
+                let values = Self::cpu_values::<$type>;
+                match affine {
+                    Some(([weight, bias], run)) => match (values(weight), values(bias)) {
+                        (Some(weight), Some(bias)) => Some(([weight, bias], run)),
+                        _ => {
+                            return Err(TensorError(
+                                "layer_norm parameters must share a dtype".into(),
+                            ));
+                        }
+                    },
+                    None => None,
+                }
+            }};
+        }
         let (output, all) = match input {
             _ if len == 0 || self.len() == 0 => {
                 (input.clone(), std::array::from_fn(|_| input.clone()))
             }
             CpuData::Float32(input) => {
-                let (output, all) = compute(input, len, eps as f32)?;
+                let (output, all) = compute(input, len, eps as f32, affine!(f32))?;
                 (CpuData::Float32(output), all.map(CpuData::Float32))
             }
             CpuData::Float64(input) => {
-                let (output, all) = compute(input, len, eps)?;
+                let (output, all) = compute(input, len, eps, affine!(f64))?;
                 (CpuData::Float64(output), all.map(CpuData::Float64))
             }
             _ => return Err(TensorError("layer_norm needs a float dtype".into())),
@@ -3713,12 +4300,40 @@ impl Storage {
         starts: &[(usize, usize)],
         flipped: [bool; 2],
     ) -> Result<Self, TensorError> {
+        let (m, k, n) = sizes;
+        // Sums over whole rows of both matrices. Accelerate is only slow for a single one.
+        let is_float = matches!(self.dtype(), DType::Float32 | DType::Float64);
+        #[cfg(target_os = "macos")]
+        if let (1, [starts]) = (m * n, starts)
+            && let Some(result) = accelerate::dot(self, other, k, *starts)
+        {
+            return Ok(result);
+        }
+        if is_float && (cfg!(not(target_os = "macos")) || m * n == 1) {
+            if n == 1 && !flipped[0] {
+                let starts = starts.iter().copied();
+                return same_dtype!(self, other, (left, right) => dots(left, right, (m, k), starts)?);
+            }
+            if m == 1 && flipped[1] {
+                let starts = starts.iter().map(|&(left, right)| (right, left));
+                return same_dtype!(self, other, (left, right) => dots(right, left, (n, k), starts)?);
+            }
+        }
+        if is_float && cfg!(not(target_os = "macos")) {
+            if k == 1 && n >= 8 {
+                return same_dtype!(self, other, (left, right) => outer(left, right, (m, n), starts)?);
+            }
+            if few_columns(n, k) && m > n && !flipped[0] {
+                return same_dtype!(self, other, (left, right) => {
+                    column_products(left, right, sizes, starts, flipped[1])?
+                });
+            }
+        }
         #[cfg(target_os = "macos")]
         if let Some(result) = accelerate::matmul(self, other, sizes, starts, flipped)? {
             return Ok(result);
         }
-        // A single column is faster without it, as long as the rows are next to each other.
-        if reads_flipped(self.dtype(), sizes) && (sizes.2 > 1 || flipped != [false; 2]) {
+        if reads_flipped(self.dtype(), sizes) {
             return same_dtype!(self, other, (left, right) => {
                 library_products(left, right, sizes, starts, flipped)?
             });
@@ -3998,7 +4613,7 @@ mod tests {
             let (n, pixels) = (output[0] * output[1], image.iter().product::<usize>());
             let input: Vec<f32> = (0..3 * pixels).map(number).collect();
             let filters: Vec<f32> = (0..m * k).map(|i| number(i + 5)).collect();
-            let result = windows.convolve(&input, &filters).unwrap();
+            let result = windows.convolve(&input, &filters, 1, false).unwrap();
             let patches = Storage::Cpu(CpuData::Float32(input)).take_windows(&windows);
             let Storage::Cpu(CpuData::Float32(patches)) = patches.unwrap() else {
                 unreachable!("the dtype is kept");

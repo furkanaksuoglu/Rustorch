@@ -8,6 +8,7 @@ import itertools
 import math
 import numbers
 import sys
+import threading
 import types
 from collections import namedtuple
 
@@ -464,11 +465,18 @@ def norm(self, p=2, dim=None, keepdim=False, *, dtype=None):
         size = x.detach().abs()
         total = (size**p).sum(dim, True) ** (1 / p)
         result = total if keepdim or not x.ndim else (size**p).sum(dim) ** (1 / p)
-        if not x.requires_grad:
-            return result
-        slope = size ** (p - 1) if p >= 1 else (size ** (p - 1)).masked_fill(size == 0, 0)
-        slope = (x.detach().sign() * slope / total ** (p - 1)).masked_fill(total == 0, 0)
-        return result._with_gradient_of((x * slope).sum(dim, keepdim))
+        dims = () if keepdim or not x.ndim or dim is None else sorted(place % x.ndim for place in ([dim] if isinstance(dim, int) else dim))
+
+        def backward(gradient, result, x):
+            size = x.abs()
+            if dim is None and not keepdim:
+                gradient, result = (value.reshape((1,) * x.ndim) for value in (gradient, result))
+            for place in dims:
+                gradient, result = gradient.unsqueeze(place), result.unsqueeze(place)
+            slope = size ** (p - 1) if p >= 1 else (size ** (p - 1)).masked_fill(size == 0, 0)
+            return [gradient * (x.detach().sign() * slope / result.masked_fill(result == 0, 1) ** (p - 1)).masked_fill(result == 0, 0)]
+
+        return rt._derived("linalg_vector_norm", lambda x: norm(x, p, dim, keepdim), result, [x], backward)
     squares = x.square().sum(dim, keepdim)
     zero = squares == 0
     if not (squares.requires_grad and zero.any()):
@@ -642,14 +650,23 @@ def initial_seed():
 class GradMode:
     """Switches the recording of gradients on or off, in a `with` block or around a function."""
 
-    mode = False
+    mode, strict = False, False
 
     def __init__(self, mode=None):
         if mode is not None:
             self.mode = bool(mode)
         self.before = []
 
+    def check(self):
+        """Tangents need the graph, so a program cannot turn it off for them."""
+        if self.strict and not self.mode and forward.depth and is_grad_enabled():
+            raise NotImplementedError(
+                "gradients cannot be turned off inside of func.jvp, func.jacfwd, func.hessian, func.linearize or a dual_level, because the tangents need "
+                "them here. Turn them off around it, or use detach() for a part without tangents"
+            )
+
     def __enter__(self):
+        self.check()
         self.before.append(rt._set_grad_enabled(self.mode))
 
     def __exit__(self, *error):
@@ -658,17 +675,31 @@ class GradMode:
     def __call__(self, function):
         @functools.wraps(function)
         def call(*args, **options):
-            with GradMode(self.mode):
+            mode = GradMode(self.mode)
+            mode.strict = self.strict
+            with mode:
                 return function(*args, **options)
 
         return call
 
 
+class Forward(threading.local):
+    """How many functions of the forward mode are running."""
+
+    depth = 0
+
+
+forward = Forward()
+
+
 class set_grad_enabled(GradMode):
     """Also works without `with`."""
 
+    strict = True
+
     def __init__(self, mode):
         super().__init__(mode)
+        self.check()
         self.first = rt._set_grad_enabled(self.mode)
 
     def __enter__(self):
@@ -676,7 +707,7 @@ class set_grad_enabled(GradMode):
 
     def __call__(self, function):
         rt._set_grad_enabled(self.first)
-        return GradMode(self.mode)(function)
+        return super().__call__(function)
 
 
 class enable_grad(GradMode):
@@ -693,8 +724,14 @@ class no_grad(GradMode):
         super().__init__()
 
 
+# The one for programs. Rustorch itself uses the first one, also while it computes tangents.
+strict_no_grad = type("no_grad", (no_grad,), {"strict": True, "__doc__": no_grad.__doc__, "__module__": no_grad.__module__})
+
+
 class inference_mode(GradMode):
     """Here the same as `no_grad`."""
+
+    strict = True
 
     def __new__(cls, mode=True):
         return super().__new__(cls) if isinstance(mode, bool) else cls()(mode)

@@ -8,6 +8,7 @@ from collections import namedtuple
 from types import MappingProxyType
 
 import rustorch._native as rt
+from rustorch._gradients import BackwardHook, RemovableHandle
 from rustorch._tensors import DTYPES, Tensor, drawn, full, in_single, no_grad, not_available, submodule, target, tensor
 
 nn = rt.nn
@@ -315,6 +316,7 @@ def install_module():
         "children": lambda self: (child for _, child in self.named_children()), "modules": lambda self: (module for _, module in self.named_modules()),
         "requires_grad_": requires_grad_, "get_submodule": get_submodule, "register_parameter": register_parameter,
         "register_module": Module.add_module, "register_forward_pre_hook": hook_adder("before"), "register_forward_hook": hook_adder("after"),
+        "register_full_backward_hook": hook_adder("backward"), "register_full_backward_pre_hook": hook_adder("before_backward"), "register_backward_hook": hook_adder("old_backward"),
         "register_state_dict_pre_hook": hook_adder("save"), "register_state_dict_post_hook": register_state_dict_post_hook,
         "_register_state_dict_hook": hook_adder("saved"), "register_load_state_dict_pre_hook": hook_adder("load"),
         "_register_load_state_dict_pre_hook": lambda self, hook, with_module=False: self.register_load_state_dict_pre_hook(
@@ -329,11 +331,12 @@ def install_module():
         setattr(Module, key, method)
 
 
-HOOKS = ("before", "after", "save", "saved", "load", "loaded")
+HOOKS = ("before", "after", "save", "saved", "load", "loaded", "backward", "before_backward", "old_backward")
 
 
 def hooks_of(module, kind):
-    return [] if module._hooks is None else [hook for hook, *_ in module._hooks[HOOKS.index(kind)].values()]
+    # A module from an older file has fewer kinds.
+    return [] if module._hooks is None or len(module._hooks) <= HOOKS.index(kind) else [hook for hook, *_ in module._hooks[HOOKS.index(kind)].values()]
 
 
 def call_with_hooks(module, args, options):
@@ -351,11 +354,20 @@ def call_with_hooks(module, args, options):
                 args, options = changed
             else:
                 args = changed if isinstance(changed, tuple) else (changed,)
+        backward, before_backward = hooks_of(module, "backward"), hooks_of(module, "before_backward")
+        around = BackwardHook(module, backward, before_backward) if backward or before_backward else None
+        if around is not None:
+            args = around.setup_input_hook(args)
         result = module.forward(*args, **options)
         for handle, (hook, with_options, _) in list(after.items()):
             called.add(handle)
             changed = hook(module, args, options, result) if with_options else hook(module, args, result)
             result = result if changed is None else changed
+        if around is not None:
+            result = around.setup_output_hook(result)
+        old = hooks_of(module, "old_backward")
+        if old:
+            watch(module, result, old)
         return result
     except Exception:
         for handle, (hook, with_options, always) in list(after.items()):
@@ -364,20 +376,13 @@ def call_with_hooks(module, args, options):
         raise
 
 
-class RemovableHandle:
-    """`remove()` takes the hook away again."""
-
-    def __init__(self, hooks):
-        self.hooks = hooks
-
-    def remove(self):
-        self.hooks.pop(self, None)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *error):
-        self.remove()
+def watch(module, result, hooks):
+    """Runs the functions of `register_backward_hook` after the last operation of a module."""
+    while not isinstance(result, rt.Tensor):
+        result = next((value for value in result.values() if isinstance(value, rt.Tensor)), None) if isinstance(result, dict) else result[0]
+    if result is not None and result.grad_fn is not None:
+        for hook in hooks:
+            result.grad_fn.register_hook(functools.partial(hook, module))
 
 
 def add_hook(hooks, hook, prepend=False):
@@ -385,15 +390,18 @@ def add_hook(hooks, hook, prepend=False):
     others = dict(hooks) if prepend else {}
     if prepend:
         hooks.clear()
-    hooks[handle] = hook
+    hooks[handle.id] = hook
     hooks.update(others)
     return handle
 
 
 def hook_adder(kind):
     def register(self, hook, *, prepend=False, with_kwargs=False, always_call=False):
-        if self._hooks is None:
-            self._hooks = tuple({} for _ in HOOKS)
+        if self._hooks is None or len(self._hooks) < len(HOOKS):
+            self._hooks = (*(self._hooks or ()), *({} for _ in HOOKS[len(self._hooks or ()) :]))
+        full, old = "backward", "old_backward"
+        if kind in (full, old) and hooks_of(self, old if kind == full else full):
+            raise RuntimeError("Cannot use both regular backward hooks and full backward hooks on a single Module. Please use only one of them.")
         return add_hook(self._hooks[HOOKS.index(kind)], (hook, with_kwargs, always_call), prepend)
 
     return register
@@ -796,7 +804,9 @@ def leaky_relu(input, negative_slope=0.01, inplace=False):
 @in_single
 def elu(input, alpha=1.0, inplace=False):
     # The other branch must not reach the exponential, or its infinity would spoil the gradient.
-    return rt.where(input > 0, input, alpha * (input.clamp(max=0).exp() - 1))
+    straight = input >= 0
+    line = input if alpha == 1 else rt.where(input == 0, alpha * input, input)
+    return rt.where(straight, line, alpha * (rt.where(straight, 0.0, input).exp() - 1))
 
 
 @in_single
@@ -810,7 +820,7 @@ def relu6(input, inplace=False):
 
 def hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     # `clamp` also passes the gradient on at the limits.
-    outside = (input <= min_val) | (input >= max_val)
+    outside, input = (input <= min_val) | (input >= max_val), input._bent()
     return rt.where(outside, input.detach().clamp(min_val, max_val), input)
 
 
@@ -921,8 +931,9 @@ def l1_loss(input, target, size_average=None, reduce=None, reduction="mean", wei
 
 @in_single
 def huber_loss(input, target, reduction="mean", delta=1.0, weight=None):
-    distance = (input - target).abs()
-    losses = rt.where(distance < delta, 0.5 * distance.square(), delta * (distance - 0.5 * delta))
+    difference = input - target
+    distance = difference.abs()
+    losses = rt.where(distance < delta, 0.5 * difference.square(), delta * (distance - 0.5 * delta))
     return reduced(losses if weight is None else weighted(losses, input, weight), reduction)
 
 

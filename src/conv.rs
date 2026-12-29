@@ -180,7 +180,6 @@ pub fn conv2d_with(
     layout(&shape)?;
     layout(&[&shape[..], &[channels], &kernel].concat())?;
     let positions = output[0] * output[1];
-    let patch = channels * kernel[0] * kernel[1];
     let result = input
         .dense()?
         .convolve(&*weight.dense()?, &windows, groups)?;
@@ -201,18 +200,8 @@ pub fn conv2d_with(
                 autograd::saved(weight, input)?,
             ))
         })?
-    } else if groups == 1 {
-        weight
-            .reshape(&[filters as isize, patch as isize])?
-            .matmul(&patches(input, windows)?)?
     } else {
-        let patches = patches(input, windows)?;
-        // The patches of a group are next to each other.
-        let sizes = [images, groups, patch, positions].map(|size| size as isize);
-        let patches = patches.reshape(&sizes)?;
-        let sizes = [groups, filters / groups, patch].map(|size| size as isize);
-        let result = weight.reshape(&sizes)?.matmul(&patches)?;
-        result.reshape(&[images, filters, positions].map(|size| size as isize))?
+        by_patches(weight, input, windows, groups)?
     };
     if let Some(bias) = bias {
         result = result.plus(&bias.unsqueeze(1)?)?;
@@ -220,6 +209,29 @@ pub fn conv2d_with(
     let mut shape = vec![filters as isize, output[0] as isize, output[1] as isize];
     shape.splice(0..0, batch.map(|batch| batch as isize));
     result.reshape(&shape)
+}
+
+/// A convolution as a matrix product with the patches of the images, of the shape (batch, filters,
+/// positions).
+pub(crate) fn by_patches(
+    weight: &Tensor,
+    input: &Tensor,
+    windows: Windows,
+    groups: usize,
+) -> Result<Tensor, TensorError> {
+    let (filters, patch) = (weight.shape[0], weight.shape[1..].iter().product());
+    let positions = windows.output.iter().product();
+    let reshape = |tensor: &Tensor, sizes: &[usize]| {
+        tensor.reshape(&sizes.iter().map(|&size| size as isize).collect::<Vec<_>>())
+    };
+    let patches = patches(input, windows)?;
+    if groups == 1 {
+        return reshape(weight, &[filters, patch])?.matmul(&patches);
+    }
+    // The patches of a group are next to each other.
+    let patches = reshape(&patches, &[windows.batch, groups, patch, positions])?;
+    let result = reshape(weight, &[groups, filters / groups, patch])?.matmul(&patches)?;
+    reshape(&result, &[windows.batch, filters, positions])
 }
 
 /// How the filters of `conv_transpose2d` move. The pairs are for the height and the width.
@@ -500,7 +512,7 @@ pub fn interpolate2d(
         shape,
         strides,
     }
-    .recorded(&[input], |_| Ok(Rule::Resize(resizing)))
+    .recorded(&[input], |_| Ok(Rule::Resize(resizing.into(), false)))
 }
 
 /// How many positions a window of the size `kernel` has on an image of the given size.
@@ -704,7 +716,7 @@ fn average(
         shape,
         strides,
     }
-    .recorded(&[input], |_| Ok(Rule::Averages(regions)))
+    .recorded(&[input], |_| Ok(Rule::Averages(regions.into(), false)))
 }
 
 /// The elements under the filter at each of its positions: a tensor of shape (batch, elements of

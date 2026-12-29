@@ -9,8 +9,9 @@ from collections import namedtuple
 
 import rustorch._native as rt
 from rustorch._functions import adjoint, chain_matmul, diag_embed, matrix_power, with_out
-from rustorch._operations import TYPES, broadcast_shapes, cross as any_cross, movedim, position, tracked
-from rustorch._tensors import Tensor, full, norm as any_norm, submodule, tensor
+from rustorch._gradients import FREED
+from rustorch._operations import TYPES, broadcast_shapes, cross as any_cross, derived, movedim, node_name, position, tracked
+from rustorch._tensors import Tensor, full, is_grad_enabled, norm as any_norm, submodule, tensor
 
 native = rt._matrix_operation
 
@@ -88,27 +89,42 @@ def cut(record, shapes):
     return parts
 
 
-def with_formula(results, inputs, batch, backward):
-    """The results of a computation without gradients, of which each has `batch` dimensions before its own.
+def with_formula(name, function, results, inputs, backward):
+    """The results of a computation without gradients, with one node for all of them.
 
-    `backward(results, gradients)` returns the gradient of each input. It is called once for all results together."""
+    `backward(results, gradients, *inputs)` returns the gradient of each input. A gradient is None if nothing used that
+    result. For gradients of gradients, all of these tensors have a graph, and `function(*inputs)` gives the results again."""
     if not tracked(*inputs):
         return results
-    shapes = [tuple(result.shape[batch:]) for result in results]
-    before = tuple(results[0].shape[:batch])
-    record = rt.cat([result.detach().reshape(*before, math.prod(shape)) for result, shape in zip(results, shapes)], -1)
-    known = cut(record, shapes)
-    recorded = record._with_backward(list(inputs), lambda gradient: backward(known, cut(gradient, shapes)))
+    kept = [[rt._keep(value) for value in values] for values in (inputs, results)]
+
+    def formula(gradients, retain):
+        if not kept:
+            raise RuntimeError(FREED)
+        inputs, known = ([value() for value in values] for values in kept)
+        if is_grad_enabled():
+            known = function(*inputs)
+        elif not retain:
+            kept.clear()
+        return list(backward(known, gradients, *inputs))
+
     # Copies, because a program can change the results in place.
-    return [part.clone() for part in cut(recorded, shapes)]
+    return rt._join_results([result.clone() for result in results], list(inputs), formula, node_name(f"linalg_{name}"), None)[0]
+
+
+def unused(gradient):
+    """Whether a gradient changes nothing. With a graph, also the number 0 does."""
+    return gradient is None or not is_grad_enabled() and not gradient.any()
+
+
+def or_zeros(results, gradients):
+    return [rt.zeros_like(result) if gradient is None else gradient for result, gradient in zip(results, gradients)]
 
 
 def constant(result, *inputs):
     """A result that does not depend on the numbers of the inputs. As in PyTorch, it still has a gradient: 0."""
-    if not tracked(*inputs):
-        return result
-    zeros = [rt.zeros_like(input.detach()) for input in inputs]
-    return result._with_backward(list(inputs), lambda gradient: zeros)
+    zeros = lambda gradient, _, *inputs: [rt.zeros_like(input) for input in inputs]  # noqa: E731
+    return derived("linalg_constant", lambda *_: result, result, inputs, zeros)
 
 
 def share_batch(*matrices):
@@ -133,14 +149,16 @@ def diagonal_of(matrix):
 
 
 def triangular(T, B, upper, unit=False):
-    """Solves `T X = B`, without gradients."""
+    """Solves `T X = B`."""
+    if tracked(T, B):
+        return solve_triangular(T, B, upper=upper, unitriangular=unit)
     return native("triangular", [T, B], upper, unit).reshape(tuple(B.shape))
 
 
 def swapped(pivots, B, back=False):
     """The rows of `B` in the order of the pivots of an LU decomposition, or back again."""
     result = native("swap", [pivots.detach().to(B.dtype).unsqueeze(-2), B.detach()], back).reshape(tuple(B.shape))
-    return with_formula([result], [B], B.ndim - 2, lambda known, gradients: (swapped(pivots, gradients[0], not back),))[0]
+    return derived("lu_unpack", lambda B: swapped(pivots, B, back), result, [B], lambda gradient, *_: [swapped(pivots, gradient, not back)])
 
 
 def factorized(A):
@@ -155,6 +173,13 @@ def solved(LU, pivots, B, transpose=False):
     return native("lu_solve", [LU, pivots.expand(*LU.shape[:-1]).unsqueeze(-2), B.detach()], transpose).reshape(tuple(B.shape))
 
 
+def solved_with(A, factors, B, transpose=False):
+    """`solved` with the known factors of `A`, or while gradients are recorded, with an operation that has one."""
+    if tracked(A, B):
+        return solve_square(turned(A) if transpose else A, B)[0]
+    return solved(*factors, B, transpose)
+
+
 # LU, equations and determinants
 
 
@@ -163,8 +188,8 @@ def divided(M, U):
     return adjoint(triangular(U, adjoint(M), True))
 
 
-def lu_backward(known, gradients):
-    (LU, pivots), (gradient, _) = known, gradients
+def lu_backward(pivots, known, gradients, _):
+    (LU,), (gradient,) = known, gradients
     m, n = LU.shape[-2:]
     k = min(m, n)
     lower, upper = LU[..., :k, :k].tril(-1) + identity(LU, k), LU[..., :k, :k].triu()
@@ -189,7 +214,7 @@ def lu_factor_ex(A, *, pivot=True, check_errors=False):
     LU, pivots, info = factorized(A)
     if check_errors:
         fail(info, singular_factor("torch.linalg.lu_factor_ex"), RuntimeError)
-    LU, _ = with_formula([LU, pivots], [A], A.ndim - 2, lu_backward)
+    LU = with_formula("lu_factor_ex", lambda A: lu_factor_ex(A)[:1], [LU], [A], functools.partial(lu_backward, pivots))[0]
     return Results["lu_factor_ex"](LU, pivots.int(), info.int())
 
 
@@ -266,12 +291,12 @@ def solve_ex(A, B, *, left=True, check_errors=False, name="linalg.solve_ex"):
 def solve_square(A, B):
     LU, pivots, info = factorized(A)
 
-    def backward(known, gradients):
-        for_b = solved(LU, pivots, gradients[0], True)
+    def backward(known, gradients, A, _):
+        for_b = solved_with(A, (LU, pivots), gradients[0], True)
         return -(for_b @ adjoint(known[0])), for_b
 
     A, B = share_batch(A, B)
-    return with_formula([solved(LU, pivots, B)], [A, B], A.ndim - 2, backward)[0], info
+    return with_formula("solve_ex", lambda A, B: solve_square(A, B)[:1], [solved(LU, pivots, B)], [A, B], backward)[0], info
 
 
 def solve(A, B, *, left=True):
@@ -283,8 +308,9 @@ def inv_ex(A, *, check_errors=False, name="linalg.inv_ex"):
     LU, pivots, info = factorized(A)
     if check_errors:
         fail(info, singular(name))
-    formula = lambda known, gradients: (-(adjoint(known[0]) @ gradients[0] @ adjoint(known[0])),)  # noqa: E731
-    return Results["inv_ex"](with_formula([solved(LU, pivots, identity(A, A.shape[-1]))], [A], A.ndim - 2, formula)[0], info.int())
+    formula = lambda known, gradients, _: (-(adjoint(known[0]) @ gradients[0] @ adjoint(known[0])),)  # noqa: E731
+    result = solved(LU, pivots, identity(A, A.shape[-1]))
+    return Results["inv_ex"](with_formula("inv_ex", lambda A: inv_ex(A)[:1], [result], [A], formula)[0], info.int())
 
 
 def inv(A):
@@ -299,10 +325,10 @@ def sign_and_diagonal(LU, pivots):
 
 def cofactors(A):
     """The derivative of the determinant, also of a singular matrix: products of all singular values but one."""
-    U, S, Vh, _ = singular_parts(A, False)
+    U, S, Vh = svd(A, False)
     count = S.shape[-1]
     others = rt.where(rt.eye(count, dtype="bool"), tensor(1.0, dtype=S.dtype), S.unsqueeze(-2).expand(*S.shape, count)).prod(-1)
-    sign = det(U) * det(Vh)
+    sign = det(U.detach()) * det(Vh.detach())  # Always 1 or -1.
     return scaled(U, others) @ Vh * sign[..., None, None]
 
 
@@ -310,15 +336,14 @@ def det(A):
     check("linalg.det", A)
     LU, pivots, _ = factorized(A)
     sign, diagonal = sign_and_diagonal(LU, pivots)
-    result, kept = sign * diagonal.prod(-1), A.detach().clone() if tracked(A) else None
 
-    def backward(known, gradients):
+    def backward(known, gradients, A):
         if (known[0] == 0).any():
-            return (gradients[0][..., None, None] * cofactors(kept),)
+            return (gradients[0][..., None, None] * cofactors(A),)
         factors = (gradients[0] * known[0])[..., None, None]
-        return (solved(LU, pivots, factors * identity(LU, LU.shape[-1]), True),)
+        return (solved_with(A, (LU, pivots), factors * identity(LU, LU.shape[-1]), True),)
 
-    return with_formula([result], [A], A.ndim - 2, backward)[0]
+    return with_formula("det", lambda A: [det(A)], [sign * diagonal.prod(-1)], [A], backward)[0]
 
 
 def slogdet(A, *, results=Results["slogdet"]):
@@ -326,8 +351,11 @@ def slogdet(A, *, results=Results["slogdet"]):
     LU, pivots, _ = factorized(A)
     sign, diagonal = sign_and_diagonal(LU, pivots)
     sign, size = sign * diagonal.sign().prod(-1), diagonal.abs().log().sum(-1)
-    formula = lambda known, gradients: (solved(LU, pivots, gradients[0][..., None, None] * identity(LU, LU.shape[-1]), True),)  # noqa: E731
-    return results(constant(sign, A), with_formula([size], [A], A.ndim - 2, formula)[0])
+
+    def backward(known, gradients, A):
+        return (solved_with(A, (LU, pivots), gradients[0][..., None, None] * identity(LU, LU.shape[-1]), True),)
+
+    return results(constant(sign, A), with_formula("slogdet", lambda A: slogdet(A)[1:], [size], [A], backward)[0])
 
 
 def logdet(input):
@@ -349,14 +377,14 @@ def solve_triangular(A, B, *, upper, left=True, unitriangular=False):
     if not left:
         return turned(solve_triangular(turned(A), turned(B), upper=not upper, unitriangular=unitriangular))
     A, B = share_batch(A, B)
-    kept = A.detach().clone() if tracked(A, B) else None
 
-    def backward(known, gradients):
-        for_b = triangular(adjoint(kept), gradients[0], not upper, unitriangular)
+    def backward(known, gradients, A, _):
+        for_b = triangular(turned(A), gradients[0], not upper, unitriangular)
         for_a, skipped = -(for_b @ adjoint(known[0])), int(unitriangular)
         return for_a.triu(skipped) if upper else for_a.tril(-skipped), for_b
 
-    return with_formula([triangular(A.detach(), B.detach(), upper, unitriangular)], [A, B], A.ndim - 2, backward)[0]
+    function = lambda A, B: [solve_triangular(A, B, upper=upper, unitriangular=unitriangular)]  # noqa: E731
+    return with_formula("solve_triangular", function, [triangular(A.detach(), B.detach(), upper, unitriangular)], [A, B], backward)[0]
 
 
 def check_old_equation(name, b, A):
@@ -378,8 +406,8 @@ def triangular_solve(b, A, upper=True, transpose=False, unitriangular=False):
     return OldResults["triangular_solve"](solution, A.clone())
 
 
-def cholesky_backward(known, gradients):
-    L, up = known[0], adjoint(known[0])
+def cholesky_backward(known, gradients, _):
+    L, up = known[0], turned(known[0])
     middle = (up @ gradients[0]).tril()
     middle = middle - diag_embed(diagonal_of(middle)) / 2
     result = adjoint(triangular(up, adjoint(triangular(up, middle, True)), True))
@@ -398,7 +426,7 @@ def cholesky_ex(A, *, upper=False, check_errors=False, name="linalg.cholesky_ex"
             f"{name}: {batch}The factorization could not be completed because the input is not positive-definite "
             f"(the leading minor of order {code} is not positive-definite)."
         ))
-    return Results["cholesky_ex"](with_formula([L], [A], A.ndim - 2, cholesky_backward)[0], info.int())
+    return Results["cholesky_ex"](with_formula("cholesky_ex", lambda A: cholesky_ex(A)[:1], [L], [A], cholesky_backward)[0], info.int())
 
 
 def cholesky(A, *, upper=False):
@@ -431,7 +459,7 @@ def ldl_factor_ex(A, *, hermitian=False, check_errors=False):
     LD, pivots, info = cut(native("ldl", [A.detach()]), [(n, n), (n,), ()])
     if check_errors:
         fail(info, lambda batch, code: f"torch.linalg.ldl_factor_ex: {batch}The diagonal element {code} of D is zero.")
-    return Results["ldl_factor_ex"](LD._without_derivative(A, "linalg_ldl_factor_ex") if tracked(A) else LD, pivots.int(), info.int())
+    return Results["ldl_factor_ex"](LD._without_derivative([A], "linalg_ldl_factor_ex") if tracked(A) else LD, pivots.int(), info.int())
 
 
 def ldl_factor(A, *, hermitian=False):
@@ -448,10 +476,7 @@ def ldl_solve(LD, pivots, B, *, hermitian=False):
         raise RuntimeError(f"torch.linalg.ldl_solve: Expected pivots to be integers. Got {TYPES[pivots.dtype][:-6]}")
     LD, B = share_batch(LD, B)
     result = native("ldl_solve", [LD.detach(), pivots.expand(*LD.shape[:-1]).to(LD.dtype).unsqueeze(-2), B.detach()]).reshape(tuple(B.shape))
-    for input in (LD, B):
-        if tracked(input):
-            return result._without_derivative(input, "linalg_ldl_solve")
-    return result
+    return result._without_derivative([LD, B], "linalg_ldl_solve") if tracked(LD, B) else result
 
 
 # QR
@@ -473,8 +498,8 @@ def with_mirror(M):
     return M.tril() + adjoint(M.tril(-1))
 
 
-def qr_backward(known, gradients):
-    (Q, R), (for_q, for_r) = known, gradients
+def qr_backward(known, gradients, _):
+    (Q, R), (for_q, for_r) = known, or_zeros(known, gradients)
     m, n = Q.shape[-2], R.shape[-1]
     if m < n:
         # The columns after the first `m` only change `R`.
@@ -493,12 +518,12 @@ def qr(A, mode="reduced"):
     rows = m if mode == "complete" else min(m, n)
     R = vectors[..., :rows, :].triu()
     if mode == "r":
-        return Results["qr"](A.new_zeros(0), R._without_derivative(A, "linalg_qr with mode='r'") if tracked(A) else R)
+        return Results["qr"](A.new_zeros(0), R._without_derivative([A], "linalg_qr with mode='r'") if tracked(A) else R)
     Q = reflect(vectors[..., : min(m, n)], factors, identity(A, m, rows))
     if rows > n and tracked(A):
         name = "linalg_qr with mode='complete' and nrows > ncols"
-        return Results["qr"](Q._without_derivative(A, name), R._without_derivative(A, name))
-    return Results["qr"](*with_formula([Q, R], [A], A.ndim - 2, qr_backward))
+        return Results["qr"](Q._without_derivative([A], name), R._without_derivative([A], name))
+    return Results["qr"](*with_formula("qr", lambda A: qr(A, mode), [Q, R], [A], qr_backward))
 
 
 def geqrf(input):
@@ -506,7 +531,7 @@ def geqrf(input):
         raise RuntimeError("torch.geqrf: input must have at least 2 dimensions.")
     vectors, factors = reflections("torch.geqrf", input)
     if tracked(input):
-        vectors, factors = (part._without_derivative(input, "geqrf") for part in (vectors, factors))
+        vectors, factors = (part._without_derivative([input], "geqrf") for part in (vectors, factors))
     return OldResults["geqrf"](vectors.clone(), factors.clone())
 
 
@@ -573,9 +598,9 @@ def differences(values):
     return values.unsqueeze(-2) - values.unsqueeze(-1) + rt.eye(values.shape[-1], dtype=values.dtype)
 
 
-def eigh_backward(known, gradients):
-    (values, vectors), (for_values, for_vectors) = known, gradients
-    if not for_vectors.any():  # Then equal eigenvalues are no problem.
+def eigh_backward(known, gradients, _):
+    (values, vectors), (for_values, for_vectors) = known, or_zeros(known, gradients)
+    if unused(gradients[1]):  # Then equal eigenvalues are no problem.
         return (scaled(vectors, for_values) @ adjoint(vectors),)
     inner = adjoint(vectors) @ for_vectors
     inner = (inner - adjoint(inner)) / 2 / differences(values) + diag_embed(for_values)
@@ -590,7 +615,7 @@ def eigh(A, UPLO="L", *, vectors=True, name="linalg.eigh"):
     source = A.detach() if UPLO in ("L", "l") else adjoint(A.detach())
     values, *rest, info = cut(native("eigh", [source], vectors), [(n,), (n, n), ()] if vectors else [(n,), ()])
     fail(info, unconverged(name, "eigenvalues"))
-    return Results["eigh"](*with_formula([values, *rest], [A], A.ndim - 2, eigh_backward)) if vectors else (values,)
+    return Results["eigh"](*with_formula("eigh", lambda A: eigh(A, UPLO), [values, *rest], [A], eigh_backward)) if vectors else (values,)
 
 
 def eigvalsh(A, UPLO="L"):
@@ -605,12 +630,12 @@ def singular_parts(A, full, vectors=True):
     return (parts[1], parts[0], *parts[2:]) if vectors else parts
 
 
-def svd_backward(known, gradients):
-    (U, S, Vh), (for_u, for_s, for_vh) = known, gradients
+def svd_backward(known, gradients, _):
+    (U, S, Vh), (for_u, for_s, for_vh) = known, or_zeros(known, gradients)
     k = S.shape[-1]
     U, Vh, for_u, for_vh = U[..., :k], Vh[..., :k, :], for_u[..., :k], for_vh[..., :k, :]
     inner = diag_embed(for_s)
-    if not for_u.any() and not for_vh.any():  # Then equal singular values are no problem.
+    if unused(gradients[0]) and unused(gradients[2]):  # Then equal singular values are no problem.
         return (U @ inner @ Vh,)
     from_u, from_v = adjoint(U) @ for_u, Vh @ adjoint(for_vh)
     gaps = differences(S * S)
@@ -630,7 +655,7 @@ def svd(A, full_matrices=True, *, driver=None, name="linalg.svd"):
         raise RuntimeError(f"torch.{name}: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.")
     *parts, info = singular_parts(A, full_matrices)
     fail(info, unconverged(name, "singular values"))
-    return Results["svd"](*with_formula(parts, [A], A.ndim - 2, svd_backward))
+    return Results["svd"](*with_formula("svd", lambda A: svd(A, full_matrices), parts, [A], svd_backward))
 
 
 def svdvals(A, *, driver=None):
@@ -708,8 +733,8 @@ def pinv(A, rcond=None, hermitian=False, *, atol=None, rtol=None):
     least = limits(name, values.abs().amax(-1), A.shape[-2:], atol, rtol).unsqueeze(-1)
     large = values.abs() > least
     X = scaled(V, rt.where(large, 1 / values.masked_fill(~large, 1), 0.0)) @ adjoint(U)
-    kept = A.detach().clone() if tracked(A) else None
-    return with_formula([X], [A], A.ndim - 2, lambda known, gradients: (pinv_backward(kept, known[0], gradients[0]),))[0]
+    function = lambda A: [pinv(A, None, hermitian, atol=atol, rtol=rtol)]  # noqa: E731
+    return with_formula("pinv", function, [X], [A], lambda known, gradients, A: (pinv_backward(A, known[0], gradients[0]),))[0]
 
 
 def solved_by_qr(name, A, B):
@@ -764,14 +789,12 @@ def lstsq(A, B, rcond=None, *, driver=None):
         solution = solution if broken is None else solution.masked_fill(broken[..., None, None], math.nan)
         rank = large.sum(-1)
         values = S if driver != "gelsy" else values
-    if tracked(A, B):
-        kept = matrix.clone(), right.clone()
 
-        def backward(known, gradients):
-            pseudo = pinv(kept[0], rcond if driver != "gels" else None)
-            return pinv_backward(kept[0], pseudo, gradients[0] @ adjoint(kept[1])), adjoint(pseudo) @ gradients[0]
+    def backward(known, gradients, A, B):
+        pseudo = pinv(A, rcond if driver != "gels" else None)
+        return pinv_backward(A, pseudo, gradients[0] @ adjoint(B)), adjoint(pseudo) @ gradients[0]
 
-        solution = with_formula([solution], [A, B], A.ndim - 2, backward)[0]
+    solution = with_formula("lstsq", lambda A, B: lstsq(A, B, rcond, driver=driver)[:1], [solution], [A, B], backward)[0]
     residuals = constant(A.new_zeros(0), A, B)
     if m > n and driver != "gelsy" and (driver == "gels" or bool((rank == n).all())):
         residuals = (A @ solution - B).square().sum(-2)

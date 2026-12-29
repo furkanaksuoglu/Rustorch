@@ -240,6 +240,7 @@ fn normalize(
         let scales = new(scales, vec![rows])?;
         Ok(Rule::Normalize(
             len,
+            eps,
             autograd::save_with_result(output, &scales)?,
         ))
     })?;

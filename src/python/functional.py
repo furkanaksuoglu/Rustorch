@@ -14,7 +14,7 @@ from rustorch._layers import embedding as plain_embedding
 from rustorch._layers import hardtanh as usual_hardtanh
 from rustorch._layers import pad as constant_pad
 from rustorch._layers import reduced, several
-from rustorch._operations import tracked, update
+from rustorch._operations import derived, tracked, update
 from rustorch._tensors import Tensor, full, in_single, tensor
 
 nn = rt.nn
@@ -593,6 +593,7 @@ def feature_alpha_dropout(input, p=0.5, training=False, inplace=False):
 def rrelu(input, lower=1.0 / 8, upper=1.0 / 3, training=False, inplace=False):
     if training:
         slopes = rt.rand(tuple(input.shape), dtype=input.dtype if input.is_floating_point() else "float32") * (upper - lower) + lower
+        input = input._bent()
         return rt.where(input < 0, input * slopes, input)
     return F.leaky_relu(input, (lower + upper) / 2)
 
@@ -895,9 +896,14 @@ def ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0, reducti
         own = log_probs.detach().exp() * (rt.arange(time).reshape(-1, 1, 1) < steps)
         impossible, instead = losses.reshape(1, -1, 1) == math.inf, 0.0 if zero_infinity else math.nan
         shares, own = shares.masked_fill(impossible, instead), own.masked_fill(impossible, instead)
-        finite = log_probs.masked_fill(~log_probs.detach().isfinite(), 0)
-        counted = finite.gather(2, states.unsqueeze(0).expand(time, batch, count))
-        losses = losses._with_gradient_of((finite * own).sum((0, 2)) - (counted * shares).sum((0, 2)))
+        slope = own.scatter_add(2, states.unsqueeze(0).expand(time, batch, count), -shares)
+        slope = slope.masked_fill(~log_probs.detach().isfinite(), 0)
+
+        def backward(gradient, result, log_probs):
+            # PyTorch has no second derivative either.
+            return [gradient.reshape(1, -1, 1) * slope._without_derivative([log_probs], "_ctc_loss_backward")]
+
+        losses = derived("_ctc_loss", lambda _: losses, losses, [log_probs], backward)
     if zero_infinity:
         losses = losses.masked_fill(losses.detach() == math.inf, 0)
     if reduction == "mean":

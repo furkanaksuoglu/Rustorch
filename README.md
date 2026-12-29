@@ -102,8 +102,8 @@ cargo run --release --example edits
 
 | | Works | Missing |
 |---|---|---|
-| Layers | the layers, losses and functions of `torch.nn`: for example `Linear`, convolutions, pooling and padding in 1 to 3 dimensions, all normalizations, `Embedding`, `LSTM`, `GRU`, `RNN` with packed sequences, `MultiheadAttention`, `Transformer`, lazy layers, `CTCLoss`; `nn.init`; `nn.utils` with pruning and parametrizations; your own `Module` classes with hooks | hooks for gradients, `parametrizations.orthogonal` |
-| Training | gradients, all optimizers of `torch.optim` except one, such as `SGD`, `AdamW`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping | gradients of gradients, your own `autograd.Function`, hooks of tensors, `amp.autocast`, `SparseAdam` |
+| Layers | the layers, losses and functions of `torch.nn`: for example `Linear`, convolutions, pooling and padding in 1 to 3 dimensions, all normalizations, `Embedding`, `LSTM`, `GRU`, `RNN` with packed sequences, `MultiheadAttention`, `Transformer`, lazy layers, `CTCLoss`; `nn.init`; `nn.utils` with pruning and parametrizations; your own `Module` classes with hooks, also for gradients | hooks for all modules at once |
+| Training | gradients, also of gradients; your own `autograd.Function`; hooks of tensors; `func` with `grad`, `vmap`, `jacrev`, `hessian` and others; `gradcheck`; `utils.checkpoint`; all optimizers of `torch.optim` except one, such as `SGD`, `AdamW`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping | `amp.autocast`, `SparseAdam` |
 | Data | `Dataset`, `DataLoader`, samplers, `random_split`, NumPy arrays | `torchvision`; `num_workers` is accepted, but the samples are loaded in one process |
 | Tensors | all number types of PyTorch except the complex and quantized ones: `bool`, `int8` to `int64`, `uint8` to `uint64`, `float16`, `bfloat16`, `float32`, `float64`; more than 560 functions, most of them also as methods and in place; `linalg` with equations, `svd`, `eigh`, `qr`, `inv`, `det` and others; all of `special` and `distributions` | complex numbers; `linalg.eig`, `fft`, sparse tensors |
 | Files | `rustorch.save` and `rustorch.load` in PyTorch's `.pt` format, for tensors and `state_dict`s; `safetensors` | whole pickled models, `jit`, `onnx` |
@@ -122,6 +122,9 @@ Something that is missing raises an error; it is not left out silently. These th
 - Among equal values, `topk` and `argsort` can choose other positions.
 - `SGD`, `Adam` and `AdamW` take the learning rate also as a tensor, but their other options only as numbers.
 - `as_strided` makes a copy if its elements overlap.
+- `func.vmap` calls the function once for each part, so it is as fast as a loop.
+- A hook of a tensor that uses this tensor itself, or the model that it belongs to, keeps it in memory until the hook is removed.
+- `no_grad` inside of a function for `func.jvp`, `jacfwd` or `hessian` is an error.
 
 The [changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) lists smaller differences.
 

@@ -361,14 +361,14 @@ def test_own_classes():
             assert tuple(D.Normal(0.0, 1.0).sample_n(3).shape) == (3,)
 
 
-def test_missing_second_gradient_is_an_error():
-    """The generic formulas need gradients of gradients for the slope, so `backward` must not leave it out silently."""
+def test_generic_entropy_has_a_gradient():
+    """The generic formulas need gradients of gradients. PyTorch leaves a part of this gradient out."""
     D = rustorch.distributions
     rate = rustorch.tensor(2.0, requires_grad=True)
     entropy = D.ExponentialFamily.entropy(D.Exponential(rate))
     assert entropy.item() == pytest.approx(1 - math.log(2))
-    with pytest.raises(NotImplementedError, match="ExponentialFamily.entropy"):
-        entropy.backward()
+    entropy.backward()
+    assert rate.grad.item() == pytest.approx(-0.5)
 
 
 def test_where_pytorch_is_wrong():

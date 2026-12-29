@@ -1,13 +1,12 @@
 """Adds the everyday names to `rustorch` when it is imported."""
 
-import contextlib
 import math
 import sys
 import types
 import warnings
 
 import rustorch._native as rt
-from rustorch import _blocks, _data, _distributions, _functional, _functions, _helpers, _layers, _linalg, _special, _modules, _operations, _optim, _sequences, _tensors
+from rustorch import _blocks, _checkpoint, _data, _derivatives, _distributions, _functional, _functions, _gradients, _helpers, _layers, _linalg, _special, _modules, _operations, _optim, _sequences, _tensors
 from rustorch._files import load, save
 from rustorch._tensors import no_grad, submodule
 
@@ -120,7 +119,7 @@ def install():
     _tensors.install()
     names = """Size dtype device tensor as_tensor from_numpy full randint_like eye linspace randperm inference_mode equal isclose allclose
     set_grad_enabled enable_grad no_grad is_grad_enabled"""
-    add(rt, names, vars(_tensors))
+    add(rt, names, {**vars(_tensors), "no_grad": _tensors.strict_no_grad})
     add(rt, "save load", {"save": save, "load": load})
     rt.empty, rt.concat = rt.zeros, rt.cat
     for name in ("zeros", "ones", "rand", "randn", "full", "empty"):
@@ -132,6 +131,7 @@ def install():
     _operations.install()
     for name, value in _operations.FUNCTIONS.items():
         setattr(rt, name, value)
+    _gradients.install()
     _layers.install()
     _blocks.install()
     _sequences.install()
@@ -150,6 +150,7 @@ def install():
     averages.get_ema_multi_avg_fn = lambda decay=0.999: _optim.for_all(_optim.get_ema_avg_fn(decay))
     averages.get_swa_multi_avg_fn = lambda: _optim.for_all(_optim.get_swa_avg_fn())
     submodule("utils")
+    _checkpoint.install()
     names = """Dataset IterableDataset TensorDataset ConcatDataset Subset random_split DataLoader SequentialSampler RandomSampler
     default_collate SubsetRandomSampler WeightedRandomSampler BatchSampler get_worker_info"""
     add(submodule("utils.data"), names, vars(_data))
@@ -159,9 +160,6 @@ def install():
     submodule("backends")
     submodule("backends.mps", **never)
     submodule("backends.cudnn", **never, benchmark=False, deterministic=False, enabled=False)
-    submodule("autograd", grad=_operations.grad, **{name: getattr(rt, name) for name in ("no_grad", "enable_grad", "set_grad_enabled")})
-    rt.autograd.set_detect_anomaly = lambda mode, check_nan=True: contextlib.nullcontext()
-    rt.autograd.Variable = lambda data, requires_grad=False: data.requires_grad_() if requires_grad else data
     amp = submodule("amp", autocast=Autocast, GradScaler=GradScaler)
     submodule("cuda.amp", autocast=lambda enabled=True, **options: Autocast("cuda", enabled=enabled), GradScaler=GradScaler)
     rt.cuda.synchronize, rt.cuda.memory_allocated, rt.cuda.max_memory_allocated = lambda device=None: None, lambda device=None: 0, lambda device=None: 0
@@ -189,6 +187,7 @@ def install():
     for dtype, name in _operations.TYPES.items():
         setattr(rt, name, tensor_type(name, dtype))
     rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
+    _derivatives.install()
     _functions.install()
     _linalg.install()
     _special.install()

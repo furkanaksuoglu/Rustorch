@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — Your own gradients and gradients of gradients
+
+- `create_graph=True` for `backward` and `autograd.grad`: gradients of gradients, as often as you like. Only a few functions raise an error there, such as `ctc_loss`, which PyTorch cannot differentiate twice either, and samples of `Gamma` and `Dirichlet`.
+- `autograd.Function` for operations with your own `forward` and `backward`, with everything around it: `save_for_backward`, `mark_dirty`, `mark_non_differentiable`, `set_materialize_grads`, `setup_context`, `needs_input_grad`, `once_differentiable`, and `jvp`.
+- Hooks: `register_hook`, `register_post_accumulate_grad_hook`, `grad_fn` with `next_functions`, `register_hook` and `register_prehook`, `autograd.graph` with `saved_tensors_hooks`, `register_multi_grad_hook` and `GradientEdge`, and `register_full_backward_hook`, `register_full_backward_pre_hook` and `register_backward_hook` of modules.
+- `rustorch.func` with `grad`, `vjp`, `jvp`, `jacrev`, `jacfwd`, `hessian`, `vmap`, `linearize`, `functional_call` and `stack_module_state`; `autograd.functional`; `autograd.forward_ad`; `autograd.gradcheck` and `gradgradcheck`; `autograd.detect_anomaly`.
+- `utils.checkpoint` computes parts of a model again in `backward`, and so needs less memory. Both ways of PyTorch work, with and without `use_reentrant`.
+- `autograd.grad` takes `is_grads_batched` and `materialize_grads`, and `backward` takes `inputs`.
+- `ExponentialFamily.entropy` and the general `kl_divergence` have gradients. PyTorch leaves out a part of the gradient of this entropy.
+- **Changed:** `Tensor::without_derivative` in Rust takes all inputs of the function. New in Rust: `Tensor::gradients_with_graph`.
+- Fixed: `autograd.grad` for only the second input of a function without a derivative, as in `special.gammainc`, said that the input was not used. Now it is the same error as for the first one.
+- Different from PyTorch 2.9.1: the second derivative of `weight_norm` is the right one. A function that only defines `jvp` also has a `backward`.
+- Also different: `no_grad` inside of `func.jvp`, `jacfwd`, `hessian`, `linearize` or a `dual_level` is an error, because the tangents need the graph here. PyTorch still computes them. Dual tensors have `requires_grad=True`. `mark_dirty` is an error for a tensor whose memory another tensor shares.
+- Fixed: a tensor keeps its hooks, and its graph still reaches it, after `x.data = y` with the same shape and type. `x.grad = None` also works for a result after `retain_grad`.
+- `vmap` is a loop here, so it is not faster than one. `jacrev`, `jacfwd` and `hessian` run once for each number of the result, and forward mode uses two backward runs. The results are the same, but large ones take longer than in PyTorch. `vmap` cannot run over 0 parts.
+- Missing: hooks for all modules at once (`register_module_forward_hook` and similar) and selective checkpoints.
+
 ## Unreleased — Distributions and special functions
 
 - `rustorch.distributions` with everything PyTorch has there: 42 distributions such as `Normal`, `Categorical`, `Gamma`, `Dirichlet`, `MultivariateNormal`, `Wishart` and `MixtureSameFamily`, all transforms and constraints, `biject_to`, `transform_to`, `kl_divergence` for all pairs of PyTorch, and `register_kl` for your own. Samples have gradients wherever PyTorch has them.
@@ -9,7 +26,6 @@
 - Fixed: `zeta` with huge exponents was nan, `softplus` of numbers below -30 lost its digits and became 0, and `binomial` was not exact for counts above a billion.
 - Different from PyTorch 2.9.1, whose results are wrong there: `Wishart` draws samples again if they are singular, not if they are good, and its `kl_divergence` is never negative. `Kumaraswamy.mode` is a number, and `Weibull.mode` is 0 for concentrations below 1. `GeneralizedPareto` takes `float64`. `kl_divergence` from `Pareto` to `Normal` marks the right rows as infinite. The Bessel functions `j0`, `j1`, `y0`, `y1` and `airy_ai` are exact near their zeros, `ndtr` is not 0 for numbers below -6, `i0` and `i1` of infinity are infinite and not nan, and the gradients of `log_ndtr` and of samples of `Gamma`, `Beta` and `Dirichlet` have more correct digits.
 - Slower than PyTorch: the gradients of samples of `Gamma`, `Beta`, `Dirichlet` and those that use them, about 2 to 10 times, because they are computed to 8 digits and not to 4.
-- Missing: gradients of `ExponentialFamily.entropy` and of the general `kl_divergence` for your own subclasses of `ExponentialFamily`, which need gradients of gradients. `backward` raises an error there. The distributions of PyTorch have formulas of their own and are not affected.
 
 ## Unreleased — Linear algebra
 

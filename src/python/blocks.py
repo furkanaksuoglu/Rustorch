@@ -23,7 +23,8 @@ def selu(input, inplace=False):
 
 @in_single
 def celu(input, alpha=1.0, inplace=False):
-    return rt.where(input > 0, input, alpha * ((input.clamp(max=0) / alpha).exp() - 1))
+    straight = input >= 0
+    return rt.where(straight, input, alpha * ((rt.where(straight, 0.0, input) / alpha).exp() - 1))
 
 
 @in_single
@@ -61,16 +62,17 @@ def tanhshrink(input):
 
 @in_single
 def hardshrink(input, lambd=0.5):
-    return input.masked_fill(input.abs() <= lambd, 0)
+    return input._bent().masked_fill(input.abs() <= lambd, 0)
 
 
 @in_single
 def softshrink(input, lambd=0.5):
+    input = input._bent()
     return rt.where(input > lambd, input - lambd, rt.where(input < -lambd, input + lambd, input * 0))
 
 
 def threshold(input, threshold, value, inplace=False):
-    return input.masked_fill(input <= threshold, value)
+    return input._bent().masked_fill(input <= threshold, value)
 
 
 def prelu(input, weight):
@@ -78,6 +80,7 @@ def prelu(input, weight):
         raise RuntimeError(f"prelu: Type promoting not supported. Got {input.dtype} and {weight.dtype}")
     if weight.numel() != 1:
         weight = weight.reshape(-1, *(1,) * (input.ndim - 2))
+    input = input._bent()
     return rt.where(input > 0, input, input * weight)
 
 

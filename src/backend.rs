@@ -566,6 +566,19 @@ impl SharedStorage {
         Arc::strong_count(&self.data.read().unwrap_or_else(PoisonError::into_inner)) == 1
     }
 
+    /// Finds this memory again, but does not keep it alive.
+    #[cfg(feature = "python")]
+    pub fn weak(&self) -> impl Fn() -> Option<Self> + Send + use<> {
+        let (data, dtype, len) = (Arc::downgrade(&self.data), self.dtype, self.len);
+        move || {
+            Some(Self {
+                data: data.upgrade()?,
+                dtype,
+                len,
+            })
+        }
+    }
+
     /// How many tensors see writes to this memory: views, and detached tensors.
     pub fn tensors(&self) -> usize {
         Arc::strong_count(&self.data)

@@ -355,3 +355,34 @@ fn gradients_of_parts_do_not_change_shared_gradients() {
     assert_eq!(gradient(&leaves[0]), [4.0, 9.0, 6.0, 1.0]);
     assert_eq!(gradient(&leaves[1]), [1.0; 4]);
 }
+
+#[test]
+fn gradients_have_gradients() {
+    let x = leaf(&[1.0, 2.0, -3.0], &[3]);
+    let total = x.mul(&x).unwrap().mul(&x).unwrap().sum().unwrap();
+    let next = |total: &Tensor| {
+        let mut found = total.gradients_with_graph(&[&x], None).unwrap();
+        found.pop().unwrap().unwrap()
+    };
+    let first = next(&total);
+    let second = next(&first.sum().unwrap());
+    let third = next(&second.sum().unwrap());
+    assert_eq!(first.cpu_data().unwrap(), [3.0, 12.0, 27.0]);
+    assert_eq!(second.cpu_data().unwrap(), [6.0, 12.0, -18.0]);
+    assert_eq!(third.cpu_data().unwrap(), [6.0; 3]);
+    // Without a graph, there is nothing to ask again.
+    let plain = total.gradients(&[&x], None, true).unwrap();
+    assert!(!plain[0].as_ref().unwrap().requires_grad());
+    // The leaf itself has collected nothing.
+    assert!(x.grad().is_none());
+}
+
+#[test]
+fn a_missing_derivative_is_an_error_for_every_input() {
+    let (a, b) = (leaf(&[1.0], &[1]), leaf(&[2.0], &[1]));
+    let result = a.detach().without_derivative(&[&a, &b], "mystery").unwrap();
+    for input in [&a, &b] {
+        let error = result.gradients(&[input], None, true).unwrap_err();
+        assert!(error.to_string().contains("mystery"));
+    }
+}

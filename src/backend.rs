@@ -292,7 +292,7 @@ impl Bytes<1> for bool {
 }
 
 /// PyTorch CPU conversion rules for each source element type.
-trait Cast: Copy {
+pub(super) trait Cast: Copy {
     fn to_bool(self) -> bool;
     /// Wraps for whole numbers, and is the nearest possible number for floats.
     fn to_i64(self) -> i64;

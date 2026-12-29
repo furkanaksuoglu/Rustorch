@@ -22,6 +22,7 @@ mod autograd;
 mod backend;
 mod conv;
 mod half;
+mod linalg;
 mod losses;
 #[cfg(feature = "python")]
 mod memory;
@@ -48,6 +49,7 @@ pub use conv::{
     avg_pool2d, conv_transpose2d, conv2d, conv2d_with, interpolate2d, max_pool2d,
 };
 pub use half::{Bf16, F16};
+pub use linalg::MatrixOperation;
 pub use losses::Reduction;
 pub use nn::{
     Embedding, LayerNorm, Linear, RunningStatistics, batch_norm, embedding, group_norm, layer_norm,

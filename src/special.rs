@@ -895,6 +895,18 @@ impl Tensor {
             .recorded(&[other], |_| Ok(autograd::Rule::Copy))
     }
 
+    /// These values, computed from `inputs`. `backward` turns their gradient into those of `inputs`.
+    #[cfg(feature = "python")]
+    pub(crate) fn with_backward(
+        &self,
+        inputs: &[&Self],
+        backward: autograd::Function,
+    ) -> Result<Self, TensorError> {
+        self.detach().recorded(inputs, |_| {
+            Ok(autograd::Rule::Function(Some(backward).into()))
+        })
+    }
+
     /// These values, computed from `input` by the function `name`, for which `backward` fails.
     pub fn without_derivative(&self, input: &Self, name: &str) -> Result<Self, TensorError> {
         self.detach()

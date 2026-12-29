@@ -3,8 +3,8 @@
 use crate::backend::{BinaryOp, Bytes, for_dtype};
 use crate::optim::NamedTensors;
 use crate::{
-    Accumulation, Adam, AdamOptions, Comparison, DType, Optimizer, Reduction, Scalar, Sgd,
-    SgdOptions, Special, SpecialPair, Tensor, TensorError, TensorIndex,
+    Accumulation, Adam, AdamOptions, Comparison, DType, MatrixOperation, Optimizer, Reduction,
+    Scalar, Sgd, SgdOptions, Special, SpecialPair, Tensor, TensorError, TensorIndex,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::basic::CompareOp;
@@ -1476,6 +1476,22 @@ impl Tensor {
         Ok(self.with_gradient_of(other)?)
     }
 
+    /// These values, computed from `inputs`. `backward` gets their gradient and returns a gradient
+    /// or None for each input. It must not keep this tensor or its results alive.
+    fn _with_backward(&self, inputs: Vec<PyRef<'_, Self>>, backward: Py<PyAny>) -> PyResult<Self> {
+        let inputs: Vec<&Self> = inputs.iter().map(|input| &**input).collect();
+        let function = move |gradient: &Self| {
+            Python::attach(|py| {
+                let gradients = backward.call1(py, (gradient.alias(),))?.into_bound(py);
+                let gradients = gradients.extract::<Vec<Option<PyRef<'_, Self>>>>()?;
+                let alias = |gradient: Option<PyRef<'_, Self>>| gradient.map(|x| x.alias());
+                Ok(gradients.into_iter().map(alias).collect())
+            })
+            .map_err(|error: PyErr| TensorError(error.to_string()))
+        };
+        Ok(self.with_backward(&inputs, Arc::new(function))?)
+    }
+
     /// `kind` is "floor_divide", "remainder" or "fmod". `reversed` swaps the operands.
     fn _divide(&self, other: &Bound<'_, PyAny>, kind: &str, reversed: bool) -> PyResult<Self> {
         let (function, operation): (fn(&Self, &Self) -> _, _) = match kind {
@@ -2153,6 +2169,39 @@ fn _promote_types(first: &str, second: &str) -> PyResult<&'static str> {
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
+/// See `MatrixOperation`; `first` and `second` are its options.
+#[pyfunction]
+#[pyo3(signature = (name, inputs, first = false, second = false))]
+fn _matrix_operation(
+    name: &str,
+    inputs: Vec<PyRef<'_, Tensor>>,
+    first: bool,
+    second: bool,
+) -> PyResult<Tensor> {
+    let operation = match name {
+        "lu" => MatrixOperation::Lu,
+        "swap" => MatrixOperation::Swap { back: first },
+        "lu_solve" => MatrixOperation::LuSolve { transpose: first },
+        "triangular" => MatrixOperation::Triangular {
+            upper: first,
+            unit: second,
+        },
+        "cholesky" => MatrixOperation::Cholesky,
+        "qr" => MatrixOperation::Qr,
+        "reflect" => MatrixOperation::Reflect { transpose: first },
+        "eigh" => MatrixOperation::Eigh { vectors: first },
+        "svd" => MatrixOperation::Svd {
+            vectors: first,
+            full: second,
+        },
+        "ldl" => MatrixOperation::Ldl,
+        "ldl_solve" => MatrixOperation::LdlSolve,
+        _ => return Err(PyValueError::new_err(format!("unknown operation {name}"))),
+    };
+    let inputs: Vec<&Tensor> = inputs.iter().map(|input| &**input).collect();
+    Ok(Tensor::matrix_operation(operation, &inputs)?)
+}
+
 /// Random numbers up to the largest one of int64, or of int32.
 #[pyfunction]
 fn _random_bits(long: bool, shape: Vec<usize>) -> Result<Tensor, TensorError> {
@@ -2531,6 +2580,7 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_multinomial, module)?)?;
     module.add_function(wrap_pyfunction!(py_argmax, module)?)?;
     module.add_function(wrap_pyfunction!(py_argmin, module)?)?;
+    module.add_function(wrap_pyfunction!(_matrix_operation, module)?)?;
     module.add_function(wrap_pyfunction!(_random_bits, module)?)?;
     module.add_function(wrap_pyfunction!(_randperm, module)?)?;
     module.add_function(wrap_pyfunction!(_default_dtype, module)?)?;
@@ -2554,6 +2604,7 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
         ("tensors", include_str!("python/tensors.py")),
         ("operations", include_str!("python/operations.py")),
         ("functions", include_str!("python/functions.py")),
+        ("linalg", include_str!("python/linalg.py")),
         ("layers", include_str!("python/layers.py")),
         ("blocks", include_str!("python/blocks.py")),
         ("sequences", include_str!("python/sequences.py")),

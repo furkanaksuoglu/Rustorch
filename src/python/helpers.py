@@ -19,14 +19,9 @@ F = nn.functional
 
 
 def orthogonal_columns(matrix):
-    """The Q of a QR decomposition whose R has a positive diagonal, for a matrix that is not wider than high."""
-    result = rt.zeros_like(matrix)
-    for index in range(matrix.shape[1]):
-        column, before = matrix[:, index], result[:, :index]
-        for _ in range(2):  # Once would leave the errors of rounding.
-            column = column - before @ (before.t() @ column)
-        result[:, index] = column / column.norm()
-    return result
+    """The Q of a QR decomposition whose R has a positive diagonal, for matrices that are not wider than high."""
+    Q, R = rt.linalg.qr(matrix)
+    return Q * R.diagonal(dim1=-2, dim2=-1).sign().unsqueeze(-2)
 
 
 @in_place
@@ -391,6 +386,74 @@ def remove_parametrizations(module, tensor_name, leave_parametrized=True):
         del module.parametrizations
         module.__class__ = type(module).__bases__[0]
     return module
+
+
+class Orthogonal(nn.Module):
+    """Makes the columns of a matrix, or the rows of a wide one, orthogonal to each other and of length 1.
+
+    With a `base`, the parameters say how to turn it, and start at the position of no turn."""
+
+    def __init__(self, weight, method, use_trivialization):
+        super().__init__()
+        self.shape, self.method, self.based = weight.shape, method, use_trivialization
+        if use_trivialization:
+            self.register_buffer("base", None)
+
+    def forward(self, X):
+        wide = X.shape[-2] < X.shape[-1]
+        X = X.mT if wide else X
+        n, k = X.shape[-2:]
+        if self.method == "householder":
+            vectors = X.tril(-1)
+            Q = rt.linalg.householder_product(vectors, 2 / (1 + vectors.square().sum(-2)))
+            Q = Q * X.detach().diagonal(dim1=-2, dim2=-1).int().unsqueeze(-2)  # Only signs, which do not change.
+        else:
+            X = X.tril()
+            X = rt.cat([X, X.new_zeros(*X.shape[:-1], n - k)], -1) if n > k else X
+            A = X - X.mT
+            one = rt.eye(n, dtype=A.dtype)
+            Q = rt.linalg.matrix_exp(A) if self.method == "matrix_exp" else rt.linalg.solve(one - A / 2, (one + A / 2).expand(*A.shape))
+            Q = Q[..., :k]
+        Q = self.base @ Q if self.based else Q
+        return Q.mT if wide else Q
+
+    def right_inverse(self, Q):
+        if Q.shape != self.shape:
+            raise ValueError(f"Expected a matrix or batch of matrices of shape {self.shape}. Got a tensor of shape {Q.shape}.")
+        start = Q.detach()
+        wide = Q.shape[-2] < Q.shape[-1]
+        Q = start.mT if wide else start
+        n, k = Q.shape[-2:]
+        if not self.based:
+            if self.method != "householder":
+                raise NotImplementedError("It is not possible to assign to the matrix exponential or the Cayley parametrizations when use_trivialization=False.")
+            vectors, factors = rt.geqrf(Q)
+            signs = vectors.diagonal(dim1=-2, dim2=-1).sign()
+            signs = rt.where(factors == 0, -signs, signs)  # Without a reflection, the sign is the other one.
+            result = vectors.tril(-1) + vectors.triu(1) + rt.cat([rt.diag_embed(signs), signs.new_zeros(*signs.shape[:-1], n - k, k)], -2)
+            return result.mT.contiguous() if wide else result
+        if n > k:  # More columns, up to a square matrix.
+            Q = orthogonal_columns(rt.cat([Q, rt.randn(*Q.shape[:-2], n, n - k, dtype=Q.dtype)], -1))
+        else:
+            errors = (Q.mT @ Q - rt.eye(n, dtype=Q.dtype)).norm(2, (-2, -1))
+            Q = Q.clone() if bool((errors < 10 * n * rt.finfo(Q.dtype).eps).all()) else orthogonal_columns(Q)
+        self.base = Q
+        result = rt.zeros_like(start)
+        result.diagonal(dim1=-2, dim2=-1).fill_(-1.0)
+        return result
+
+
+def new_orthogonal(module, name="weight", orthogonal_map=None, *, use_trivialization=True):
+    weight = getattr(module, name, None)
+    if not isinstance(weight, Tensor):
+        raise ValueError(f"Module '{module}' has no parameter or buffer with name '{name}'")
+    if weight.ndim < 2:
+        raise ValueError(f"Expected a matrix or batch of matrices. Got a tensor of {weight.ndim} dimensions.")
+    if orthogonal_map is None:
+        orthogonal_map = "matrix_exp" if weight.shape[-2] == weight.shape[-1] else "householder"
+    if orthogonal_map not in ("matrix_exp", "cayley", "householder"):
+        raise ValueError(f'orthogonal_map has to be one of "matrix_exp", "cayley", "householder". Got: {orthogonal_map}')
+    return register_parametrization(module, name, Orthogonal(weight, orthogonal_map, use_trivialization), unsafe=True)
 
 
 def type_before_parametrizations(module):
@@ -795,7 +858,7 @@ def install():
         transfer_parametrizations_and_params,
     )
     submodule("nn.utils.parametrize", **{tool.__name__: tool for tool in tools})
-    submodule("nn.utils.parametrizations", weight_norm=new_weight_norm, spectral_norm=new_spectral_norm)
+    submodule("nn.utils.parametrizations", orthogonal=new_orthogonal, weight_norm=new_weight_norm, spectral_norm=new_spectral_norm)
     submodule("nn.utils.stateless", functional_call=stateless_call)
     submodule("func", functional_call=functional_call)
     methods = (BasePruningMethod, PruningContainer, Identity, RandomUnstructured, L1Unstructured, RandomStructured, LnStructured, CustomFromMask)

@@ -722,12 +722,14 @@ def chain_matmul(*matrices):
 
 @both
 def matrix_power(input, n):
+    n = operator.index(n)
     if input.ndim < 2 or input.shape[-1] != input.shape[-2]:
-        raise RuntimeError(f"linalg.matrix_power: A must be batches of square matrices, but they are {list(input.shape[-2:])} matrices")
+        raise RuntimeError(f"linalg.matrix_power: A must be batches of square matrices, but they are {input.shape[-2]} by {input.shape[-1]} matrices")
     if n < 0:
-        raise NotImplementedError("matrix_power with a negative exponent needs the inverse, which Rustorch does not have yet")
+        return matrix_power(rt.linalg.inv(input), -n)
     if n == 0:
-        return rt.eye(input.shape[-1], dtype=input.dtype).expand(*input.shape).clone()
+        one = rt.eye(input.shape[-1], dtype=input.dtype).expand(*input.shape).clone()
+        return one._with_gradient_of(input * 0) if tracked(input) else one
     result = None
     while n:
         if n & 1:

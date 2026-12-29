@@ -3,10 +3,11 @@
 import contextlib
 import math
 import sys
+import types
 import warnings
 
 import rustorch._native as rt
-from rustorch import _blocks, _data, _functions, _layers, _operations, _optim, _sequences, _tensors
+from rustorch import _blocks, _data, _functional, _functions, _helpers, _layers, _modules, _operations, _optim, _sequences, _tensors
 from rustorch._files import load, save
 from rustorch._tensors import no_grad, submodule
 
@@ -17,6 +18,14 @@ def add(module, names, values):
         value = values[name]
         value.__module__ = module.__name__
         setattr(module, name, value)
+
+
+def name_functions():
+    """Functions are pickled by name, so each one says where programs find it."""
+    for path, place in (("rustorch.nn.functional", rt.nn.functional), ("rustorch.nn.utils", rt.nn.utils), ("rustorch.nn.init", rt.nn.init), ("rustorch", rt)):
+        for name, value in vars(place).items():
+            if isinstance(value, types.FunctionType) and getattr(sys.modules.get(value.__module__), value.__qualname__, None) is not value:
+                value.__module__, value.__qualname__ = path, name
 
 
 def missing(module):
@@ -131,13 +140,20 @@ def install():
     _layers.install()
     _blocks.install()
     _sequences.install()
+    _functional.install()
+    _modules.install()
+    _helpers.install()
 
     for name in ("SGD", "Adam", "AdamW"):
         getattr(_optim, name).native = getattr(rt.optim, name)
-    add(rt.optim, "Optimizer SGD Adam AdamW RMSprop Adagrad Adadelta Adamax NAdam RAdam", vars(_optim))
+    add(rt.optim, "Optimizer SGD Adam AdamW RMSprop Adagrad Adadelta Adamax NAdam RAdam ASGD Rprop Adafactor Muon LBFGS", vars(_optim))
     schedules = "LRScheduler LambdaLR StepLR MultiStepLR ExponentialLR LinearLR CosineAnnealingLR OneCycleLR ReduceLROnPlateau"
-    schedules += " ConstantLR PolynomialLR MultiplicativeLR CosineAnnealingWarmRestarts SequentialLR"
+    schedules += " ConstantLR PolynomialLR MultiplicativeLR CosineAnnealingWarmRestarts SequentialLR ChainedScheduler CyclicLR"
     add(submodule("optim.lr_scheduler"), schedules, vars(_optim))
+    averages = submodule("optim.swa_utils")
+    add(averages, "AveragedModel update_bn SWALR get_ema_avg_fn get_swa_avg_fn", vars(_optim))
+    averages.get_ema_multi_avg_fn = lambda decay=0.999: _optim.for_all(_optim.get_ema_avg_fn(decay))
+    averages.get_swa_multi_avg_fn = lambda: _optim.for_all(_optim.get_swa_avg_fn())
     submodule("utils")
     names = """Dataset IterableDataset TensorDataset ConcatDataset Subset random_split DataLoader SequentialSampler RandomSampler
     default_collate SubsetRandomSampler WeightedRandomSampler BatchSampler get_worker_info"""
@@ -182,6 +198,8 @@ def install():
         setattr(rt, name, tensor_type(name, dtype))
     rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
     _functions.install()
+    _modules.refuse_uninitialized()
+    name_functions()
     # `rustorch.nothing` then says where to look.
     rt.__getattr__ = missing("rustorch")
     rt.nn.__getattr__, rt.nn.functional.__getattr__ = missing("rustorch.nn"), missing("rustorch.nn.functional")

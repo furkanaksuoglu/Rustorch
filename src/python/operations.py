@@ -168,18 +168,6 @@ def rsqrt(input):
 
 
 @both
-def sinh(input):
-    input = input if input.is_floating_point() else input.float()
-    return (input.exp() - (-input).exp()) / 2
-
-
-@both
-def cosh(input):
-    input = input if input.is_floating_point() else input.float()
-    return (input.exp() + (-input).exp()) / 2
-
-
-@both
 def exp2(input):
     return 2.0**input
 
@@ -434,7 +422,7 @@ def roll(input, shifts, dims=None):
     if len(shifts) != len(dims):
         raise RuntimeError(f"shifts and dimensions must align. shifts: {len(shifts)}, dims:{len(dims)}")
     for shift, dim in zip(shifts, dims):
-        size = input.shape[dim]
+        size = input.shape[position(dim, input.ndim)]
         if size:
             cut = size - shift % size
             input = rt.cat([input[along(dim, input.ndim, part)] for part in (slice(cut, None), slice(0, cut))], dim)
@@ -1131,9 +1119,9 @@ def div_(self, other, *, rounding_mode=None):
 @only_method
 def __copy__(self):
     """`copy.copy`: another tensor with the same memory."""
-    if isinstance(self, rt.nn.Parameter):
-        return self.__class__(self, self.requires_grad)
-    return self.detach().requires_grad_(self.requires_grad)
+    result = rt.nn.Parameter(self, self.requires_grad) if isinstance(self, rt.nn.Parameter) else self.detach().requires_grad_(self.requires_grad)
+    result.__dict__.update(self.__dict__)
+    return result
 
 
 @only_method

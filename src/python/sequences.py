@@ -2,136 +2,403 @@
 
 import copy
 import math
+from collections import namedtuple
 
 import rustorch._native as rt
-from rustorch._layers import Module, not_supported, on_cpu
-from rustorch._tensors import Tensor, full
+from rustorch._layers import Linear, Module, on_cpu
+from rustorch._tensors import Tensor, full, submodule
 
 nn = rt.nn
 F = nn.functional
 
 
-class RNNBase(Module):
-    """Runs over a sequence step by step. `gates` is how many parts the weights have."""
+class PackedSequence(namedtuple("PackedSequence", ("data", "batch_sizes", "sorted_indices", "unsorted_indices"), defaults=(None, None, None))):
+    """Sequences of different lengths without gaps: first all first steps, then all second ones, and so on. `batch_sizes`
+    says how many sequences are long enough for each step."""
 
-    gates = 1
+    __slots__ = ()
+
+    def __new__(cls, data, batch_sizes=None, sorted_indices=None, unsorted_indices=None):
+        if batch_sizes is None:  # A pair of the data and the sizes.
+            data, batch_sizes = data
+        if unsorted_indices is None:
+            unsorted_indices = invert_permutation(sorted_indices)
+        return super().__new__(cls, data, batch_sizes, sorted_indices, unsorted_indices)
+
+    def to(self, *args, **options):
+        data = self.data.to(*args, **options)
+        return self if data is self.data else type(self)(data, *self[1:])
+
+    def cpu(self):
+        return self
+
+    def pin_memory(self):
+        return self
+
+    is_cuda = False
+
+    def is_pinned(self):
+        return False
+
+
+for name in ("double", "float", "long"):
+    setattr(PackedSequence, name, lambda self, name=name: self.to(getattr(self.data, name)().dtype))
+
+
+def invert_permutation(permutation):
+    return None if permutation is None else rt.zeros_like(permutation).scatter_(0, permutation, rt.arange(permutation.numel()))
+
+
+def pack_padded_sequence(input, lengths, batch_first=False, enforce_sorted=True):
+    """The steps of all sequences without the padding after their ends."""
+    lengths = lengths.long() if isinstance(lengths, Tensor) else rt.tensor(list(lengths), dtype="int64")
+    order = None
+    if not enforce_sorted:
+        lengths, order = lengths.sort(descending=True)
+        input = input.index_select(0 if batch_first else 1, order)
+    input = input.transpose(0, 1) if batch_first else input
+    sizes = lengths.tolist()
+    if len(sizes) != input.shape[1]:
+        raise RuntimeError(f"Expected `len(lengths)` to be equal to batch_size, but got {len(sizes)} (batch_size={input.shape[1]})")
+    if not sizes or min(sizes) <= 0:
+        raise RuntimeError("Length of all samples has to be greater than 0, but found an element in 'lengths' that is <= 0")
+    if sizes != sorted(sizes, reverse=True):
+        raise RuntimeError("`lengths` array must be sorted in decreasing order when `enforce_sorted` is True. You can pass `enforce_sorted=False` ...")
+    if sizes[0] > input.shape[0]:
+        raise RuntimeError(f"Expected sequences of at most {input.shape[0]} steps, but got a length of {sizes[0]}")
+    inside = rt.arange(sizes[0]).unsqueeze(1) < lengths
+    data = input[: sizes[0]].flatten(0, 1)[inside.reshape(-1).nonzero().squeeze(1)]
+    return PackedSequence(data, inside.long().sum(1), order)
+
+
+def pad_packed_sequence(sequence, batch_first=False, padding_value=0.0, total_length=None):
+    """The opposite of `pack_padded_sequence`, and the lengths."""
+    data, sizes = sequence.data, sequence.batch_sizes
+    steps, count = sizes.numel(), int(sizes[0])
+    if total_length is not None and total_length < steps:
+        raise ValueError(f"Expected total_length to be at least the length of the longest sequence in input, but got total_length={total_length} and max sequence length being {steps}")
+    inside = rt.arange(count) < sizes.unsqueeze(1)
+    places, length = inside.reshape(-1).nonzero().squeeze(1), steps if total_length is None else total_length
+    result = full((length * count, *data.shape[1:]), padding_value, dtype=data.dtype).index_copy(0, places, data)
+    result, lengths = result.reshape(length, count, *data.shape[1:]), inside.long().sum(0)
+    if sequence.unsorted_indices is not None:
+        result, lengths = result.index_select(1, sequence.unsorted_indices), lengths[sequence.unsorted_indices]
+    return result.transpose(0, 1) if batch_first else result, lengths
+
+
+def pad_sequence(sequences, batch_first=False, padding_value=0.0, padding_side="right"):
+    """Sequences of different lengths as one tensor."""
+    if padding_side not in ("left", "right"):
+        raise ValueError(f"padding_side should be 'left' or 'right', but got {padding_side!r}")
+    sequences = list(sequences.unbind(0) if isinstance(sequences, Tensor) else sequences)
+    if not sequences:
+        raise RuntimeError("received an empty list of sequences")
+    longest, rest, padded = max(part.shape[0] for part in sequences), sequences[0].shape[1:], []
+    for part in sequences:
+        gap = full((longest - part.shape[0], *rest), padding_value, dtype=part.dtype)
+        padded.append(rt.cat([gap, part] if padding_side == "left" else [part, gap]))
+    return rt.stack(padded, 0 if batch_first else 1)
+
+
+def unpad_sequence(padded_sequences, lengths, batch_first=False):
+    rows = padded_sequences if batch_first else padded_sequences.transpose(0, 1)
+    return [row[:length] for row, length in zip(rows.unbind(0), lengths.tolist())]
+
+
+def pack_sequence(sequences, enforce_sorted=True):
+    return pack_padded_sequence(pad_sequence(sequences), [part.shape[0] for part in sequences], enforce_sorted=enforce_sorted)
+
+
+def unpack_sequence(packed_sequences):
+    return unpad_sequence(*pad_packed_sequence(packed_sequences, batch_first=True), batch_first=True)
+
+
+# What one step does: `linear` gives the part of the last output.
+
+
+def simple_cell(nonlinearity):
+    return lambda input, linear, hidden: (getattr(input + linear(hidden), nonlinearity)(),)
+
+
+def lstm_cell(input, linear, hidden, memory):
+    keep_new, keep_old, new, show = (input + linear(hidden)).chunk(4, -1)
+    memory = keep_old.sigmoid() * memory + keep_new.sigmoid() * new.tanh()
+    return show.sigmoid() * memory.tanh(), memory
+
+
+def gru_cell(input, linear, hidden):
+    reset, update, new = input.chunk(3, -1)
+    old_reset, old_update, old_new = linear(hidden).chunk(3, -1)
+    update = (update + old_update).sigmoid()
+    new = (new + (reset + old_reset).sigmoid() * old_new).tanh()
+    return (new - update * (new - hidden),)
+
+
+def one_direction(cell, input, sizes, state, weights, reverse):
+    """All steps of one direction. `sizes` says how many sequences each step has, or is None if they are equally long."""
+    of_input, of_hidden, input_bias, hidden_bias, projection = weights
+    # One product for all steps is faster than one for each.
+    steps = F.linear(input, of_input, input_bias)
+    steps = steps.unbind(0) if sizes is None else steps.split(sizes)
+    outputs = []
+    for step in steps[::-1] if reverse else steps:
+        count = step.shape[0]
+        whole = count == state[0].shape[0]
+        now = cell(step, lambda hidden: F.linear(hidden, of_hidden, hidden_bias), *(state if whole else [part[:count] for part in state]))
+        if projection is not None:
+            now = (F.linear(now[0], projection), *now[1:])
+        outputs.append(now[0])
+        state = now if whole else [rt.cat([new, old[count:]]) for new, old in zip(now, state)]
+    outputs = outputs[::-1] if reverse else outputs
+    return rt.stack(outputs) if sizes is None else rt.cat(outputs), state
+
+
+def recurrent(cell, input, sizes, states, weights, layers, directions, dropout, training):
+    """All layers and directions. `weights` has one list for each of them."""
+    finals = []
+    for index in range(layers):
+        outputs = []
+        for direction in range(directions):
+            place = index * directions + direction
+            output, final = one_direction(cell, input, sizes, [state[place] for state in states], weights[place], direction == 1)
+            outputs.append(output)
+            finals.append(final)
+        input = rt.cat(outputs, -1) if directions > 1 else outputs[0]
+        if dropout and index + 1 < layers:
+            input = F.dropout(input, dropout, training)
+    return input, [rt.stack(parts) for parts in zip(*finals)]
+
+
+# How many parts the weights have, how many tensors are remembered, and the function for one step.
+MODES = {"LSTM": (4, 2, lstm_cell), "GRU": (3, 1, gru_cell), "RNN_TANH": (1, 1, simple_cell("tanh")), "RNN_RELU": (1, 1, simple_cell("relu"))}
+
+
+class RNNBase(Module):
+    """Runs over a sequence step by step. `gates` is how many parts the weights have, `states` how many tensors it remembers."""
 
     def __init__(
-        self, input_size, hidden_size, num_layers=1, bias=True, batch_first=False, dropout=0.0, bidirectional=False, proj_size=0,
+        self, mode, input_size, hidden_size, num_layers=1, bias=True, batch_first=False, dropout=0.0, bidirectional=False, proj_size=0,
         device=None, dtype=None,
     ):
         super().__init__()
         on_cpu(device)
-        not_supported(type(self).__name__, proj_size=(proj_size, 0))
+        if not 0 <= dropout <= 1:
+            raise ValueError("dropout should be a number in range [0, 1] representing the probability of an element being zeroed")
+        if hidden_size <= 0 or num_layers <= 0:
+            raise ValueError(f"hidden_size and num_layers must be greater than zero, got {hidden_size} and {num_layers}")
+        if mode not in MODES:
+            raise ValueError("Unrecognized RNN mode: " + mode)
+        self.mode, (self.gates, self.states, _) = mode, MODES[mode]
+        if proj_size and mode != "LSTM":
+            raise ValueError("proj_size argument is only supported for LSTM, not RNN or GRU")
+        if not 0 <= proj_size < hidden_size:
+            raise ValueError("proj_size should be a positive integer or zero to disable projections, and smaller than hidden_size")
         self.input_size, self.hidden_size, self.num_layers, self.bias = input_size, hidden_size, num_layers, bias
-        self.batch_first, self.dropout, self.bidirectional = batch_first, dropout, bidirectional
+        self.batch_first, self.dropout, self.bidirectional, self.proj_size = batch_first, dropout, bidirectional, proj_size
+        shown = proj_size or hidden_size
         for index in range(num_layers):
             for ending in self.directions():
-                inputs = input_size if index == 0 else hidden_size * len(self.directions())
-                sizes = {"weight_ih": (inputs,), "weight_hh": (hidden_size,)}
-                sizes.update({"bias_ih": (), "bias_hh": ()} if bias else {})
+                inputs = input_size if index == 0 else shown * len(self.directions())
+                rows = self.gates * hidden_size
+                sizes = {"weight_ih": (rows, inputs), "weight_hh": (rows, shown)}
+                sizes.update({"bias_ih": (rows,), "bias_hh": (rows,)} if bias else {})
+                sizes.update({"weight_hr": (proj_size, hidden_size)} if proj_size else {})
                 for name, size in sizes.items():
-                    values = rt.zeros(self.gates * hidden_size, *size, dtype=dtype or "float32")
-                    setattr(self, f"{name}_l{index}{ending}", nn.Parameter(values))
+                    setattr(self, f"{name}_l{index}{ending}", nn.Parameter(rt.zeros(size, dtype=dtype or "float32")))
         self.reset_parameters()
 
     def directions(self):
         return ("", "_reverse") if self.bidirectional else ("",)
+
+    @property
+    def all_weights(self):
+        names = ["weight_ih", "weight_hh"] + ["bias_ih", "bias_hh"] * bool(self.bias) + ["weight_hr"] * bool(self.proj_size)
+        return [[getattr(self, f"{name}_l{index}{ending}") for name in names] for index in range(self.num_layers) for ending in self.directions()]
 
     def reset_parameters(self):
         bound = 1 / math.sqrt(self.hidden_size) if self.hidden_size else 0
         for parameter in self.parameters():
             parameter.data.uniform_(-bound, bound)
 
+    def cell(self):
+        return MODES[self.mode][2]
+
     def flatten_parameters(self):
         """Only for the memory of GPUs."""
 
     def forward(self, input, hx=None):
-        if not isinstance(input, Tensor):
-            raise NotImplementedError("packed sequences are not supported")
-        if input.ndim not in (2, 3) or input.shape[-1] != self.input_size:
+        packed, sizes, single = isinstance(input, PackedSequence), None, False
+        if packed:
+            input, sizes, order, back = input
+            batch, sizes = int(sizes[0]), sizes.tolist()
+        if input.ndim not in ((2,) if packed else (2, 3)) or input.shape[-1] != self.input_size:
             raise RuntimeError(f"input must be 2-D or 3-D with input.size(-1) equal to input_size {self.input_size}, got {list(input.shape)}")
-        single = input.ndim == 2
-        if single:
-            input = input.unsqueeze(1)
-        elif self.batch_first:
-            input = input.transpose(0, 1)
+        if not packed:
+            single = input.ndim == 2
+            input = input.unsqueeze(1) if single else input.transpose(0, 1) if self.batch_first else input
+            batch, order = input.shape[1], None
+            if not input.shape[0]:
+                raise RuntimeError("Expected sequence length to be larger than 0 in RNN")
         count = self.num_layers * len(self.directions())
         states = [hx] if isinstance(hx, Tensor) else [] if hx is None else list(hx)
         states = [state.unsqueeze(1) for state in states] if single else states
-        wanted = (count, input.shape[1], self.hidden_size)
-        for state in states:
-            if tuple(state.shape) != wanted:
-                raise RuntimeError(f"Expected hidden size {wanted}, got {list(state.shape)}")
-        states = states or [rt.zeros(wanted, dtype=input.dtype) for _ in range(self.states)]
-        finals = []
-        for index in range(self.num_layers):
-            outputs = []
-            for direction, ending in enumerate(self.directions()):
-                place = index * len(self.directions()) + direction
-                output, final = self.run(input, [state[place] for state in states], f"_l{index}{ending}")
-                outputs.append(rt.stack(output[::-1] if ending else output))
-                finals.append(final)
-            input = rt.cat(outputs, -1) if len(outputs) > 1 else outputs[0]
-            if self.dropout and index + 1 < self.num_layers:
-                input = F.dropout(input, self.dropout, self.training)
-        finals = [rt.stack(parts) for parts in zip(*finals)]
-        if single:
+        wanted = [(count, batch, size) for size in (self.proj_size or self.hidden_size, self.hidden_size)[: self.states]]
+        for state, shape in zip(states, wanted):
+            if tuple(state.shape) != shape:
+                raise RuntimeError(f"Expected hidden size {shape}, got {list(state.shape)}")
+        if order is not None:
+            states = [state.index_select(1, order) for state in states]
+        states = states or [rt.zeros(shape, dtype=input.dtype) for shape in wanted]
+        weights = [listed_weights(part, self.bias, self.proj_size) for part in self.all_weights]
+        input, finals = recurrent(
+            self.cell(), input, sizes, states, weights, self.num_layers, len(self.directions()), self.dropout, self.training
+        )
+        if packed:
+            input = PackedSequence(input, rt.tensor(sizes), order, back)
+            finals = finals if order is None else [final.index_select(1, back) for final in finals]
+        elif single:
             input, finals = input.squeeze(1), [final.squeeze(1) for final in finals]
         elif self.batch_first:
             input = input.transpose(0, 1)
         return input, tuple(finals) if self.states > 1 else finals[0]
 
-    states = 1
-
-    def run(self, input, state, ending):
-        of_input, of_hidden = getattr(self, f"weight_ih{ending}"), getattr(self, f"weight_hh{ending}")
-        biases = [getattr(self, f"{name}{ending}") if self.bias else None for name in ("bias_ih", "bias_hh")]
-        outputs = []
-        # One product for all steps is faster than one for each.
-        steps = F.linear(input, of_input, biases[0]).unbind(0)
-        for step in steps[::-1] if ending.endswith("_reverse") else steps:
-            state = self.cell(step, lambda hidden: F.linear(hidden, of_hidden, biases[1]), *state)
-            outputs.append(state[0])
-        return outputs, state
-
     def extra_repr(self):
         text = f"{self.input_size}, {self.hidden_size}"
-        for name, usual in (("num_layers", 1), ("bias", True), ("batch_first", False), ("dropout", 0), ("bidirectional", False)):
-            if getattr(self, name) != usual:
+        usual = (("proj_size", 0), ("num_layers", 1), ("bias", True), ("batch_first", False), ("dropout", 0), ("bidirectional", False))
+        for name, value in usual:
+            if getattr(self, name) != value:
                 text += f", {name}={getattr(self, name)}"
         return text
+
+
+def listed_weights(part, bias, projected):
+    """The weights for the input and the last output, their biases or None, and the projection or None."""
+    part = list(part)
+    projection = part.pop() if projected else None
+    return [*part, *([] if bias else [None, None]), projection]
 
 
 class RNN(RNNBase):
     def __init__(self, input_size, hidden_size, num_layers=1, nonlinearity="tanh", *args, **options):
         if nonlinearity not in ("tanh", "relu"):
             raise ValueError(f"Unknown nonlinearity '{nonlinearity}'. Select from 'tanh' or 'relu'.")
-        super().__init__(input_size, hidden_size, num_layers, *args, **options)
+        super().__init__(f"RNN_{nonlinearity.upper()}", input_size, hidden_size, num_layers, *args, **options)
         self.nonlinearity = nonlinearity
-
-    def cell(self, input, linear, hidden):
-        return (getattr(input + linear(hidden), self.nonlinearity)(),)
 
 
 class LSTM(RNNBase):
-    gates, states = 4, 2
-
-    def cell(self, input, linear, hidden, memory):
-        keep_new, keep_old, new, show = (input + linear(hidden)).chunk(4, -1)
-        memory = keep_old.sigmoid() * memory + keep_new.sigmoid() * new.tanh()
-        return show.sigmoid() * memory.tanh(), memory
+    def __init__(self, *args, **options):
+        super().__init__("LSTM", *args, **options)
 
 
 class GRU(RNNBase):
+    def __init__(self, *args, **options):
+        super().__init__("GRU", *args, **options)
+
+
+class RNNCellBase(Module):
+    """One step of a recurrent layer."""
+
+    gates, states = 1, 1
+
+    def __init__(self, input_size, hidden_size, bias=True, num_chunks=None, device=None, dtype=None):
+        super().__init__()
+        on_cpu(device)
+        self.input_size, self.hidden_size, self.bias = input_size, hidden_size, bias
+        rows = (num_chunks or self.gates) * hidden_size
+        for name, size in (("weight_ih", (rows, input_size)), ("weight_hh", (rows, hidden_size)), ("bias_ih", (rows,)), ("bias_hh", (rows,))):
+            kept = bias or name.startswith("weight")
+            self.register_parameter(name, nn.Parameter(rt.zeros(size, dtype=dtype or "float32")) if kept else None)
+        self.reset_parameters()
+
+    reset_parameters = RNNBase.reset_parameters
+
+    def forward(self, input, hx=None):
+        if input.ndim not in (1, 2):
+            raise ValueError(f"{type(self).__name__}: Expected input to be 1D or 2D, got {input.ndim}D instead")
+        if input.shape[-1] != self.input_size:
+            raise RuntimeError(f"input has inconsistent input_size: got {input.shape[-1]} expected {self.input_size}")
+        shape = (*input.shape[:-1], self.hidden_size)
+        states = [hx] if isinstance(hx, Tensor) else [rt.zeros(shape, dtype=input.dtype)] * self.states if hx is None else list(hx)
+        for index, state in enumerate(states):
+            if state.ndim not in (1, 2):
+                raise ValueError(f"Expected {'hidden' if self.states == 1 else f'hx[{index}]'} to be 1D or 2D, got {state.ndim}D instead")
+        if any(tuple(state.shape) != shape for state in states):
+            raise RuntimeError(f"Expected hidden size {shape}, got {[list(state.shape) for state in states]}")
+        result = single_step(self.cell(), input, states, self.weight_ih, self.weight_hh, self.bias_ih, self.bias_hh)
+        return result if self.states > 1 else result[0]
+
+    def extra_repr(self):
+        text = f"{self.input_size}, {self.hidden_size}" + ("" if self.bias else ", bias=False")
+        nonlinearity = getattr(self, "nonlinearity", "tanh")
+        return text if nonlinearity == "tanh" else f"{text}, nonlinearity={nonlinearity}"
+
+
+def single_step(cell, input, states, w_ih, w_hh, b_ih=None, b_hh=None):
+    return cell(F.linear(input, w_ih, b_ih), lambda hidden: F.linear(hidden, w_hh, b_hh), *states)
+
+
+class RNNCell(RNNCellBase):
+    def __init__(self, input_size, hidden_size, bias=True, nonlinearity="tanh", device=None, dtype=None):
+        super().__init__(input_size, hidden_size, bias, device=device, dtype=dtype)
+        self.nonlinearity = nonlinearity
+
+    def cell(self):
+        if self.nonlinearity not in ("tanh", "relu"):
+            raise RuntimeError(f"Unknown nonlinearity: {self.nonlinearity}")
+        return simple_cell(self.nonlinearity)
+
+
+class LSTMCell(RNNCellBase):
+    gates, states = 4, 2
+
+    def cell(self):
+        return lstm_cell
+
+    def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
+        super().__init__(input_size, hidden_size, bias, device=device, dtype=dtype)
+
+
+class GRUCell(RNNCellBase):
     gates = 3
 
-    def cell(self, input, linear, hidden):
-        reset, update, new = input.chunk(3, -1)
-        old_reset, old_update, old_new = linear(hidden).chunk(3, -1)
-        update = (update + old_update).sigmoid()
-        new = (new + (reset + old_reset).sigmoid() * old_new).tanh()
-        return (new - update * (new - hidden),)
+    def cell(self):
+        return gru_cell
+
+    def __init__(self, input_size, hidden_size, bias=True, device=None, dtype=None):
+        super().__init__(input_size, hidden_size, bias, device=device, dtype=dtype)
+
+
+def step_function(cell, pair=False):
+    """Such as `rustorch.gru_cell`."""
+
+    def step(input, hx, w_ih, w_hh, b_ih=None, b_hh=None):
+        result = single_step(cell, input, hx if pair else [hx], w_ih, w_hh, b_ih, b_hh)
+        return result if pair else result[0]
+
+    return step
+
+
+def layer_function(cell, pair=False):
+    """Such as `rustorch.lstm`, for whole sequences or packed ones, where the second argument is `batch_sizes`."""
+
+    def run(input, second, *args):
+        packed = isinstance(args[0], (Tensor, tuple, list)) and not isinstance(args[1], bool)
+        if packed:
+            hx, params, has_biases, num_layers, dropout, train, bidirectional = args
+            sizes, batch_first = second.tolist(), False
+        else:
+            hx, sizes = second, None
+            params, has_biases, num_layers, dropout, train, bidirectional, batch_first = args
+        directions, params = 2 if bidirectional else 1, list(params)
+        each = len(params) // (num_layers * directions)
+        projected = each == (5 if has_biases else 3)
+        weights = [listed_weights(params[start : start + each], has_biases, projected) for start in range(0, len(params), each)]
+        input = input.transpose(0, 1) if batch_first else input
+        output, finals = recurrent(cell, input, sizes, list(hx) if pair else [hx], weights, num_layers, directions, dropout, train)
+        return (output.transpose(0, 1) if batch_first else output, *finals)
+
+    return run
 
 
 # Attention
@@ -145,7 +412,9 @@ def as_added(mask, dtype):
 
 
 def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
-    not_supported("scaled_dot_product_attention", enable_gqa=(enable_gqa, False))
+    if enable_gqa and query.shape[-3] != key.shape[-3]:
+        # Several heads of the query share one of the others.
+        key, value = (part.repeat_interleave(query.shape[-3] // part.shape[-3], -3) for part in (key, value))
     parts = (query, key, value)
     batch = query.shape[:-2]
     # The Rust function shares whole matrices between the threads, so it is slower for a few large ones.
@@ -167,6 +436,71 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.
     return (F.dropout(weights, dropout_p) if dropout_p else weights) @ value
 
 
+def with_place(mask, sizes=1):
+    """The mask for added keys, which are never left out."""
+    return None if mask is None else F.pad(mask, (0, sizes))
+
+
+def multi_head_attention_forward(
+    query, key, value, embed_dim_to_check, num_heads, in_proj_weight, in_proj_bias, bias_k, bias_v, add_zero_attn, dropout_p, out_proj_weight,
+    out_proj_bias, training=True, key_padding_mask=None, need_weights=True, attn_mask=None, use_separate_proj_weight=False, q_proj_weight=None,
+    k_proj_weight=None, v_proj_weight=None, static_k=None, static_v=None, average_attn_weights=True, is_causal=False,
+):
+    """`MultiheadAttention` with all weights as arguments. The first dimension is the sequence, the second the batch."""
+    if is_causal and attn_mask is None:
+        raise RuntimeError("Need attn_mask if specifying the is_causal hint.")
+    if query.ndim not in (2, 3) or not query.ndim == key.ndim == value.ndim:
+        raise AssertionError(f"query, key and value must all be 2-D or all 3-D, got {query.ndim}-D, {key.ndim}-D and {value.ndim}-D")
+    single = query.ndim == 2
+    if single:
+        query, key, value = (part.unsqueeze(1) for part in (query, key, value))
+        key_padding_mask = None if key_padding_mask is None else key_padding_mask.unsqueeze(0)
+    query, key, value = (part.transpose(0, 1) for part in (query, key, value))
+    batch, length, size = query.shape
+    places, width = key.shape[1], size // num_heads
+    if size != embed_dim_to_check or width * num_heads != size:
+        raise AssertionError(f"was expecting embedding dimension of {embed_dim_to_check}, divisible by {num_heads}, but got {size}")
+    if key.shape[0] != batch or key.shape[:2] != value.shape[:2]:
+        raise RuntimeError(f"the batches or lengths of query, key and value do not fit: {batch}, {list(key.shape[:2])}, {list(value.shape[:2])}")
+    if key_padding_mask is not None and tuple(key_padding_mask.shape) != (batch, places):
+        raise AssertionError(f"expecting key_padding_mask shape of {(batch, places)}, but got {list(key_padding_mask.shape)}")
+    shapes = (length, places), (batch * num_heads, length, places)
+    if attn_mask is not None and tuple(attn_mask.shape) not in shapes:
+        raise RuntimeError(f"The shape of attn_mask is {list(attn_mask.shape)}, but should be {shapes[0]} or {shapes[1]}.")
+    weights = (q_proj_weight, k_proj_weight, v_proj_weight) if use_separate_proj_weight else in_proj_weight.chunk(3)
+    biases = (None,) * 3 if in_proj_bias is None else in_proj_bias.chunk(3)
+    query, key, value = (F.linear(part, weight, bias) for part, weight, bias in zip((query, key, value), weights, biases))
+    mask, padding = as_added(attn_mask, query.dtype), as_added(key_padding_mask, query.dtype)
+    if bias_k is not None:
+        key, value = (rt.cat([part, extra.expand(batch, 1, size)], 1) for part, extra in ((key, bias_k), (value, bias_v)))
+        mask, padding = with_place(mask), with_place(padding)
+    query, key, value = (part.reshape(batch, -1, num_heads, width).transpose(1, 2) for part in (query, key, value))
+    if static_k is not None:
+        key = static_k.reshape(batch, num_heads, -1, width)
+    if static_v is not None:
+        value = static_v.reshape(batch, num_heads, -1, width)
+    if add_zero_attn:
+        key, value = (rt.cat([part, rt.zeros(batch, num_heads, 1, width, dtype=part.dtype)], 2) for part in (key, value))
+        mask, padding = with_place(mask), with_place(padding)
+    if mask is not None and mask.ndim == 3:
+        mask = mask.reshape(batch, num_heads, length, -1)
+    if padding is not None:
+        padding = padding.reshape(batch, 1, 1, -1)
+        mask = padding if mask is None else mask + padding
+    scores = query @ key.transpose(-2, -1) / math.sqrt(width)
+    shares = (scores if mask is None else scores + mask).softmax(-1)
+    shares = F.dropout(shares, dropout_p, training) if dropout_p else shares
+    output = F.linear((shares @ value).transpose(1, 2).reshape(batch, length, size), out_proj_weight, out_proj_bias)
+    shares = (shares.mean(1) if average_attn_weights else shares) if need_weights else None
+    if single:
+        return output.squeeze(0), None if shares is None else shares.squeeze(0)
+    return output.transpose(0, 1), shares
+
+
+class NonDynamicallyQuantizableLinear(Linear):
+    """The last layer of the attention. PyTorch has a name of its own for it, which programs can see."""
+
+
 class MultiheadAttention(Module):
     def __init__(
         self, embed_dim, num_heads, dropout=0.0, bias=True, add_bias_kv=False, add_zero_attn=False, kdim=None, vdim=None, batch_first=False,
@@ -174,66 +508,49 @@ class MultiheadAttention(Module):
     ):
         super().__init__()
         on_cpu(device)
-        not_supported("MultiheadAttention", add_bias_kv=(add_bias_kv, False), add_zero_attn=(add_zero_attn, False))
-        if embed_dim <= 0 or num_heads <= 0 or embed_dim % num_heads:
+        if embed_dim <= 0 or num_heads <= 0:
+            raise ValueError(f"embed_dim and num_heads must be greater than 0, got embed_dim={embed_dim} and num_heads={num_heads} instead")
+        if embed_dim % num_heads:
             raise AssertionError("embed_dim must be divisible by num_heads")
         self.embed_dim, self.num_heads, self.dropout, self.batch_first = embed_dim, num_heads, dropout, batch_first
         self.head_dim, self.kdim, self.vdim = embed_dim // num_heads, kdim or embed_dim, vdim or embed_dim
-        not_supported("MultiheadAttention", kdim=(self.kdim, embed_dim), vdim=(self.vdim, embed_dim))
-        dtype = dtype or "float32"
-        self.in_proj_weight = nn.Parameter(rt.zeros(3 * embed_dim, embed_dim, dtype=dtype))
-        if bias:
-            self.in_proj_bias = nn.Parameter(rt.zeros(3 * embed_dim, dtype=dtype))
-        else:
-            self.register_parameter("in_proj_bias", None)
-        self.out_proj = nn.Linear(embed_dim, embed_dim, bias, dtype=dtype)
-        nn.init.xavier_uniform_(self.in_proj_weight)
-        if bias:
+        self._qkv_same_embed_dim, self.add_zero_attn = self.kdim == self.vdim == embed_dim, add_zero_attn
+        dtype, same = dtype or "float32", self._qkv_same_embed_dim
+        shapes = {
+            "in_proj_weight": (3 * embed_dim, embed_dim) if same else None, "q_proj_weight": None if same else (embed_dim, embed_dim),
+            "k_proj_weight": None if same else (embed_dim, self.kdim), "v_proj_weight": None if same else (embed_dim, self.vdim),
+            "in_proj_bias": (3 * embed_dim,) if bias else None,
+        }
+        for name, shape in shapes.items():
+            self.register_parameter(name, None if shape is None else nn.Parameter(rt.zeros(shape, dtype=dtype)))
+        self.out_proj = NonDynamicallyQuantizableLinear(embed_dim, embed_dim, bias, dtype=dtype)
+        for name in ("bias_k", "bias_v"):
+            self.register_parameter(name, nn.Parameter(rt.zeros(1, 1, embed_dim, dtype=dtype)) if add_bias_kv else None)
+        self._reset_parameters()
+
+    def _reset_parameters(self):
+        for name in ("in_proj_weight", "q_proj_weight", "k_proj_weight", "v_proj_weight"):
+            if getattr(self, name) is not None:
+                nn.init.xavier_uniform_(getattr(self, name))
+        if self.in_proj_bias is not None:
+            nn.init.constant_(self.in_proj_bias, 0)
             nn.init.constant_(self.out_proj.bias, 0)
+        for part in (self.bias_k, self.bias_v):
+            if part is not None:
+                nn.init.xavier_normal_(part)
 
     def forward(
         self, query, key, value, key_padding_mask=None, need_weights=True, attn_mask=None, average_attn_weights=True, is_causal=False,
     ):
-        if is_causal and attn_mask is None:
-            raise RuntimeError("Need attn_mask if specifying the is_causal hint.")
-        if query.ndim not in (2, 3) or not query.ndim == key.ndim == value.ndim:
-            raise AssertionError(f"query, key and value must all be 2-D or all 3-D, got {query.ndim}-D, {key.ndim}-D and {value.ndim}-D")
-        single = query.ndim == 2
-        if single:
-            query, key, value = (part.unsqueeze(0) for part in (query, key, value))
-            key_padding_mask = None if key_padding_mask is None else key_padding_mask.unsqueeze(0)
-        elif not self.batch_first:
-            query, key, value = (part.transpose(0, 1) for part in (query, key, value))
-        batch, length, _ = query.shape
-        places = key.shape[1]
-        if key.shape[0] != batch or key.shape[:2] != value.shape[:2]:
-            raise RuntimeError(f"the batches or lengths of query, key and value do not fit: {batch}, {list(key.shape[:2])}, {list(value.shape[:2])}")
-        if key_padding_mask is not None and tuple(key_padding_mask.shape) != (batch, places):
-            raise AssertionError(f"expecting key_padding_mask shape of {(batch, places)}, but got {list(key_padding_mask.shape)}")
-        shapes = (length, places), (batch * self.num_heads, length, places)
-        if attn_mask is not None and tuple(attn_mask.shape) not in shapes:
-            raise RuntimeError(f"The shape of attn_mask is {list(attn_mask.shape)}, but should be {shapes[0]} or {shapes[1]}.")
-        weights = self.in_proj_weight.chunk(3)
-        biases = (None,) * 3 if self.in_proj_bias is None else self.in_proj_bias.chunk(3)
-        parts = [
-            F.linear(part, weight, bias).reshape(batch, -1, self.num_heads, self.head_dim).transpose(1, 2)
-            for part, weight, bias in zip((query, key, value), weights, biases)
-        ]
-        mask = as_added(attn_mask, query.dtype)
-        if mask is not None and mask.ndim == 3:
-            mask = mask.reshape(batch, self.num_heads, length, -1)
-        padding = as_added(key_padding_mask, query.dtype)
-        if padding is not None:
-            padding = padding.reshape(batch, 1, 1, -1)
-            mask = padding if mask is None else mask + padding
-        scores = parts[0] @ parts[1].transpose(-2, -1) / math.sqrt(self.head_dim)
-        shares = (scores if mask is None else scores + mask).softmax(-1)
-        shares = F.dropout(shares, self.dropout, self.training) if self.dropout else shares
-        output = self.out_proj((shares @ parts[2]).transpose(1, 2).reshape(batch, length, self.embed_dim))
-        shares = (shares.mean(1) if average_attn_weights else shares) if need_weights else None
-        if single:
-            return output.squeeze(0), None if shares is None else shares.squeeze(0)
-        return output if self.batch_first else output.transpose(0, 1), shares
+        turned = self.batch_first and query.ndim == key.ndim == value.ndim == 3
+        parts = [part.transpose(0, 1) for part in (query, key, value)] if turned else (query, key, value)
+        output, shares = multi_head_attention_forward(
+            *parts, self.embed_dim, self.num_heads, self.in_proj_weight, self.in_proj_bias, self.bias_k, self.bias_v, self.add_zero_attn,
+            self.dropout, self.out_proj.weight, self.out_proj.bias, self.training, key_padding_mask, need_weights, attn_mask,
+            not self._qkv_same_embed_dim, self.q_proj_weight, self.k_proj_weight, self.v_proj_weight,
+            average_attn_weights=average_attn_weights, is_causal=is_causal,
+        )
+        return output.transpose(0, 1) if turned else output, shares
 
 
 class TransformerLayer(Module):
@@ -364,9 +681,14 @@ class Transformer(Module):
 
 def install():
     for kind in (
-        RNNBase, RNN, LSTM, GRU, MultiheadAttention, TransformerEncoderLayer, TransformerDecoderLayer, TransformerEncoder, TransformerDecoder,
+        RNNBase, RNN, LSTM, GRU, RNNCellBase, RNNCell, LSTMCell, GRUCell, MultiheadAttention, TransformerEncoderLayer, TransformerDecoderLayer, TransformerEncoder, TransformerDecoder,
         Transformer,
     ):
         kind.__module__ = "rustorch.nn"
         setattr(nn, kind.__name__, kind)
-    F.scaled_dot_product_attention = scaled_dot_product_attention
+    F.scaled_dot_product_attention, F.multi_head_attention_forward = scaled_dot_product_attention, multi_head_attention_forward
+    for name, cell, pair in (("rnn_tanh", simple_cell("tanh"), False), ("rnn_relu", simple_cell("relu"), False), ("lstm", lstm_cell, True), ("gru", gru_cell, False)):
+        setattr(rt, name, layer_function(cell, pair))
+        setattr(rt, f"{name}_cell", step_function(cell, pair))
+    tools = (PackedSequence, invert_permutation, pack_padded_sequence, pad_packed_sequence, pad_sequence, unpad_sequence, pack_sequence, unpack_sequence)
+    submodule("nn.utils.rnn", **{tool.__name__: tool for tool in tools})

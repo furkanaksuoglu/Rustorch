@@ -569,6 +569,12 @@ impl Tensor {
     }
 }
 
+/// The attributes that a program added to a tensor, for pickle, or None.
+fn added_attributes<'py>(tensor: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let attributes = tensor.getattr("__dict__")?;
+    Ok((!attributes.is_empty()?).then_some(attributes))
+}
+
 #[pymethods]
 impl Tensor {
     /// Values must already match `dtype`; element conversion raises TypeError.
@@ -783,8 +789,9 @@ impl Tensor {
     /// For `copy.deepcopy(model.state_dict())`, which keeps the current weights.
     fn __deepcopy__<'py>(
         slf: &Bound<'py, Self>,
-        _memo: &Bound<'_, PyAny>,
+        memo: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
         let tensor = slf.borrow();
         if !tensor.is_leaf() {
             return Err(PyRuntimeError::new_err(
@@ -797,10 +804,22 @@ impl Tensor {
         if let Some(gradient) = tensor.grad() {
             copy.keep_grad(gradient.snapshot()?)?;
         }
-        match slf.is_instance_of::<nn::Parameter>() {
-            true => Ok(nn::parameter(slf.py(), copy)?.into_any()),
-            false => Ok(Bound::new(slf.py(), copy)?.into_any()),
+        // As in PyTorch, the copy of a parameter has none of the attributes that programs added.
+        if slf.is_instance_of::<nn::Parameter>() {
+            return Ok(nn::parameter(py, copy)?.into_any());
         }
+        let copy = Bound::new(py, copy)?.into_any();
+        let attributes = slf.getattr("__dict__")?;
+        if !attributes.is_empty()? {
+            // First, because an attribute can lead back to this tensor.
+            memo.set_item(slf.as_ptr() as usize, &copy)?;
+            let attributes = py
+                .import("copy")?
+                .call_method1("deepcopy", (attributes, memo))?;
+            copy.getattr("__dict__")?
+                .call_method1("update", (attributes,))?;
+        }
+        Ok(copy)
     }
 
     /// A copy for NumPy. Without this, NumPy would call `float` and lose the shape.
@@ -1117,7 +1136,7 @@ impl Tensor {
         let (dtype, shape) = (tensor.dtype().name(), tensor.shape.clone());
         let grad = tensor.requires_grad();
         let arguments = (tensor._bytes(py)?, dtype, 0, shape, py.None(), grad);
-        (create, arguments).into_bound_py_any(py)
+        (create, arguments, added_attributes(slf.as_any())?).into_bound_py_any(py)
     }
 
     #[pyo3(name = "neg")]
@@ -1358,6 +1377,8 @@ impl Tensor {
             "asin" => Special::Asin,
             "acos" => Special::Acos,
             "asinh" => Special::Asinh,
+            "sinh" => Special::Sinh,
+            "cosh" => Special::Cosh,
             "acosh" => Special::Acosh,
             "atanh" => Special::Atanh,
             "erfc" => Special::Erfc,
@@ -2494,7 +2515,9 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
         ("layers", include_str!("python/layers.py")),
         ("blocks", include_str!("python/blocks.py")),
         ("sequences", include_str!("python/sequences.py")),
+        ("functional", include_str!("python/functional.py")),
         ("modules", include_str!("python/modules.py")),
+        ("helpers", include_str!("python/helpers.py")),
         ("optim", include_str!("python/optim.py")),
         ("data", include_str!("python/data.py")),
         ("files", include_str!("python/files.py")),

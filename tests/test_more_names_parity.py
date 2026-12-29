@@ -499,7 +499,7 @@ def test_samplers():
 
 
 def test_what_is_missing_says_so():
-    for run in (lambda: rustorch.fft, lambda: rustorch.nn.Conv3d, lambda: rustorch.uint8, lambda: rustorch.nn.functional.pdist):
+    for run in (lambda: rustorch.fft, lambda: rustorch.nn.Conv4d, lambda: rustorch.uint8, lambda: rustorch.nn.functional.conv4d):
         with pytest.raises(AttributeError, match="[Rr]ustorch"):
             run()
     assert not hasattr(rustorch, "fft")

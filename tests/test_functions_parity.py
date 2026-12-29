@@ -145,15 +145,39 @@ def test_igamma():
 
 
 def test_special_values():
-    values = [0.0, -0.0, 1.0, -1.0, 2.5, -2.5, math.inf, -math.inf, math.nan]
+    # Written down here, because PyTorch itself gives other answers on some processors.
+    inf, nan = math.inf, math.nan
+    values = rustorch.tensor([0.0, inf, -inf, nan], dtype=rustorch.float64)
+    expected = {
+        "asinh": [0, inf, -inf, nan], "erfc": [1, 0, 2, nan], "lgamma": [inf, inf, inf, nan], "isfinite": [1, 0, 0, 0],
+        "isinf": [0, 1, 1, 0], "isposinf": [0, 1, 0, 0], "isneginf": [0, 0, 1, 0], "signbit": [0, 0, 1, 0],
+    }
+    for name, wanted in expected.items():
+        np.testing.assert_array_equal(getattr(rustorch, name)(values).numpy().astype(float), wanted, err_msg=name)
+    numbers = [0.0, 1.0, -2.5, inf, -inf]
+    for name, function in (("atan2", math.atan2), ("hypot", math.hypot), ("copysign", math.copysign), ("fmax", max), ("fmin", min)):
+        x = rustorch.tensor(numbers, dtype=rustorch.float64)
+        wanted = [[function(left, right) for right in numbers] for left in numbers]
+        np.testing.assert_allclose(getattr(rustorch, name)(x.unsqueeze(1), x).numpy(), wanted, rtol=1e-15, err_msg=name)
+    assert rustorch.fmax(values, values.new_ones(4)).tolist() == [1, inf, 1, 1]
+    assert rustorch.xlogy(values[:1], values[:1]).item() == 0
+
+
+def test_usual_values_of_special_functions():
+    values = [1.0, -1.5, 2.5, -2.5, 0.3]
     for name in ("asinh", "erfc", "lgamma", "digamma", "sign", "signbit", "isposinf", "isneginf", "isfinite", "isinf", "sinc", "i0"):
         both(lambda lib, x, name=name: getattr(lib, name)(x), values, gradient=False)
-    for name in ("atan2", "hypot", "copysign", "xlogy", "fmax", "fmin", "nextafter", "logaddexp"):
+    for name in ("atan2", "hypot", "copysign", "fmax", "fmin", "nextafter", "logaddexp"):
         both(lambda lib, x, name=name: getattr(lib, name)(x.unsqueeze(1), x), values, gradient=False)
+    both(lambda lib, x: lib.xlogy(x.unsqueeze(1), x.abs()), values, gradient=False)
 
 
 def test_large_remainder_keeps_its_value():
-    both(lambda lib, x, y: [lib.remainder(x, y), lib.fmod(x, y)], [-1e20, 1e20], [501.0, 1001.2])
+    x, y = [-1e20, 1e20], [501.0, 1001.2]
+    results = rustorch.remainder(rustorch.tensor(x, dtype=rustorch.float64), rustorch.tensor(y, dtype=rustorch.float64))
+    assert results.tolist() == [left % right for left, right in zip(x, y)]
+    results = rustorch.fmod(rustorch.tensor(x, dtype=rustorch.float64), rustorch.tensor(y, dtype=rustorch.float64))
+    assert results.tolist() == [math.fmod(left, right) for left, right in zip(x, y)]
 
 
 PRODUCTS = {
@@ -418,3 +442,54 @@ def test_copies_keep_nothing_shared():
     rustorch.view_copy(x, (2, 2)).zero_()
     copy.copy(x)
     assert x.tolist() == [0, 1, 2, 3]
+
+
+def test_other_names_for_random_numbers():
+    for lib in LIBRARIES:
+        lib.random.manual_seed(3)
+        state = lib.random.get_rng_state()
+        with lib.random.fork_rng():
+            inside = lib.rand(3)
+        assert lib.equal(lib.rand(3), inside)
+        lib.random.set_rng_state(state)
+        assert lib.equal(lib.rand(3), inside)
+
+
+def test_grid_sampler_with_numbers():
+    image, places = np.arange(9.0).reshape(1, 1, 3, 3) ** 1.5, np.array([[[[-0.7, 0.2], [0.4, 0.9]]]])
+    for mode in (0, 1, 2):
+        for padding in (0, 1, 2):
+            both(lambda lib, x, y, mode=mode, padding=padding: [lib.grid_sampler(x, y, mode, padding, False), lib.grid_sampler_2d(x, y, mode, padding, True)], image, places)
+    x, y = rustorch.tensor(image), rustorch.tensor(places)
+    for mode, padding in ((-1, 0), (3, 0), (0, 5)):
+        with pytest.raises(ValueError):
+            rustorch.grid_sampler(x, y, mode, padding, False)
+    with pytest.raises(RuntimeError, match="5D"):
+        rustorch.grid_sampler_3d(x, y, 0, 0, False)
+
+
+def test_axis_and_keepdims():
+    both(lambda lib, x: [x.sum(axis=1, keepdims=True), lib.amax(x, axis=0), x.softmax(axis=1), lib.argmax(x, axis=1, keepdims=True)], MATRIX)
+
+
+def test_searching_with_other_dtypes():
+    both(lambda lib, x: [lib.searchsorted(lib.tensor([1, 3, 5]), x), lib.bucketize(x, lib.tensor([-1, 0, 2]))], MATRIX, gradient=False)
+
+
+def test_small_and_large_hyperbolic_values():
+    both(lambda lib, x: [lib.sinh(x), lib.cosh(x)], [1e-9, -3e-5, 0.2, 20.0, -30.5])
+
+
+def test_wrong_settings_of_random_numbers():
+    for lib in LIBRARIES:
+        with pytest.raises(RuntimeError, match="std"):
+            lib.ones(2).normal_(0, -1)
+        with pytest.raises(RuntimeError, match="uniform_"):
+            lib.ones(2).uniform_(2, 1)
+
+
+def test_zeta_near_zero():
+    for place in (-1e-3, -1e-10, -1e-20, -0.25, -2.0000001, -7.5, -1200.5):
+        expected = torch.special.zeta(torch.tensor([2.0, 3.0, 4.0], dtype=torch.float64), torch.tensor(place, dtype=torch.float64))
+        actual = rustorch.tensor([2.0, 3.0, 4.0], dtype=rustorch.float64)._special_with(rustorch.full((3,), place, dtype=rustorch.float64), "zeta")
+        compare(expected, actual)

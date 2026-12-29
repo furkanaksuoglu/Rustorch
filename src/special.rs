@@ -39,6 +39,8 @@ pub enum Special {
     Asinh,
     Acosh,
     Atanh,
+    Sinh,
+    Cosh,
     /// `1 - erf(x)`, also exact where that is tiny.
     Erfc,
     /// The number whose `erf` is `x`.
@@ -64,6 +66,8 @@ impl Special {
             Self::Asinh => asinh,
             Self::Acosh => f64::acosh,
             Self::Atanh => f64::atanh,
+            Self::Sinh => f64::sinh,
+            Self::Cosh => f64::cosh,
             Self::Erfc => |x| erfc(x),
             Self::Erfinv => erfinv,
             Self::Lgamma => ln_gamma,
@@ -349,6 +353,18 @@ fn zeta(x: f64, q: f64) -> f64 {
         }
         if x != x.floor() {
             return f64::NAN;
+        }
+        if x.is_infinite() {
+            return f64::INFINITY;
+        }
+        if q > -1000.0 {
+            // Exact also next to a whole number, where one term is much larger than all others.
+            let (mut sum, mut a) = (0.0, q);
+            while a < 0.0 {
+                sum += a.powf(-x);
+                a += 1.0;
+            }
+            return sum + zeta(x, a);
         }
         // The terms with negative numbers are the difference of two sums of positive ones.
         let above = q - q.floor();
@@ -755,6 +771,10 @@ impl Tensor {
         let offset = self.offset.checked_add(offset).ok_or_else(far)?;
         let view = self.view_of(offset, shape.to_vec(), strides);
         view.validate()?;
+        // Unlike an expanded tensor, this one can be written to.
+        if view.numel() > 1 && view.strides.iter().all(|&stride| stride == 0) {
+            return Err(TensorError("the elements of the view overlap".into()));
+        }
         view.recorded(&[self], |_| {
             let (offset, strides) = place(&layout(&self.shape)?.1).ok_or_else(far)?;
             Ok(autograd::Rule::Slice(offset, strides))
@@ -775,8 +795,11 @@ impl Tensor {
         let fits = |(windows, &size): (&Vec<(usize, usize, usize)>, &usize)| {
             windows.iter().all(|&(first, step, count)| {
                 let last = step.checked_mul(count.wrapping_sub(1));
-                last.and_then(|last| last.checked_add(first))
-                    .is_some_and(|last| last < size)
+                let moves = count == 1 || count > 1 && step > 0;
+                moves
+                    && last
+                        .and_then(|last| last.checked_add(first))
+                        .is_some_and(|last| last < size)
             })
         };
         if !(1..=3).contains(&windows.len()) || !windows.iter().zip(sizes).all(fits) {

@@ -1,5 +1,6 @@
 """Less common functions of tensors. Their derivatives follow from their parts, or from a formula next to them."""
 
+import contextlib
 import functools
 import itertools
 import math
@@ -12,7 +13,7 @@ from rustorch._operations import (
     nonzero, only_function, only_method, position, ranked, rows_along, tracked, written,
 )
 from rustorch._tensors import FUNCTIONS as PLAIN_FUNCTIONS
-from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, full, tensor
+from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, full, submodule, tensor
 
 # Functions with a formula for their derivative
 
@@ -65,6 +66,8 @@ def sinc_slope(x, y):
 
 smooth("asin", lambda x, y: (1 - x * x).rsqrt())
 smooth("acos", lambda x, y: -(1 - x * x).rsqrt())
+smooth("sinh", lambda x, y: x._special("cosh"))
+smooth("cosh", lambda x, y: x._special("sinh"))
 smooth("asinh", lambda x, y: (x * x + 1).rsqrt())
 smooth("acosh", lambda x, y: (x * x - 1).rsqrt())
 smooth("atanh", lambda x, y: 1 / (1 - x * x))
@@ -951,12 +954,11 @@ def corrcoef(input):
 # Sorted sequences and counting
 
 
-def sorted_values(name, sequence, input):
-    if not isinstance(input, Tensor):
-        input = tensor(input, dtype=sequence.dtype)
-    if sequence.dtype != input.dtype:
-        raise RuntimeError(f"torch.{name}(): boundary tensor and input value tensor should have same dtype, but got {sequence.dtype} and {input.dtype}")
-    return sequence.detach(), input.detach()
+def sorted_values(sequence, input):
+    input = input if isinstance(input, Tensor) else tensor(input)
+    # Both without rounding the other one.
+    dtype = rt.promote_types(sequence.dtype, input.dtype)
+    return sequence.detach().to(dtype), input.detach().to(dtype)
 
 
 @only_function
@@ -970,7 +972,7 @@ def searchsorted(sorted_sequence, input, *, out_int32=False, right=False, side=N
         if sorter.shape != sorted_sequence.shape:
             raise RuntimeError("torch.searchsorted(): boundary and sorter must have the same size")
         sorted_sequence = sorted_sequence.gather(-1, sorter)
-    sorted_sequence, input = sorted_values("searchsorted", sorted_sequence, input)
+    sorted_sequence, input = sorted_values(sorted_sequence, input)
     return sorted_sequence._searchsorted(input, right or side == "right")
 
 
@@ -978,7 +980,7 @@ def searchsorted(sorted_sequence, input, *, out_int32=False, right=False, side=N
 def bucketize(input, boundaries, *, out_int32=False, right=False):
     if boundaries.ndim != 1:
         raise RuntimeError(f"boundaries tensor must be 1 dimension, but got dim({boundaries.ndim})")
-    boundaries, input = sorted_values("searchsorted", boundaries, input)
+    boundaries, input = sorted_values(boundaries, input)
     return boundaries._searchsorted(input, right)
 
 
@@ -1577,14 +1579,51 @@ def with_out(function):
 
     @functools.wraps(function)
     def call(*args, out=None, **options):
+        result = function(*args, **options)
+        return result if out is None else store(out, result)
+
+    return numpy_names(call)
+
+
+def numpy_names(function):
+    @functools.wraps(function)
+    def call(*args, **options):
         if options:
             for name, other in (("axis", "dim"), ("keepdims", "keepdim")):
                 if name in options:
                     options[other] = options.pop(name)
-        result = function(*args, **options)
-        return result if out is None else store(out, result)
+        return function(*args, **options)
 
     return call
+
+
+def grid_sampler(input, grid, interpolation_mode, padding_mode, align_corners, *, ndim=None):
+    """`grid_sample` with numbers in place of names."""
+    if interpolation_mode not in (0, 1, 2) or padding_mode not in (0, 1, 2):
+        raise ValueError(f"grid_sampler(): the modes have to be 0, 1 or 2, but got {interpolation_mode} and {padding_mode}")
+    if ndim and not input.ndim == grid.ndim == ndim:
+        raise RuntimeError(f"grid_sampler(): expected {ndim}D input and grid, but got the sizes {list(input.shape)} and {list(grid.shape)}")
+    modes, paddings = ("bilinear", "nearest", "bicubic"), ("zeros", "border", "reflection")
+    return rt.nn.functional.grid_sample(input, grid, modes[interpolation_mode], paddings[padding_mode], align_corners)
+
+
+def grid_sampler_2d(input, grid, interpolation_mode, padding_mode, align_corners):
+    return grid_sampler(input, grid, interpolation_mode, padding_mode, align_corners, ndim=4)
+
+
+def grid_sampler_3d(input, grid, interpolation_mode, padding_mode, align_corners):
+    return grid_sampler(input, grid, interpolation_mode, padding_mode, align_corners, ndim=5)
+
+
+@contextlib.contextmanager
+def fork_rng(devices=None, enabled=True, device_type="cpu"):
+    """Afterwards, the random numbers go on as if nothing inside had used any."""
+    state = rt.get_rng_state()
+    try:
+        yield
+    finally:
+        if enabled:
+            rt.set_rng_state(state)
 
 
 def install():
@@ -1606,9 +1645,14 @@ def install():
             setattr(rt, name, with_out(getattr(rt, name)))
     F, nn = rt.nn.functional, rt.nn
     for name in FROM_FUNCTIONAL.split():
-        if hasattr(F, name): setattr(rt, name, getattr(F, name))
-    for name in WITH_CODES.split():
-        if hasattr(F, name): setattr(rt, name, with_code(getattr(F, name)))
+        setattr(rt, name, getattr(F, name))
+    for name, order in WITH_CODES.items():
+        setattr(rt, name, with_code(getattr(F, name), order.split()))
+    for name in WITH_AXIS.split():
+        setattr(Tensor, name, numpy_names(getattr(Tensor, name)))
+    rt.instance_norm = lambda input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps, cudnn_enabled=False: F.instance_norm(
+        input, running_mean, running_var, weight, bias, use_input_stats, momentum, eps
+    )
     rt.embedding = lambda weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False: F.embedding(
         indices, weight, None if padding_idx == -1 else padding_idx, scale_grad_by_freq=scale_grad_by_freq, sparse=sparse
     )
@@ -1633,6 +1677,9 @@ def install():
     rt.is_inference_mode_enabled = rt.is_anomaly_enabled = lambda: False
     rt.set_anomaly_enabled = lambda mode, check_nan=True: None
     rt.get_rng_state, rt.set_rng_state = rt._generator_state, lambda new_state: rt._set_generator_state(new_state)
+    submodule("random", fork_rng=fork_rng, **{name: getattr(rt, name) for name in ("manual_seed", "seed", "initial_seed", "get_rng_state", "set_rng_state")})
+    rt.feature_dropout = lambda input, p, train: F.dropout2d(input, p, train)
+    rt.grid_sampler, rt.grid_sampler_2d, rt.grid_sampler_3d = grid_sampler, grid_sampler_2d, grid_sampler_3d
     operators = {
         "__pos__": positive, "__lshift__": METHODS["bitwise_left_shift"], "__rshift__": METHODS["bitwise_right_shift"],
         "__rlshift__": lambda self, other: number(other, self) << self, "__rrshift__": lambda self, other: number(other, self) >> self,
@@ -1678,7 +1725,10 @@ IN_PLACE_FUNCTIONS = """abs acos acosh addmv arccos arccosh arcsin arcsinh arcta
 clip conj_physical cos cosh deg2rad detach erf erfc exp exp2 expm1 fill fix floor frac gcd i0 index_put lcm ldexp log log10 log1p log2 logit nan_to_num
 neg negative rad2deg reciprocal relu resize_as round rsqrt sigmoid sin sinc sinh sqrt square tan tanh trunc xlogy zero"""
 # Those that are not in the lists of the other files.
-WITH_OUT = """matmul cat stack where arange zeros ones empty full linspace eye rand randn randint randperm tril triu expm1 log1p log2 log10 tan atan"""
+WITH_OUT = """matmul cat stack where arange zeros ones empty full linspace eye rand randn randint randperm tril triu expm1 log1p log2 log10 tan atan argmax argmin"""
+# Methods that also take `axis` and `keepdims`.
+WITH_AXIS = """aminmax chunk count_nonzero cummax cummin cumprod cumprod_ cumsum cumsum_ diff kthvalue logcumsumexp logsumexp median mode nanmean
+nanmedian nanquantile nansum quantile squeeze squeeze_ tensor_split topk unbind unsqueeze unsqueeze_"""
 OTHER_NAMES = {
     "abs": "absolute", "acos": "arccos", "acosh": "arccosh", "asin": "arcsin", "asinh": "arcsinh", "atan": "arctan", "atan2": "arctan2",
     "atanh": "arctanh", "neg": "negative", "mul": "multiply", "div": "divide", "sub": "subtract", "gt": "greater", "ge": "greater_equal",
@@ -1687,16 +1737,25 @@ OTHER_NAMES = {
 }
 # Functions that are the same in `rustorch` and in `rustorch.nn.functional`.
 FROM_FUNCTIONAL = """adaptive_avg_pool1d alpha_dropout avg_pool1d bilinear celu channel_shuffle conv1d conv2d conv3d conv_tbc conv_transpose1d
-conv_transpose2d conv_transpose3d cosine_similarity embedding_bag feature_alpha_dropout group_norm hardshrink instance_norm layer_norm max_pool1d
+conv_transpose2d conv_transpose3d cosine_similarity feature_alpha_dropout group_norm hardshrink layer_norm max_pool1d
 max_pool2d max_pool3d pairwise_distance pdist pixel_shuffle pixel_unshuffle prelu rms_norm rrelu selu threshold celu_ selu_ rrelu_ threshold_"""
 # Those that take 0, 1 and 2 for the reductions "none", "mean" and "sum".
-WITH_CODES = """binary_cross_entropy_with_logits cosine_embedding_loss ctc_loss hinge_embedding_loss kl_div margin_ranking_loss poisson_nll_loss
-triplet_margin_loss"""
+# Their arguments have another order than in `rustorch.nn.functional`.
+WITH_CODES = {
+    "binary_cross_entropy_with_logits": "input target weight pos_weight reduction", "cosine_embedding_loss": "input1 input2 target margin reduction",
+    "ctc_loss": "log_probs targets input_lengths target_lengths blank reduction zero_infinity", "hinge_embedding_loss": "input target margin reduction",
+    "kl_div": "input target reduction", "margin_ranking_loss": "input1 input2 target margin reduction",
+    "poisson_nll_loss": "input target log_input full eps reduction", "triplet_margin_loss": "anchor positive negative margin p eps swap reduction",
+}
 
 
-def with_code(function):
+def with_code(function, order):
     @functools.wraps(function)
-    def call(*args, reduction=1, **options):
-        return function(*args, reduction=("none", "mean", "sum")[reduction] if isinstance(reduction, int) else reduction, **options)
+    def call(*args, **options):
+        if len(args) > len(order):
+            raise TypeError(f"{function.__name__}() takes at most {len(order)} arguments")
+        # Without a reduction, PyTorch 2.9.1 returns all losses here.
+        options = {"reduction": 0, **options, **dict(zip(order, args))}
+        return function(**{**options, "reduction": ("none", "mean", "sum")[options["reduction"]]})
 
     return call

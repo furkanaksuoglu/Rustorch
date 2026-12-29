@@ -437,6 +437,10 @@ def random_fill(create, normal):
     """Fills a tensor with new random numbers."""
 
     def fill(self, first=0.0, second=1.0, generator=None):
+        if normal and second < 0:
+            raise RuntimeError(f"normal expects std >= 0.0, but found std {second}")
+        if not normal and first > second:
+            raise RuntimeError(f"uniform_ expects to return a [from, to) range, but found from={first} > to={second}")
         numbers = create(tuple(self.shape), dtype=self.dtype, generator=generator)
         return copy_(self, numbers * second + first if normal else numbers * (second - first) + first)
 

@@ -1,6 +1,7 @@
 //! Random tensors that match PyTorch's CPU generator for the same seed.
 
 use crate::backend::reserve;
+use crate::half::{Bf16, F16};
 use crate::{DType, Element, Tensor, TensorError, layout};
 use std::f64::consts::PI;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -135,6 +136,16 @@ impl Generator {
         (self.next_u32() & ((1 << 24) - 1)) as f32 / (1u32 << 24) as f32
     }
 
+    /// Uniform in [0, 1), with the 11 bits that a float16 holds exactly.
+    fn uniform_f16(&mut self) -> f32 {
+        (self.next_u32() & ((1 << 11) - 1)) as f32 / (1u32 << 11) as f32
+    }
+
+    /// Uniform in [0, 1), with the 8 bits that a bfloat16 holds exactly.
+    fn uniform_bf16(&mut self) -> f32 {
+        (self.next_u32() & ((1 << 8) - 1)) as f32 / (1u32 << 8) as f32
+    }
+
     /// Uniform in [0, 1), with the 53 bits that a float64 holds exactly.
     fn uniform_f64(&mut self) -> f64 {
         let bits = u64::from(self.next_u32()) << 32 | u64::from(self.next_u32());
@@ -261,6 +272,24 @@ pub(crate) fn check_probability(p: f64) -> Result<(), TensorError> {
     )))
 }
 
+/// How to make f32 numbers in [0, 1) for a dtype that is not float64, or None for whole numbers.
+fn single_uniform(dtype: DType) -> Option<fn(&mut Generator) -> f32> {
+    match dtype {
+        DType::Float16 => Some(Generator::uniform_f16),
+        DType::BFloat16 => Some(Generator::uniform_bf16),
+        DType::Float32 => Some(Generator::uniform_f32),
+        _ => None,
+    }
+}
+
+/// Two normal numbers from two uniform ones, where `round` follows each step.
+fn normal_pair(u: f32, v: f32, round: fn(f32) -> f32) -> (f32, f32) {
+    let radius = round((-2.0 * round(round(1.0 - u).ln())).sqrt());
+    let angle = round((2.0 * PI * f64::from(v)) as f32);
+    let part = |wave: f32| round(radius * round(wave));
+    (part(angle.cos()), part(angle.sin()))
+}
+
 fn float_error(name: &str) -> TensorError {
     TensorError(format!("{name} needs a float dtype"))
 }
@@ -276,12 +305,12 @@ impl Tensor {
     /// Uniform random numbers in [0, 1) of a float `dtype`.
     pub fn rand(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
         let len = layout(&shape)?.0;
-        with_generator(|generator| match dtype {
-            DType::Float32 => {
-                Self::from_vec(generator.uniforms(len, Generator::uniform_f32)?, shape)
-            }
-            DType::Float64 => {
+        with_generator(|generator| match (dtype, single_uniform(dtype)) {
+            (DType::Float64, _) => {
                 Self::from_vec(generator.uniforms(len, Generator::uniform_f64)?, shape)
+            }
+            (_, Some(uniform)) => {
+                Self::from_vec(generator.uniforms(len, uniform)?, shape)?.to(dtype)
             }
             _ => Err(float_error("rand")),
         })
@@ -296,16 +325,22 @@ impl Tensor {
     ) -> Result<Self, TensorError> {
         let len = layout(&shape)?.0;
         // PyTorch's kernel also rounds the multiplication and addition only once.
-        with_generator(|generator| match dtype {
-            DType::Float32 => {
-                let (low, high) = (low as f32, high as f32);
-                let mut values = generator.uniforms(len, Generator::uniform_f32)?;
+        with_generator(|generator| match (dtype, single_uniform(dtype)) {
+            (_, Some(uniform)) => {
+                let round: fn(f32) -> f32 = match dtype {
+                    DType::Float16 => |x| F16::from_f32(x).to_f32(),
+                    DType::BFloat16 => |x| Bf16::from_f32(x).to_f32(),
+                    _ => |x| x,
+                };
+                let (low, high) = (round(low as f32), round(high as f32));
+                let width = round(high - low);
+                let mut values = generator.uniforms(len, uniform)?;
                 for value in &mut values {
-                    *value = value.mul_add(high - low, low);
+                    *value = value.mul_add(width, low);
                 }
-                Self::from_vec(values, shape)
+                Self::from_vec(values, shape)?.to(dtype)
             }
-            DType::Float64 => {
+            (DType::Float64, _) => {
                 let mut values = generator.uniforms(len, Generator::uniform_f64)?;
                 for value in &mut values {
                     *value = value.mul_add(high - low, low);
@@ -328,6 +363,24 @@ impl Tensor {
         let mut values = reserve(len)?;
         with_generator(|generator| {
             values.extend((0..len).map(|_| low.wrapping_add_unsigned(generator.below(range))));
+        });
+        Self::from_vec(values, shape)
+    }
+
+    /// Random int64 numbers from 0 to the largest one of int32, or of int64 if `long`. PyTorch
+    /// takes them directly from the bits of the generator.
+    #[cfg(feature = "python")]
+    pub(crate) fn random_bits(long: bool, shape: Vec<usize>) -> Result<Self, TensorError> {
+        let len = layout(&shape)?.0;
+        let mut values = reserve(len)?;
+        with_generator(|generator| {
+            values.extend((0..len).map(|_| {
+                let first = i64::from(generator.next_u32() & 0x7fff_ffff);
+                match long {
+                    true => first << 32 | i64::from(generator.next_u32()),
+                    false => first,
+                }
+            }));
         });
         Self::from_vec(values, shape)
     }
@@ -366,8 +419,8 @@ impl Tensor {
             _ => return Err(TensorError("prob_dist must be 1 or 2 dim".into())),
         };
         let single = match self.dtype() {
-            DType::Float32 => true,
             DType::Float64 => false,
+            dtype if dtype.is_float() => true,
             dtype => {
                 return Err(TensorError(format!(
                     "multinomial only supports floating-point dtypes for input, got: {dtype}"
@@ -483,8 +536,8 @@ impl Tensor {
         }
         let factor = 1.0 / (1.0 - p);
         let mask = match self.dtype() {
-            DType::Float32 => self.mask(p, [0.0, factor as f32])?,
-            _ => self.mask(p, [0.0, factor])?,
+            DType::Float64 => self.mask(p, [0.0, factor])?,
+            dtype => self.mask(p, [0.0, factor as f32])?.to(dtype)?,
         };
         self.mul(&mask)
     }
@@ -492,21 +545,18 @@ impl Tensor {
     /// Normal random numbers with mean 0 and standard deviation 1, of a float `dtype`.
     pub fn randn(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
         let len = layout(&shape)?.0;
-        with_generator(|generator| match dtype {
-            DType::Float32 => Self::from_vec(
-                generator.normals(
-                    len,
-                    Generator::uniform_f32,
-                    |value| value as f32,
-                    |u, v| {
-                        let radius = (-2.0 * (1.0 - u).ln()).sqrt();
-                        let angle = (2.0 * PI * f64::from(v)) as f32;
-                        (radius * angle.cos(), radius * angle.sin())
-                    },
-                )?,
+        let pair: fn(f32, f32) -> (f32, f32) = match dtype {
+            DType::Float16 => |u, v| normal_pair(u, v, |x| F16::from_f32(x).to_f32()),
+            DType::BFloat16 => |u, v| normal_pair(u, v, |x| Bf16::from_f32(x).to_f32()),
+            _ => |u, v| normal_pair(u, v, |x| x),
+        };
+        with_generator(|generator| match (dtype, single_uniform(dtype)) {
+            (_, Some(uniform)) => Self::from_vec(
+                generator.normals(len, uniform, |value| value as f32, pair)?,
                 shape,
-            ),
-            DType::Float64 => Self::from_vec(
+            )?
+            .to(dtype),
+            (DType::Float64, _) => Self::from_vec(
                 generator.normals(
                     len,
                     Generator::uniform_f64,

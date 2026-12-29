@@ -2,10 +2,13 @@
 //! derivative of their own: Python adds it from their formulas.
 
 use crate::backend::{
-    Arith, BroadcastLayout, CHEAP, COSTLY, Element, Storage, broadcast_map, convert, erf, zip_map,
+    Arith, BroadcastLayout, CHEAP, COSTLY, Element, Storage, broadcast_map, convert, erf,
+    for_dtype, zip_map,
 };
+use crate::half::{Bf16, F16, next_up};
 use crate::threads::{Slots, collect_rows, no_output};
 use crate::{DType, Device, Tensor, TensorError, autograd, layout, torch_type_name, wrap_dim};
+use std::cmp::Ordering;
 use std::f64::consts::{LN_2, PI};
 
 // The C math library, which `std` links too; its own versions are not stable yet.
@@ -433,30 +436,6 @@ fn values_of<T: Element>(storage: &Storage) -> Result<&[T], TensorError> {
         .ok_or_else(|| TensorError("internal error: the dtypes do not match".into()))
 }
 
-/// The same code for all four dtypes, with `$type` as the type of the elements.
-macro_rules! for_dtype {
-    ($dtype:expr, $type:ident => $body:expr) => {
-        match $dtype {
-            DType::Bool => {
-                type $type = bool;
-                $body
-            }
-            DType::Int64 => {
-                type $type = i64;
-                $body
-            }
-            DType::Float32 => {
-                type $type = f32;
-                $body
-            }
-            DType::Float64 => {
-                type $type = f64;
-                $body
-            }
-        }
-    };
-}
-
 /// For each row of `values`, the number of elements of the same row of `sorted` that are below the
 /// value, or with `right` not above it.
 fn search<T: Element + PartialOrd>(
@@ -490,14 +469,18 @@ impl Tensor {
         })
     }
 
-    /// `function` of each element; integers count as float32. Without a derivative.
+    /// `function` of each element; integers count as the default dtype. Without a derivative.
     pub fn special(&self, function: Special) -> Result<Self, TensorError> {
         self.validate()?;
         autograd::reject("a special function", &[self])?;
         let function = function.function();
-        self.like(match self.dtype() {
+        let dtype = match self.dtype() {
+            dtype if dtype.is_float() => dtype,
+            _ => crate::default_dtype(),
+        };
+        let result = match dtype.wide() {
             DType::Float64 => {
-                let input = self.dense()?;
+                let input = self.storage_as(dtype)?;
                 new(convert(values_of::<f64>(&input)?, COSTLY, function)?)
             }
             _ => {
@@ -505,6 +488,10 @@ impl Tensor {
                 let single = |x: f32| function(f64::from(x)) as f32;
                 new(convert(values_of(&input)?, COSTLY, single)?)
             }
+        };
+        self.like(match dtype.wide() == dtype {
+            true => result,
+            false => result.cast(dtype)?,
         })
     }
 
@@ -514,14 +501,15 @@ impl Tensor {
         self.validate()?;
         other.validate()?;
         autograd::reject("a special function", &[self, other])?;
-        let mut dtype = crate::result_type(self, other);
+        let mut dtype = crate::result_type(self, other)?;
         let whole = matches!(function, Gcd | Lcm | ShiftLeft | ShiftRight);
         let only_floats = matches!(
             function,
             Hypot | Nextafter | Logaddexp | Logaddexp2 | Igamma | Igammac
         );
-        let is_float = matches!(dtype, DType::Float32 | DType::Float64);
-        if whole && dtype != DType::Int64 || only_floats && !is_float {
+        let is_float = dtype.is_float();
+        let is_whole = crate::category(dtype) == 1 && !dtype.is_barebones();
+        if whole && !is_whole || only_floats && !is_float {
             let name = format!("{function:?}").to_lowercase();
             return Err(TensorError(format!(
                 "\"{name}_cpu\" not implemented for '{}'",
@@ -529,7 +517,7 @@ impl Tensor {
             )));
         }
         if !whole && !is_float {
-            dtype = DType::Float32;
+            dtype = crate::default_dtype();
         }
         fn run<T: Element>(
             left: &Storage,
@@ -543,9 +531,10 @@ impl Tensor {
                 Some(layout) => broadcast_map(left, right, layout, function)?,
             }))
         }
+        let bits = 8 * dtype.size() as i64;
         self.elementwise(other, dtype, |left, right, layout| {
             let layout = layout.as_ref();
-            let floats = |function: fn(f64, f64) -> f64| match dtype {
+            let floats = |function: fn(f64, f64) -> f64| match dtype.wide() {
                 DType::Float64 => run(left, right, layout, function),
                 _ => run(left, right, layout, |x: f32, y: f32| {
                     function(x.into(), y.into()) as f32
@@ -581,19 +570,36 @@ impl Tensor {
                             })
                         };
                     }
+                    // The numbers are halves in f32, so the steps are those of their bits.
+                    macro_rules! next_half {
+                        ($type:ty) => {
+                            run(left, right, layout, |x: f32, y: f32| {
+                                let bits = <$type>::from_f32(x).to_bits();
+                                let next = match x.partial_cmp(&y) {
+                                    None => return x + y,
+                                    Some(Ordering::Equal) => return y,
+                                    Some(Ordering::Less) => next_up(bits),
+                                    Some(Ordering::Greater) => next_up(bits ^ 0x8000) ^ 0x8000,
+                                };
+                                <$type>::from_bits(next).to_f32()
+                            })
+                        };
+                    }
                     match dtype {
                         DType::Float64 => next!(f64),
+                        DType::Float16 => next_half!(F16),
+                        DType::BFloat16 => next_half!(Bf16),
                         _ => next!(f32),
                     }
                 }
                 Gcd => run(left, right, layout, gcd),
                 Lcm => run(left, right, layout, lcm),
                 ShiftLeft => run(left, right, layout, |x: i64, by: i64| match by {
-                    0..64 => x << by,
+                    _ if (0..bits).contains(&by) => x << by,
                     _ => 0,
                 }),
                 ShiftRight => run(left, right, layout, |x: i64, by: i64| match by {
-                    0..64 => x >> by,
+                    _ if (0..bits).contains(&by) => x >> by,
                     _ => x >> 63,
                 }),
             }
@@ -626,6 +632,12 @@ impl Tensor {
         if join != Accumulation::Sum {
             autograd::reject("this kind of accumulation", &[self, values])?;
         }
+        let dtype = self.dtype();
+        if dtype.wide() != dtype {
+            let wide = self.to(dtype.wide())?;
+            let result = wide.accumulate(positions, &values.to(dtype.wide())?, join)?;
+            return result.to(dtype);
+        }
         let size = self.numel();
         let offsets = positions.dense()?;
         let offsets = values_of::<i64>(&offsets)?;
@@ -655,9 +667,17 @@ impl Tensor {
             }
             Ok(new(output))
         }
-        let result = for_dtype!(self.dtype(), T => {
-            run::<T>(values_of(&output)?, offsets, values_of(&source)?, join)?
-        });
+        macro_rules! result {
+            ($type:ty) => {
+                run::<$type>(values_of(&output)?, offsets, values_of(&source)?, join)?
+            };
+        }
+        let result = match dtype {
+            DType::Bool => result!(bool),
+            DType::Float32 => result!(f32),
+            DType::Float64 => result!(f64),
+            _ => result!(i64),
+        };
         self.like(result)?.recorded(&[self, values], |_| {
             let offsets = offsets.iter().map(|&offset| offset as usize).collect();
             Ok(autograd::Rule::accumulate(offsets))

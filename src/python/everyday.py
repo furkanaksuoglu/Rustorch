@@ -30,8 +30,8 @@ def name_functions():
 
 def missing(module):
     def find(name):
-        if name in ("uint8", "int8", "int16", "int32", "float16", "bfloat16", "complex64", "half", "int", "short"):
-            raise AttributeError(f"Rustorch has no dtype {name}, only bool, int64, float32 and float64")
+        if name in ("complex32", "complex64", "complex128", "chalf", "cfloat", "cdouble"):
+            raise AttributeError(f"Rustorch has no complex numbers, and so no dtype {name}")
         raise AttributeError(f"{module} has no '{name}' yet. The README lists what works and what is missing")
 
     return find
@@ -52,9 +52,11 @@ def tensor_type(name, dtype):
     return Kind(name, (), {"__module__": "rustorch", "dtype": dtype})
 
 
-def only_float32(dtype):
-    if dtype != "float32":
-        raise NotImplementedError(f"the default dtype is always float32, not {dtype}. Give the dtype where you create a tensor")
+def set_default_dtype(d):
+    """The dtype of new floats that get no other one."""
+    if d not in _tensors.DTYPES or not _tensors.DTYPES[d].is_floating_point:
+        raise TypeError("only floating-point types are supported as the default type")
+    rt._set_default_dtype(d)
 
 
 def frobenius(input, ord=None, dim=None, keepdim=False):
@@ -65,13 +67,13 @@ def frobenius(input, ord=None, dim=None, keepdim=False):
 
 
 class Autocast(_tensors.GradMode):
-    """Only the switched off form, which changes nothing, because Rustorch has no float16."""
+    """Only the switched off form, which changes nothing."""
 
     def __init__(self, device_type="cuda", dtype=None, enabled=True, cache_enabled=None):
         if enabled and device_type != "cpu":
             warnings.warn(f"User provided device_type of '{device_type}', but CUDA is not available. Disabling", stacklevel=2)
         elif enabled:
-            raise NotImplementedError("autocast on the CPU needs bfloat16, which Rustorch does not have. Use enabled=False")
+            raise NotImplementedError("autocast on the CPU is not supported. Convert the model and its input with .bfloat16(), or use enabled=False")
 
     def __enter__(self):
         return self
@@ -115,9 +117,10 @@ class GradScaler:
 
 
 def install():
-    rt.float, rt.double, rt.long = (_tensors.DTYPES[name] for name in ("float32", "float64", "int64"))
-    for name, value in _tensors.DTYPES.items():
-        setattr(rt, name, value)
+    for name, value in {**{name: name for name in _tensors.DTYPES}, **_tensors.SHORT_NAMES}.items():
+        setattr(rt, name, _tensors.DTYPES[value])
+    rt.get_default_dtype = lambda: _tensors.DTYPES[rt._default_dtype()]
+    rt.set_default_dtype = set_default_dtype
     for name in ("zeros", "ones", "rand", "randn", "arange"):
         setattr(rt, name, _tensors.creator(getattr(rt, name)))
     rt.randint = _tensors.creator(_tensors.randint)
@@ -133,7 +136,6 @@ def install():
         if not hasattr(rt, name):
             setattr(rt, name, _tensors.function(name))
     rt.pi, rt.inf, rt.nan, rt.e = math.pi, math.inf, math.nan, math.e
-    rt.get_default_dtype = lambda: _tensors.DTYPES["float32"]
     _operations.install()
     for name, value in _operations.FUNCTIONS.items():
         setattr(rt, name, value)
@@ -186,7 +188,6 @@ def install():
         setattr(rt, name, _tensors.function(name))
     rt.compile = lambda model=None, **options: model if model is not None else lambda function: function
     rt.set_float32_matmul_precision = rt.use_deterministic_algorithms = rt.set_printoptions = lambda *args, **options: None
-    rt.set_default_dtype = only_float32
     rt.initial_seed, rt.set_num_interop_threads = _tensors.initial_seed, lambda threads: None
     native_where, native_cat, native_stack = rt.where, rt.cat, rt.stack
     rt.where = lambda condition, *values: native_where(condition, *values) if values else condition.nonzero(as_tuple=True)
@@ -194,7 +195,7 @@ def install():
     rt.stack = lambda tensors, dim=0, *, axis=None: native_stack(tensors, dim if axis is None else axis)
     for name in ("cat", "stack", "where"):
         getattr(rt, name).__name__ = name
-    for name, dtype in (("FloatTensor", "float32"), ("DoubleTensor", "float64"), ("LongTensor", "int64"), ("BoolTensor", "bool")):
+    for dtype, name in _operations.TYPES.items():
         setattr(rt, name, tensor_type(name, dtype))
     rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
     _functions.install()

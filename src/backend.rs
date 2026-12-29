@@ -1,6 +1,7 @@
 //! Backend-owned storage and kernel dispatch.
 
 use crate::TensorError;
+use crate::half::{Bf16, F16};
 use crate::products;
 use crate::threads::{
     Slots, collect, collect_rows, for_matrices, for_rows, get_num_threads, no_output, parts_of,
@@ -10,6 +11,7 @@ use std::alloc::{Layout, alloc_zeroed};
 use std::fmt;
 use std::iter::repeat_n;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// A device on which Rustorch can allocate and execute tensors.
@@ -33,21 +35,108 @@ impl std::fmt::Display for Device {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DType {
     Bool,
+    UInt8,
+    Int8,
+    Int16,
+    Int32,
     Int64,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float16,
+    BFloat16,
     Float32,
     Float64,
 }
 
 impl DType {
-    pub const ALL: [Self; 4] = [Self::Bool, Self::Int64, Self::Float32, Self::Float64];
+    pub const ALL: [Self; 13] = [
+        Self::Bool,
+        Self::UInt8,
+        Self::Int8,
+        Self::Int16,
+        Self::Int32,
+        Self::Int64,
+        Self::UInt16,
+        Self::UInt32,
+        Self::UInt64,
+        Self::Float16,
+        Self::BFloat16,
+        Self::Float32,
+        Self::Float64,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Bool => "bool",
+            Self::UInt8 => "uint8",
+            Self::Int8 => "int8",
+            Self::Int16 => "int16",
+            Self::Int32 => "int32",
             Self::Int64 => "int64",
+            Self::UInt16 => "uint16",
+            Self::UInt32 => "uint32",
+            Self::UInt64 => "uint64",
+            Self::Float16 => "float16",
+            Self::BFloat16 => "bfloat16",
             Self::Float32 => "float32",
             Self::Float64 => "float64",
         }
+    }
+
+    /// The C++ scalar type name PyTorch uses in kernel error messages.
+    pub(crate) fn torch_name(self) -> &'static str {
+        match self {
+            Self::Bool => "Bool",
+            Self::UInt8 => "Byte",
+            Self::Int8 => "Char",
+            Self::Int16 => "Short",
+            Self::Int32 => "Int",
+            Self::Int64 => "Long",
+            Self::UInt16 => "UInt16",
+            Self::UInt32 => "UInt32",
+            Self::UInt64 => "UInt64",
+            Self::Float16 => "Half",
+            Self::BFloat16 => "BFloat16",
+            Self::Float32 => "Float",
+            Self::Float64 => "Double",
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        use DType::*;
+        matches!(self, Float16 | BFloat16 | Float32 | Float64)
+    }
+
+    /// The number of bytes of an element.
+    pub fn size(self) -> usize {
+        match self {
+            Self::Bool | Self::UInt8 | Self::Int8 => 1,
+            Self::Int16 | Self::UInt16 | Self::Float16 | Self::BFloat16 => 2,
+            Self::Int32 | Self::UInt32 | Self::Float32 => 4,
+            Self::Int64 | Self::UInt64 | Self::Float64 => 8,
+        }
+    }
+
+    /// The dtype in which operations compute: the small ones have no kernels of their own. Whole
+    /// numbers wrap when the result goes back, and floats are rounded once, as in PyTorch.
+    pub(crate) fn wide(self) -> Self {
+        use DType::*;
+        match self {
+            Bool | Int64 | Float32 | Float64 => self,
+            Float16 | BFloat16 => Float32,
+            _ => Int64,
+        }
+    }
+
+    /// Whether this is a float of 16 bits.
+    pub(crate) fn is_half(self) -> bool {
+        matches!(self, Self::Float16 | Self::BFloat16)
+    }
+
+    /// PyTorch only stores, converts, sorts and compares these for equality.
+    pub(crate) fn is_barebones(self) -> bool {
+        matches!(self, Self::UInt16 | Self::UInt32 | Self::UInt64)
     }
 }
 
@@ -65,11 +154,31 @@ impl std::str::FromStr for DType {
             .into_iter()
             .find(|dtype| dtype.name() == name)
             .ok_or_else(|| {
+                let names = Self::ALL.map(Self::name).join(", ");
                 TensorError(format!(
-                    "Unsupported dtype '{name}'; expected one of bool, int64, float32, float64"
+                    "Unsupported dtype '{name}'; expected one of {names}"
                 ))
             })
     }
+}
+
+/// The dtype of floats that nobody has given one, an index into `DType::ALL`.
+static DEFAULT_DTYPE: AtomicUsize = AtomicUsize::new(DType::Float32 as usize);
+
+/// Like `torch.get_default_dtype`.
+pub fn default_dtype() -> DType {
+    DType::ALL[DEFAULT_DTYPE.load(Ordering::Relaxed)]
+}
+
+/// Like `torch.set_default_dtype`, for all threads.
+pub fn set_default_dtype(dtype: DType) -> Result<(), TensorError> {
+    if !dtype.is_float() {
+        return Err(TensorError(
+            "only floating-point types are supported as the default type".into(),
+        ));
+    }
+    DEFAULT_DTYPE.store(dtype as usize, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Host values of one dtype. Public only inside this private module, so the
@@ -77,25 +186,59 @@ impl std::str::FromStr for DType {
 #[derive(Clone, Debug)]
 pub enum CpuData {
     Bool(Vec<bool>),
+    UInt8(Vec<u8>),
+    Int8(Vec<i8>),
+    Int16(Vec<i16>),
+    Int32(Vec<i32>),
     Int64(Vec<i64>),
+    UInt16(Vec<u16>),
+    UInt32(Vec<u32>),
+    UInt64(Vec<u64>),
+    Float16(Vec<F16>),
+    BFloat16(Vec<Bf16>),
     Float32(Vec<f32>),
     Float64(Vec<f64>),
 }
 
-/// Apply the same expression to the vector of every `CpuData` variant.
-macro_rules! each {
-    ($data:expr, $values:ident => $body:expr) => {
-        match $data {
-            CpuData::Bool($values) => $body,
-            CpuData::Int64($values) => $body,
-            CpuData::Float32($values) => $body,
-            CpuData::Float64($values) => $body,
-        }
+/// Call the macro `$then` with the names of all dtypes after its own arguments.
+macro_rules! with_dtypes {
+    ($then:ident!($($arguments:tt)*)) => {
+        $then!(@ $($arguments)*; Bool UInt8 Int8 Int16 Int32 Int64 UInt16 UInt32 UInt64 Float16 BFloat16 Float32 Float64)
     };
 }
 
-/// A Rust scalar type that can be stored in a tensor: `bool`, `i64`, `f32` or `f64`.
-pub trait Element: Copy + Send + Sync + 'static {
+/// Apply the same expression to the vector of every `CpuData` variant.
+macro_rules! each {
+    (@ $data:expr, $values:ident => $body:expr; $($dtype:ident)*) => {
+        match $data {
+            $(CpuData::$dtype($values) => $body,)*
+        }
+    };
+    ($data:expr, $values:ident => $body:expr) => {
+        with_dtypes!(each!($data, $values => $body))
+    };
+}
+
+/// Run an expression with `$type` as the element type of a dtype.
+macro_rules! for_dtype {
+    ($dtype:expr, $type:ident => $body:expr) => {
+        for_dtype!(@ $dtype, $type => $body;
+            Bool bool, UInt8 u8, Int8 i8, Int16 i16, Int32 i32, Int64 i64, UInt16 u16, UInt32 u32,
+            UInt64 u64, Float16 $crate::half::F16, BFloat16 $crate::half::Bf16, Float32 f32, Float64 f64)
+    };
+    (@ $dtype:expr, $type:ident => $body:expr; $($variant:ident $element:ty),*) => {
+        match $dtype {
+            $($crate::DType::$variant => {
+                type $type = $element;
+                $body
+            })*
+        }
+    };
+}
+pub(crate) use for_dtype;
+
+/// A Rust scalar type that can be stored in a tensor.
+pub trait Element: Copy + Default + Send + Sync + 'static {
     const DTYPE: DType;
     #[doc(hidden)]
     fn wrap(data: Vec<Self>) -> CpuData;
@@ -103,10 +246,59 @@ pub trait Element: Copy + Send + Sync + 'static {
     fn view(data: &CpuData) -> Option<&[Self]>;
 }
 
+/// The bytes of an element in the order of this processor.
+pub(crate) trait Bytes<const N: usize>: Element {
+    fn to_bytes(self) -> [u8; N];
+    fn from_bytes(bytes: [u8; N]) -> Self;
+}
+
+macro_rules! bytes {
+    ($($type:ty, $size:literal);*) => {$(
+        impl Bytes<$size> for $type {
+            fn to_bytes(self) -> [u8; $size] {
+                self.to_ne_bytes()
+            }
+            fn from_bytes(bytes: [u8; $size]) -> Self {
+                Self::from_ne_bytes(bytes)
+            }
+        }
+    )*};
+}
+
+bytes!(u8, 1; i8, 1; i16, 2; u16, 2; i32, 4; u32, 4; f32, 4; i64, 8; u64, 8; f64, 8);
+
+macro_rules! bytes_of_bits {
+    ($($type:ty),*) => {$(
+        impl Bytes<2> for $type {
+            fn to_bytes(self) -> [u8; 2] {
+                self.to_bits().to_ne_bytes()
+            }
+            fn from_bytes(bytes: [u8; 2]) -> Self {
+                Self::from_bits(u16::from_ne_bytes(bytes))
+            }
+        }
+    )*};
+}
+
+bytes_of_bits!(F16, Bf16);
+
+impl Bytes<1> for bool {
+    fn to_bytes(self) -> [u8; 1] {
+        [self.into()]
+    }
+    fn from_bytes([byte]: [u8; 1]) -> Self {
+        byte != 0
+    }
+}
+
 /// PyTorch CPU conversion rules for each source element type.
 trait Cast: Copy {
     fn to_bool(self) -> bool;
+    /// Wraps for whole numbers, and is the nearest possible number for floats.
     fn to_i64(self) -> i64;
+    fn to_i32(self) -> i32;
+    fn to_u32(self) -> u32;
+    fn to_u64(self) -> u64;
     fn to_f32(self) -> f32;
     fn to_f64(self) -> f64;
 }
@@ -117,6 +309,15 @@ impl Cast for bool {
     }
     fn to_i64(self) -> i64 {
         i64::from(self)
+    }
+    fn to_i32(self) -> i32 {
+        i32::from(self)
+    }
+    fn to_u32(self) -> u32 {
+        u32::from(self)
+    }
+    fn to_u64(self) -> u64 {
+        u64::from(self)
     }
     fn to_f32(self) -> f32 {
         f32::from(u8::from(self))
@@ -143,7 +344,11 @@ macro_rules! element {
     )*};
 }
 
-element!(bool => Bool, i64 => Int64, f32 => Float32, f64 => Float64);
+element!(
+    bool => Bool, u8 => UInt8, i8 => Int8, i16 => Int16, i32 => Int32, i64 => Int64,
+    u16 => UInt16, u32 => UInt32, u64 => UInt64,
+    F16 => Float16, Bf16 => BFloat16, f32 => Float32, f64 => Float64
+);
 
 macro_rules! numeric_cast {
     ($($type:ty),*) => {$(
@@ -158,6 +363,15 @@ macro_rules! numeric_cast {
             fn to_i64(self) -> i64 {
                 self as i64
             }
+            fn to_i32(self) -> i32 {
+                self as i32
+            }
+            fn to_u32(self) -> u32 {
+                self as u32
+            }
+            fn to_u64(self) -> u64 {
+                self as u64
+            }
             // Round to nearest, ties to even; out-of-range float64 becomes infinite.
             fn to_f32(self) -> f32 {
                 self as f32
@@ -169,7 +383,37 @@ macro_rules! numeric_cast {
     )*};
 }
 
-numeric_cast!(i64, f32, f64);
+numeric_cast!(u8, i8, i16, i32, i64, u16, u32, u64, f32, f64);
+
+macro_rules! half_cast {
+    ($($type:ty),*) => {$(
+        impl Cast for $type {
+            fn to_bool(self) -> bool {
+                self.to_f32().to_bool()
+            }
+            fn to_i64(self) -> i64 {
+                self.to_f32() as i64
+            }
+            fn to_i32(self) -> i32 {
+                self.to_f32() as i32
+            }
+            fn to_u32(self) -> u32 {
+                self.to_f32() as u32
+            }
+            fn to_u64(self) -> u64 {
+                self.to_f32() as u64
+            }
+            fn to_f32(self) -> f32 {
+                self.to_f32()
+            }
+            fn to_f64(self) -> f64 {
+                self.to_f32().into()
+            }
+        }
+    )*};
+}
+
+half_cast!(F16, Bf16);
 
 /// How many elements are worth another thread: for operations as cheap as an addition, and for
 /// those like `exp` that take several times longer.
@@ -243,6 +487,18 @@ fn each_of<T: Element>(
 fn cast_values<S: Element + Cast>(input: &[S], dtype: DType) -> Result<CpuData, TensorError> {
     Ok(match dtype {
         DType::Bool => CpuData::Bool(convert(input, CHEAP, S::to_bool)?),
+        // Like PyTorch, floats go through int64, so that 300.0 and -1.0 wrap.
+        DType::UInt8 => CpuData::UInt8(convert(input, CHEAP, |x| x.to_i64() as u8)?),
+        DType::Int8 => CpuData::Int8(convert(input, CHEAP, |x| x.to_i64() as i8)?),
+        DType::Int16 => CpuData::Int16(convert(input, CHEAP, |x| x.to_i64() as i16)?),
+        DType::UInt16 => CpuData::UInt16(convert(input, CHEAP, |x| x.to_i64() as u16)?),
+        DType::Int32 => CpuData::Int32(convert(input, CHEAP, S::to_i32)?),
+        DType::UInt32 => CpuData::UInt32(convert(input, CHEAP, S::to_u32)?),
+        DType::UInt64 => CpuData::UInt64(convert(input, CHEAP, S::to_u64)?),
+        DType::Float16 => CpuData::Float16(convert(input, CHEAP, |x| F16::from_f32(x.to_f32()))?),
+        DType::BFloat16 => {
+            CpuData::BFloat16(convert(input, CHEAP, |x| Bf16::from_f32(x.to_f32()))?)
+        }
         DType::Int64 => CpuData::Int64(convert(input, CHEAP, S::to_i64)?),
         DType::Float32 => CpuData::Float32(convert(input, CHEAP, S::to_f32)?),
         DType::Float64 => CpuData::Float64(convert(input, CHEAP, S::to_f64)?),
@@ -261,21 +517,14 @@ fn preview<T>(data: &[T], format: fn(&T) -> String) -> String {
 
 impl CpuData {
     fn dtype(&self) -> DType {
-        match self {
-            Self::Bool(_) => DType::Bool,
-            Self::Int64(_) => DType::Int64,
-            Self::Float32(_) => DType::Float32,
-            Self::Float64(_) => DType::Float64,
+        fn dtype_of<T: Element>(_: &[T]) -> DType {
+            T::DTYPE
         }
+        each!(self, values => dtype_of(values))
     }
 
     fn zeros(dtype: DType, len: usize) -> Result<Self, TensorError> {
-        Ok(match dtype {
-            DType::Bool => Self::Bool(reserve_zeroed(len)?),
-            DType::Int64 => Self::Int64(reserve_zeroed(len)?),
-            DType::Float32 => Self::Float32(reserve_zeroed(len)?),
-            DType::Float64 => Self::Float64(reserve_zeroed(len)?),
-        })
+        for_dtype!(dtype, T => Ok(T::wrap(reserve_zeroed(len)?)))
     }
 }
 
@@ -2326,16 +2575,38 @@ fn shares<T: Arith>(mixes: &[Mix]) -> Result<Vec<(usize, usize, T, T)>, TensorEr
     Ok(shares)
 }
 
-/// Map a storage to a new storage of the same dtype with a generic kernel.
+/// Map a storage to a new storage of the same dtype with a generic kernel that only moves values.
 macro_rules! keep_dtype {
-    ($storage:expr, $values:ident => $body:expr) => {
+    (@ $storage:expr, $values:ident => $body:expr; $($dtype:ident)*) => {
         match $storage {
+            $(Storage::Cpu(CpuData::$dtype($values)) => Storage::Cpu(CpuData::$dtype($body)),)*
+        }
+    };
+    ($storage:expr, $values:ident => $body:expr) => {
+        with_dtypes!(keep_dtype!($storage, $values => $body))
+    };
+}
+
+/// `keep_dtype` for kernels that calculate, in `DType::wide`.
+macro_rules! calculate {
+    ($storage:expr, $values:ident => $body:expr) => {{
+        let (storage, wide) = ($storage, $storage.widened()?);
+        let result = match wide.as_ref().unwrap_or(storage) {
             Storage::Cpu(CpuData::Bool($values)) => Storage::Cpu(CpuData::Bool($body)),
             Storage::Cpu(CpuData::Int64($values)) => Storage::Cpu(CpuData::Int64($body)),
             Storage::Cpu(CpuData::Float32($values)) => Storage::Cpu(CpuData::Float32($body)),
             Storage::Cpu(CpuData::Float64($values)) => Storage::Cpu(CpuData::Float64($body)),
+            _ => return Err(not_wide()),
+        };
+        match wide {
+            Some(_) => result.cast(storage.dtype())?,
+            None => result,
         }
-    };
+    }};
+}
+
+fn not_wide() -> TensorError {
+    TensorError("internal error: this kernel needs a wide dtype".into())
 }
 
 pub(super) struct BroadcastLayout<'a> {
@@ -2367,7 +2638,7 @@ pub(super) fn reserve_zeroed<T: Element>(len: usize) -> Result<Vec<T>, TensorErr
         return Err(TensorError("Cannot allocate zeroed tensor storage".into()));
     }
     // SAFETY: the exact allocation layout matches len T elements. Element is
-    // implemented only for bool, i64, f32 and f64, whose all-zero bits are the
+    // implemented only for bool, integers and floats, whose all-zero bits are the
     // valid values false, 0 and +0.0. Vec takes exclusive ownership using the
     // global allocator. No uninitialized element is exposed and no pointer is reused.
     Ok(unsafe { Vec::from_raw_parts(pointer, len, len) })
@@ -2728,6 +2999,7 @@ fn compare_values<T: Arith>(
 /// Run a generic kernel on two storages that share a dtype, keeping that dtype.
 macro_rules! same_dtype {
     ($left:expr, $right:expr, ($l:ident, $r:ident) => $body:expr) => {
+        // The operands are in `DType::wide`.
         match ($left, $right) {
             (Storage::Cpu(CpuData::Bool($l)), Storage::Cpu(CpuData::Bool($r))) => {
                 Ok(Storage::Cpu(CpuData::Bool($body)))
@@ -2743,6 +3015,19 @@ macro_rules! same_dtype {
             }
             _ => Err(TensorError("Binary operands must share a dtype".into())),
         }
+    };
+}
+
+/// Run a generic kernel that only moves values on the vectors of two `CpuData` of one dtype.
+macro_rules! same_values {
+    (@ $pair:expr, ($l:ident, $r:ident) => $body:expr, $error:expr; $($dtype:ident)*) => {
+        match $pair {
+            $((CpuData::$dtype($l), CpuData::$dtype($r)) => $body,)*
+            _ => return Err(TensorError($error.into())),
+        }
+    };
+    ($pair:expr, ($l:ident, $r:ident) => $body:expr, $error:expr) => {
+        with_dtypes!(same_values!($pair, ($l, $r) => $body, $error))
     };
 }
 
@@ -2793,12 +3078,22 @@ impl Storage {
         outer: usize,
         len: usize,
     ) -> Result<Self, TensorError> {
-        Ok(Self::Cpu(match dtype {
-            DType::Bool => CpuData::Bool(concat_values(parts, outer, len)?),
-            DType::Int64 => CpuData::Int64(concat_values(parts, outer, len)?),
-            DType::Float32 => CpuData::Float32(concat_values(parts, outer, len)?),
-            DType::Float64 => CpuData::Float64(concat_values(parts, outer, len)?),
-        }))
+        let data = for_dtype!(dtype, T => T::wrap(concat_values(parts, outer, len)?));
+        Ok(Self::Cpu(data))
+    }
+
+    /// The same values in `DType::wide`, or None if this is already their dtype.
+    pub fn widened(&self) -> Result<Option<Self>, TensorError> {
+        let dtype = self.dtype();
+        if dtype.is_barebones() {
+            return Err(TensorError(format!(
+                "this operation is not implemented for '{}'",
+                dtype.torch_name()
+            )));
+        }
+        (dtype.wide() != dtype)
+            .then(|| self.cast(dtype.wide()))
+            .transpose()
     }
 
     pub fn from_host<T: Element>(data: Vec<T>, device: Device) -> Self {
@@ -2849,8 +3144,7 @@ impl Storage {
             Self::Cpu(CpuData::Float32(values)) if values.len() <= 8 => format!("{values:?}"),
             Self::Cpu(CpuData::Float32(values)) => preview(values, |value| format!("{value:.4}")),
             Self::Cpu(CpuData::Float64(values)) => preview(values, |value| format!("{value:?}")),
-            Self::Cpu(CpuData::Int64(values)) => preview(values, |value| format!("{value}")),
-            Self::Cpu(CpuData::Bool(values)) => preview(values, |value| format!("{value}")),
+            Self::Cpu(data) => each!(data, values => preview(values, |value| format!("{value:?}"))),
         }
     }
 
@@ -2864,11 +3158,16 @@ impl Storage {
     }
 
     pub fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
-        Ok(keep_dtype!(self, input => unary_values(input, operation)?))
+        // Rounding changes no whole number, and is all that PyTorch has for the unsigned ones.
+        let rounds = matches!(operation, UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round);
+        if rounds && !self.dtype().is_float() && self.dtype() != DType::Bool {
+            return self.slice(0, self.len());
+        }
+        Ok(calculate!(self, input => unary_values(input, operation)?))
     }
 
     pub fn reduce(&self, operation: ReduceOp) -> Result<Self, TensorError> {
-        Ok(keep_dtype!(self, input => vec![operation.apply(input)?]))
+        Ok(calculate!(self, input => vec![operation.apply(input)?]))
     }
 
     /// A new storage holding the `len` elements from `start`.
@@ -2942,13 +3241,7 @@ impl Storage {
                 )
             };
         }
-        match (output, values) {
-            (CpuData::Bool(o), CpuData::Bool(v)) => write!(o, v),
-            (CpuData::Int64(o), CpuData::Int64(v)) => write!(o, v),
-            (CpuData::Float32(o), CpuData::Float32(v)) => write!(o, v),
-            (CpuData::Float64(o), CpuData::Float64(v)) => write!(o, v),
-            _ => return Err(TensorError("Assigned values must share a dtype".into())),
-        }
+        same_values!((output, values), (o, v) => write!(o, v), "Assigned values must share a dtype");
         Ok(())
     }
 
@@ -3025,6 +3318,9 @@ impl Storage {
             );
             Ok(output)
         }
+        if let Some(wide) = self.widened()? {
+            return wide.cumsum(len, inner, reverse)?.cast(self.dtype());
+        }
         let (Self::Cpu(input), sizes) = (self, (len, inner));
         Ok(Self::Cpu(match input {
             CpuData::Float32(input) => {
@@ -3041,7 +3337,7 @@ impl Storage {
             CpuData::Int64(input) => {
                 CpuData::Int64(compute(input, sizes, reverse, i64::wrapping_add, |x| x)?)
             }
-            CpuData::Bool(_) => return Err(TensorError("cumsum needs numbers".into())),
+            _ => return Err(TensorError("cumsum needs numbers".into())),
         }))
     }
 
@@ -3058,13 +3354,10 @@ impl Storage {
             }
         }
         let (Self::Cpu(output), Self::Cpu(values)) = (self, values);
-        match (output, values) {
-            (CpuData::Bool(o), CpuData::Bool(v)) => write(o, offsets, v, value_offsets),
-            (CpuData::Int64(o), CpuData::Int64(v)) => write(o, offsets, v, value_offsets),
-            (CpuData::Float32(o), CpuData::Float32(v)) => write(o, offsets, v, value_offsets),
-            (CpuData::Float64(o), CpuData::Float64(v)) => write(o, offsets, v, value_offsets),
-            _ => return Err(TensorError("Assigned values must share a dtype".into())),
-        }
+        same_values!(
+            (output, values), (o, v) => write(o, offsets, v, value_offsets),
+            "Assigned values must share a dtype"
+        );
         Ok(())
     }
 
@@ -3110,6 +3403,11 @@ impl Storage {
                     }
                 });
             });
+        }
+        if let (Some(mut wide), Some(others)) = (self.widened()?, other.widened()?) {
+            wide.add_in_place((&others, start), shape, strides)?;
+            *self = wide.cast(self.dtype())?;
+            return Ok(());
         }
         let (_, own) = crate::layout(shape)?;
         let strides = [&own[..], strides];
@@ -3268,7 +3566,7 @@ impl Storage {
         let len = windows.batch * windows.output[0] * columns;
         let mut which = reserve(len)?;
         which.resize(len, u32::MAX);
-        let output = keep_dtype!(self, input => compute(input, windows, &mut which)?);
+        let output = calculate!(self, input => compute(input, windows, &mut which)?);
         let mut offsets = reserve(len)?;
         for (row, which) in which.chunks_exact(columns).enumerate() {
             let (image, top) = (row / windows.output[0], row % windows.output[0] * down);
@@ -3285,7 +3583,7 @@ impl Storage {
     /// The reverse of `take_windows`: images in which every pixel is the sum of its copies.
     pub fn add_windows(&self, windows: &Windows) -> Result<Self, TensorError> {
         let len = windows.batch * windows.image.iter().product::<usize>();
-        Ok(keep_dtype!(self, patches => {
+        Ok(calculate!(self, patches => {
             let mut images = reserve_zeroed(len)?;
             let (image, patch) = (len / windows.batch.max(1), patches.len() / windows.batch.max(1));
             for_rows((&mut images, image), no_output(), CHEAP, |first, images, _| {
@@ -3347,7 +3645,7 @@ impl Storage {
             );
             Ok(output)
         }
-        Ok(keep_dtype!(self, input => compute(input, resizing)?))
+        Ok(calculate!(self, input => compute(input, resizing)?))
     }
 
     /// The gradient of `resize`: each pixel gets its shares of the gradients of the results.
@@ -3400,7 +3698,7 @@ impl Storage {
             );
             Ok(output)
         }
-        Ok(keep_dtype!(self, input => compute(input, resizing)?))
+        Ok(calculate!(self, input => compute(input, resizing)?))
     }
 
     /// Add each of `values` to the element at its offset, which may repeat.
@@ -3409,6 +3707,11 @@ impl Storage {
             for (&offset, &value) in offsets.iter().zip(values) {
                 output[offset] = output[offset].add(value);
             }
+        }
+        if let (Some(mut wide), Some(values)) = (self.widened()?, values.widened()?) {
+            wide.scatter_add(offsets, &values)?;
+            *self = wide.cast(self.dtype())?;
+            return Ok(());
         }
         let (Self::Cpu(output), Self::Cpu(values)) = (self, values);
         match (output, values) {
@@ -3451,6 +3754,9 @@ impl Storage {
                 }
             }
             Ok(output)
+        }
+        if let Some(wide) = self.widened()? {
+            return wide.products_of_others(len, inner)?.cast(self.dtype());
         }
         let Self::Cpu(input) = self;
         Ok(Self::Cpu(match input {
@@ -3623,6 +3929,9 @@ impl Storage {
             );
             Ok(output)
         }
+        if let Some(wide) = self.widened()? {
+            return wide.softmax(len, inner, log)?.cast(self.dtype());
+        }
         let Self::Cpu(input) = self;
         Ok(Self::Cpu(match input {
             CpuData::Float32(input) => CpuData::Float32(compute(input, len, inner, log)?),
@@ -3659,6 +3968,9 @@ impl Storage {
                 })
             })
         }
+        if let (Some(left), Some(right)) = (self.widened()?, other.widened()?) {
+            return left.sum_products(&right, run, count)?.cast(self.dtype());
+        }
         same_dtype!(self, other, (left, right) => compute(left, right, run, count)?)
     }
 
@@ -3674,6 +3986,9 @@ impl Storage {
                     if x > T::ZERO { g } else { g.mul(slope) }
                 },
             )
+        }
+        if let (Some(wide), Some(input)) = (self.widened()?, input.widened()?) {
+            return wide.leaky_relu_gradient(&input, slope)?.cast(self.dtype());
         }
         same_dtype!(self, input, (g, x) => compute(g, x, rounded(slope))?)
     }
@@ -3734,6 +4049,9 @@ impl Storage {
                     "internal error: this operation saves no value".into(),
                 )),
             }
+        }
+        if let (Some(wide), Some(saved)) = (self.widened()?, saved.widened()?) {
+            return wide.unary_gradient(&saved, operation)?.cast(self.dtype());
         }
         let (Self::Cpu(gradient), Self::Cpu(saved)) = (self, saved);
         Ok(Self::Cpu(match (gradient, saved) {
@@ -3855,6 +4173,11 @@ impl Storage {
             })?;
             Ok((output, Some(slopes)))
         }
+        if let Some(wide) = self.widened()? {
+            let (output, slopes) = wide.activation(activation, with_slope)?;
+            let slopes = slopes.map(|slopes| slopes.cast(self.dtype()));
+            return Ok((output.cast(self.dtype())?, slopes.transpose()?));
+        }
         let Self::Cpu(input) = self;
         let (output, slopes) = match input {
             CpuData::Float32(input) => {
@@ -3932,6 +4255,13 @@ impl Storage {
         {
             return Err(TensorError("internal error: lengths differ".into()));
         }
+        if let (Some(mut wide), Some(first), Some(second)) =
+            (self.widened()?, first.widened()?, second.widened()?)
+        {
+            wide.change(&first, &second, change)?;
+            *self = wide.cast(self.dtype())?;
+            return Ok(());
+        }
         let (Self::Cpu(values), Self::Cpu(first), Self::Cpu(second)) = (self, first, second);
         match (values, first, second) {
             (CpuData::Float32(x), CpuData::Float32(a), CpuData::Float32(b)) => {
@@ -3974,6 +4304,9 @@ impl Storage {
                     }
                 }
             })
+        }
+        if let (Some(wide), Some(result)) = (self.widened()?, result.widened()?) {
+            return wide.softmax_gradient(&result, len, log)?.cast(self.dtype());
         }
         same_dtype!(self, result, (gradient, result) => compute(gradient, result, len, log)?)
     }
@@ -4023,7 +4356,7 @@ impl Storage {
                 _ => pairwise_sum(values),
             }
         }
-        Ok(keep_dtype!(self, input => compute(input, regions)?))
+        Ok(calculate!(self, input => compute(input, regions)?))
     }
 
     /// The gradient of the input of `average_regions` from the gradient of its result, `self`.
@@ -4055,7 +4388,7 @@ impl Storage {
             );
             Ok(output)
         }
-        Ok(keep_dtype!(self, gradient => compute(gradient, regions)?))
+        Ok(calculate!(self, gradient => compute(gradient, regions)?))
     }
 
     /// Scale each row of `len` elements to mean 0 and variance 1, adding `eps` to the variance.
@@ -4113,6 +4446,20 @@ impl Storage {
             })?;
             let column = |index: usize| all.iter().skip(index).step_by(3).copied().collect();
             Ok((output, [0, 1, 2].map(column)))
+        }
+        if let Some(wide) = self.widened()? {
+            let affine = match affine {
+                Some(([weight, bias], run)) => {
+                    let dtype = wide.dtype();
+                    Some(([weight.cast(dtype)?, bias.cast(dtype)?], run))
+                }
+                None => None,
+            };
+            let affine = affine.as_ref().map(|(parts, run)| (parts.each_ref(), *run));
+            let (output, [scales, means, variances]) = wide.normalize_rows(len, eps, affine)?;
+            let narrow = |storage: Self| storage.cast(self.dtype());
+            let all = [narrow(scales)?, narrow(means)?, narrow(variances)?];
+            return Ok((narrow(output)?, all));
         }
         let Self::Cpu(input) = self;
         macro_rules! affine {
@@ -4177,6 +4524,12 @@ impl Storage {
                 }
             })
         }
+        if let (Some(wide), Some(output), Some(scales)) =
+            (self.widened()?, output.widened()?, scales.widened()?)
+        {
+            let result = wide.normalize_rows_gradient(&output, &scales, len)?;
+            return result.cast(self.dtype());
+        }
         let (Self::Cpu(gradient), Self::Cpu(output), Self::Cpu(scales)) = (self, output, scales);
         Ok(Self::Cpu(match (gradient, output, scales) {
             _ if len == 0 || self.len() == 0 => gradient.clone(),
@@ -4221,7 +4574,7 @@ impl Storage {
 
     /// The reverse of `take_rows`: add the rows of `self` to `len` zeros.
     pub fn add_rows(&self, rows: &[usize], width: usize, len: usize) -> Result<Self, TensorError> {
-        Ok(keep_dtype!(self, values => {
+        Ok(calculate!(self, values => {
             let mut output = reserve_zeroed(len)?;
             for (index, &row) in rows.iter().enumerate() {
                 let sums = output[row * width..(row + 1) * width].iter_mut();
@@ -4261,10 +4614,12 @@ impl Storage {
                 })
             })
         }
+        if let Some(wide) = self.widened()? {
+            return wide.arg_extremum(len, inner, largest);
+        }
         let sizes = (len, inner);
         let Self::Cpu(input) = self;
         match (input, largest) {
-            (CpuData::Bool(_), _) => Err(TensorError("argmax does not support bool".into())),
             (CpuData::Int64(input), true) => compute(input, sizes, |a, b| a > b),
             (CpuData::Int64(input), false) => compute(input, sizes, |a, b| a < b),
             (CpuData::Float32(input), true) => {
@@ -4279,6 +4634,7 @@ impl Storage {
             (CpuData::Float64(input), false) => {
                 compute(input, sizes, |a, b| a < b || (a.is_nan() && !b.is_nan()))
             }
+            _ => Err(TensorError("argmax does not support bool".into())),
         }
     }
 
@@ -4289,7 +4645,7 @@ impl Storage {
         bases: &[usize],
         offsets: &[usize],
     ) -> Result<Self, TensorError> {
-        Ok(keep_dtype!(self, input => gather_reduce(input, operation, bases, offsets)?))
+        Ok(calculate!(self, input => gather_reduce(input, operation, bases, offsets)?))
     }
 
     /// Multiply row-major `m x k` and `k x n` matrices of the same dtype, one pair for each of
@@ -4301,6 +4657,10 @@ impl Storage {
         starts: &[(usize, usize)],
         flipped: [bool; 2],
     ) -> Result<Self, TensorError> {
+        if let (Some(left), Some(right)) = (self.widened()?, other.widened()?) {
+            let product = left.matmul(&right, sizes, starts, flipped)?;
+            return product.cast(self.dtype());
+        }
         let (m, k, n) = sizes;
         // Sums over whole rows of both matrices. Accelerate is only slow for a single one.
         let is_float = matches!(self.dtype(), DType::Float32 | DType::Float64);
@@ -4418,8 +4778,9 @@ impl Storage {
         columns: usize,
         keep: impl Fn(usize) -> Range<usize> + Sync,
     ) -> Result<Self, TensorError> {
-        fn copy<T: Arith>(
+        fn copy<T: Element>(
             input: &[T],
+            zero: T,
             columns: usize,
             keep: impl Fn(usize) -> Range<usize> + Sync,
         ) -> Result<Vec<T>, TensorError> {
@@ -4428,13 +4789,13 @@ impl Storage {
                 let rows = input[first * columns..].chunks_exact(columns);
                 for (row, input) in (first..).zip(rows).take(output.len() / columns) {
                     let Range { start, end } = keep(row);
-                    output.extend(repeat_n(T::ZERO, start));
+                    output.extend(repeat_n(zero, start));
                     output.extend(input[start..end].iter().copied());
-                    output.extend(repeat_n(T::ZERO, columns - end));
+                    output.extend(repeat_n(zero, columns - end));
                 }
             })
         }
-        Ok(keep_dtype!(self, input => copy(input, columns, keep)?))
+        Ok(keep_dtype!(self, input => copy(input, Default::default(), columns, keep)?))
     }
 
     /// `clamp` between two numbers, storages of one element with the dtype of `self`.
@@ -4446,7 +4807,12 @@ impl Storage {
             };
             convert(input, CHEAP, move |x| at_most(at_least(x, min), max))
         }
-        Ok(keep_dtype!(self, input => each(input, [min, max])?))
+        if let (Some(wide), Some(min), Some(max)) =
+            (self.widened()?, min.widened()?, max.widened()?)
+        {
+            return wide.clamp(&min, &max)?.cast(self.dtype());
+        }
+        Ok(calculate!(self, input => each(input, [min, max])?))
     }
 
     pub fn binary_contiguous(
@@ -4469,7 +4835,13 @@ impl Storage {
         let condition = condition
             .cpu_values::<bool>()
             .ok_or_else(|| TensorError("where condition must be bool".into()))?;
-        same_dtype!(self, other, (input, other) => where_values(condition, input, other, shape, &strides)?)
+        let (Self::Cpu(input), Self::Cpu(other)) = (self, other);
+        Ok(Self::Cpu(same_values!(
+            (input, other), (input, other) => {
+                Element::wrap(where_values(condition, input, other, shape, &strides)?)
+            },
+            "Binary operands must share a dtype"
+        )))
     }
 
     /// Compare two same-dtype storages elementwise into bool storage.

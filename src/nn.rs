@@ -17,20 +17,20 @@ pub fn linear(
     }
 }
 
-/// The rows of `weight` at the int64 positions in `input`, always as a copy. The result has the
+/// The rows of `weight` at the int64 or int32 positions in `input`, always as a copy. The result has the
 /// shape of `input` followed by the length of a row.
 pub fn embedding(input: &Tensor, weight: &Tensor) -> Result<Tensor, TensorError> {
     let &[rows, _] = &weight.shape[..] else {
         return Err(TensorError("'weight' must be 2-D".into()));
     };
-    if input.dtype() != DType::Int64 {
+    if !matches!(input.dtype(), DType::Int32 | DType::Int64) {
         return Err(TensorError(format!(
-            "embedding needs int64 positions, but got {}",
+            "embedding needs int64 or int32 positions, but got {}",
             input.dtype()
         )));
     }
     // Indexing itself would count negative positions from the end.
-    let positions = input.dense()?;
+    let positions = input.storage_as(DType::Int64)?;
     let positions = positions
         .cpu_values::<i64>()
         .ok_or_else(|| TensorError("internal error: cannot read the positions".into()))?;
@@ -83,6 +83,19 @@ pub fn layer_norm(
     eps: f64,
 ) -> Result<Tensor, TensorError> {
     input.require_float("LayerNormKernelImpl")?;
+    let dtype = input.dtype();
+    if dtype.is_half() {
+        let (weight, bias) = (to_single(weight, dtype)?, to_single(bias, dtype)?);
+        let input = input.to(DType::Float32)?;
+        let output = layer_norm(
+            &input,
+            normalized_shape,
+            weight.as_ref(),
+            bias.as_ref(),
+            eps,
+        )?;
+        return output.to(dtype);
+    }
     if normalized_shape.is_empty() {
         return Err(TensorError(
             "Expected normalized_shape to be at least 1-dimensional, but got []".into(),
@@ -128,6 +141,15 @@ pub fn layer_norm(
     Ok(output)
 }
 
+/// A weight for an input of the dtype `half`, which may be a float32 too, in float32.
+fn to_single(tensor: Option<&Tensor>, half: DType) -> Result<Option<Tensor>, TensorError> {
+    let convert = |tensor: &Tensor| match tensor.dtype() == half {
+        true => tensor.to(DType::Float32),
+        false => Ok(tensor.alias()), // Another dtype is an error later.
+    };
+    tensor.map(convert).transpose()
+}
+
 /// Scale each of `groups` groups of channels of each image to mean 0 and variance 1, then multiply
 /// each channel by its `weight` and add its `bias`. The input has the shape (batch, channels, ...).
 pub fn group_norm(
@@ -138,6 +160,12 @@ pub fn group_norm(
     eps: f64,
 ) -> Result<Tensor, TensorError> {
     input.require_float("GroupNormKernelImpl")?;
+    let dtype = input.dtype();
+    if dtype.is_half() {
+        let (weight, bias) = (to_single(weight, dtype)?, to_single(bias, dtype)?);
+        let input = input.to(DType::Float32)?;
+        return group_norm(&input, groups, weight.as_ref(), bias.as_ref(), eps)?.to(dtype);
+    }
     let channels = input.shape.get(1).copied().unwrap_or(0);
     if input.ndim() < 2 || groups == 0 || channels % groups != 0 {
         return Err(TensorError(format!(
@@ -240,6 +268,28 @@ pub fn batch_norm(
     eps: f64,
 ) -> Result<Tensor, TensorError> {
     input.require_float("batch_norm")?;
+    let dtype = input.dtype();
+    if dtype.is_half() {
+        let (weight, bias) = (to_single(weight, dtype)?, to_single(bias, dtype)?);
+        let mean = to_single(running.as_ref().map(|running| running.mean), dtype)?;
+        let var = to_single(running.as_ref().map(|running| running.var), dtype)?;
+        let single = match (&mean, &var) {
+            (Some(mean), Some(var)) => Some(RunningStatistics { mean, var }),
+            _ => None,
+        };
+        let input = input.to(DType::Float32)?;
+        let (weight, bias) = (weight.as_ref(), bias.as_ref());
+        let output = batch_norm(&input, single, weight, bias, training, momentum, eps)?;
+        if let (Some(running), Some(mean), Some(var), true) = (running, mean, var, training) {
+            // These are copies if the statistics are not in float32.
+            for (running, new) in [(running.mean, mean), (running.var, var)] {
+                if running.dtype() == dtype {
+                    running.overwrite(new.to(dtype)?)?;
+                }
+            }
+        }
+        return output.to(dtype);
+    }
     let &[_, channels, ..] = &input.shape[..] else {
         return Err(TensorError(format!(
             "batch_norm expects an input of at least 2 dimensions, but got {:?}",

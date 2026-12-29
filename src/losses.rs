@@ -14,7 +14,7 @@ pub enum Reduction {
 impl Tensor {
     /// The squared differences from `target`, which broadcasts.
     pub fn mse_loss(&self, target: &Self, reduction: Reduction) -> Result<Self, TensorError> {
-        let is_float = |tensor: &Self| matches!(tensor.dtype(), DType::Float32 | DType::Float64);
+        let is_float = |tensor: &Self| tensor.dtype().is_float();
         if !is_float(self) && !is_float(target) {
             return Err(TensorError("mse_loss needs a float dtype".into()));
         }

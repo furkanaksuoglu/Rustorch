@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — All number types
+
+- Tensors can be `uint8`, `int8`, `int16`, `int32`, `uint16`, `uint32`, `uint64`, `float16` and `bfloat16`, with PyTorch's rules for mixed types, overflow and rounding. They need as little memory as in PyTorch. As there, `uint16`, `uint32` and `uint64` have only the basic operations.
+- **Changed:** `x.int()` and `IntTensor` give `int32`, as in PyTorch. Before, they gave `int64`.
+- `set_default_dtype` and `get_default_dtype`, `finfo` and `iinfo` for all types, the types of tensors such as `HalfTensor`, `model.half()` and `model.bfloat16()`. Layers, losses and optimizers work in half precision, with the same random numbers as PyTorch for the same seed.
+- NumPy arrays, `.pt` files and safetensors files of all these types can be read and written.
+- `interpolate` resizes `uint8` images, with the same rounding as PyTorch.
+- `int32` positions work wherever PyTorch takes them, and `uint8` tensors work as masks.
+- Fixed: the gradient of `grid_sample` for places exactly on the border of the image, `addcmul` and `addcdiv` with several types, and windows and `normal_` with fewer than 16 numbers in another type than `float32`. `index_select`, `take`, `take_along_dim`, `repeat_interleave` and `nll_loss` refuse positions of the wrong type.
+
 ## Unreleased — Many more functions, layers and optimizers
 
 - About 300 more functions of tensors, such as `scatter_reduce`, `cummax`, `searchsorted`, `histogram`, `tensordot`, `as_strided`, `lgamma`, `igamma` and `poisson`, most of them also as methods and in place, and `out=`.

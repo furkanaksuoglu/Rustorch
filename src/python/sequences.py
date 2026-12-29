@@ -204,7 +204,7 @@ class RNNBase(Module):
                 sizes.update({"bias_ih": (rows,), "bias_hh": (rows,)} if bias else {})
                 sizes.update({"weight_hr": (proj_size, hidden_size)} if proj_size else {})
                 for name, size in sizes.items():
-                    setattr(self, f"{name}_l{index}{ending}", nn.Parameter(rt.zeros(size, dtype=dtype or "float32")))
+                    setattr(self, f"{name}_l{index}{ending}", nn.Parameter(rt.zeros(size, dtype=dtype or rt.get_default_dtype())))
         self.reset_parameters()
 
     def directions(self):
@@ -308,7 +308,7 @@ class RNNCellBase(Module):
         rows = (num_chunks or self.gates) * hidden_size
         for name, size in (("weight_ih", (rows, input_size)), ("weight_hh", (rows, hidden_size)), ("bias_ih", (rows,)), ("bias_hh", (rows,))):
             kept = bias or name.startswith("weight")
-            self.register_parameter(name, nn.Parameter(rt.zeros(size, dtype=dtype or "float32")) if kept else None)
+            self.register_parameter(name, nn.Parameter(rt.zeros(size, dtype=dtype or rt.get_default_dtype())) if kept else None)
         self.reset_parameters()
 
     reset_parameters = RNNBase.reset_parameters
@@ -515,7 +515,7 @@ class MultiheadAttention(Module):
         self.embed_dim, self.num_heads, self.dropout, self.batch_first = embed_dim, num_heads, dropout, batch_first
         self.head_dim, self.kdim, self.vdim = embed_dim // num_heads, kdim or embed_dim, vdim or embed_dim
         self._qkv_same_embed_dim, self.add_zero_attn = self.kdim == self.vdim == embed_dim, add_zero_attn
-        dtype, same = dtype or "float32", self._qkv_same_embed_dim
+        dtype, same = dtype or rt.get_default_dtype(), self._qkv_same_embed_dim
         shapes = {
             "in_proj_weight": (3 * embed_dim, embed_dim) if same else None, "q_proj_weight": None if same else (embed_dim, embed_dim),
             "k_proj_weight": None if same else (embed_dim, self.kdim), "v_proj_weight": None if same else (embed_dim, self.vdim),
@@ -676,7 +676,7 @@ class Transformer(Module):
     @staticmethod
     def generate_square_subsequent_mask(sz, device=None, dtype=None):
         on_cpu(device)
-        return full((sz, sz), -math.inf, dtype=dtype or "float32").triu(1)
+        return full((sz, sz), -math.inf, dtype=dtype or rt.get_default_dtype()).triu(1)
 
 
 def install():

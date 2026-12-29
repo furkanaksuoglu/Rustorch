@@ -15,7 +15,11 @@ from rustorch._tensors import DTYPES, Size, Tensor, device, dtype
 nn = rt.nn
 
 
-STORAGES = {"FloatStorage": "float32", "DoubleStorage": "float64", "LongStorage": "int64", "BoolStorage": "bool"}
+STORAGES = {
+    "FloatStorage": "float32", "DoubleStorage": "float64", "LongStorage": "int64", "BoolStorage": "bool", "ByteStorage": "uint8", "CharStorage": "int8",
+    "ShortStorage": "int16", "IntStorage": "int32", "HalfStorage": "float16", "BFloat16Storage": "bfloat16",
+}
+UNTYPED = "bytes"  # PyTorch has no storage types for the other dtypes, and names the dtype of each tensor.
 
 
 class Global:
@@ -27,11 +31,15 @@ class Global:
 
 class Storage:
     def __init__(self, dtype, key, count):
-        self.id = ("storage", STORAGE_TYPES[dtype], key, "cpu", count)
+        if dtype not in STORAGE_TYPES:
+            count *= dtype.itemsize
+        self.id = ("storage", STORAGE_TYPES.get(dtype, UNTYPED_STORAGE), key, "cpu", count)
 
 
 STORAGE_TYPES = {name: Global("torch", storage) for storage, name in STORAGES.items()}
+UNTYPED_STORAGE = Global("torch.storage", "UntypedStorage")
 REBUILD_TENSOR = Global("torch._utils", "_rebuild_tensor_v2")
+REBUILD_UNTYPED = Global("torch._utils", "_rebuild_tensor_v3")
 REBUILD_PARAMETER = Global("torch._utils", "_rebuild_parameter")
 
 
@@ -57,7 +65,8 @@ class Writer(pickle._Pickler):
         is_parameter = isinstance(value, nn.Parameter)
         flag = value.requires_grad and not is_parameter
         arguments = (storage, 0, tuple(value.shape), tuple(strides), flag, OrderedDict())
-        self.save_reduce(REBUILD_TENSOR, arguments, obj=None if is_parameter else value)
+        untyped = value.dtype not in STORAGE_TYPES
+        self.save_reduce(REBUILD_UNTYPED if untyped else REBUILD_TENSOR, arguments + (value.dtype,) * untyped, obj=None if is_parameter else value)
 
     def save_parameter(self, value):
         self.save_reduce(REBUILD_PARAMETER, (value.detach(), value.requires_grad, OrderedDict()), obj=value)
@@ -255,8 +264,10 @@ class Reader(pickle._Unpickler):
 
     def persistent_load(self, saved):
         _, kind, key, _, count = saved
-        if not isinstance(key, str) or kind not in STORAGES.values():
+        if not isinstance(key, str) or kind not in (*STORAGES.values(), UNTYPED) or not isinstance(count, int) or count < 0:
             raise pickle.UnpicklingError("unexpected storage in a file")
+        if kind == UNTYPED:
+            return key, count
         if key not in self.storages:
             self.storages[key] = Tensor._from_bytes(self.read_storage(key), kind, 0, [count], None)
         return self.storages[key]
@@ -265,6 +276,7 @@ class Reader(pickle._Unpickler):
         allowed = {
             ("collections", "OrderedDict"): self.plain(OrderedDict), ("collections", "Counter"): self.plain(Counter, dict),
             ("torch._utils", "_rebuild_tensor_v2"): self.rebuild,
+            ("torch._utils", "_rebuild_tensor_v3"): self.rebuild_untyped,
             ("torch._utils", "_rebuild_parameter"): self.parameter,
             ("torch", "Size"): self.plain(size, (tuple, list)), ("torch", "device"): self.plain(device, str, int),
             ("_codecs", "encode"): self.plain(codecs.encode, str, "latin1"),
@@ -276,6 +288,8 @@ class Reader(pickle._Unpickler):
             }
         if module == "torch" and name in DTYPES:
             return DTYPES[name]
+        if (module, name) == ("torch.storage", "UntypedStorage"):
+            return UNTYPED
         if module == "torch" and name.endswith("Storage"):
             if name not in STORAGES:
                 raise TypeError(f"the file has a tensor of a dtype that Rustorch does not have: torch.{name}")
@@ -290,8 +304,22 @@ class Reader(pickle._Unpickler):
         self.count(TENSOR)
         return nn.Parameter(data, requires_grad)
 
+    def rebuild_untyped(self, storage, offset, shape, strides, requires_grad, hooks, dtype, metadata=None):
+        if not isinstance(storage, tuple) or list(map(type, storage)) != [str, int] or storage[1] < 0 or dtype not in DTYPES.values():
+            raise pickle.UnpicklingError("unexpected storage in a file")
+        key, size = storage
+        count, rest = divmod(size, DTYPES[dtype].itemsize)
+        if rest:
+            raise pickle.UnpicklingError("a storage in the file ends inside a number")
+        known = self.storages.get((key, dtype))
+        if known is None:
+            known = self.storages[key, dtype] = Tensor._from_bytes(self.read_storage(key), dtype, 0, [count], None)
+        return self.rebuild(known, offset, shape, strides, requires_grad, hooks)
+
     def rebuild(self, storage, offset, shape, strides, requires_grad, hooks, metadata=None):
         """A part of a storage. As in PyTorch, tensors that were saved with one storage share it again."""
+        if not isinstance(storage, Tensor) or not isinstance(offset, int) or not 0 <= offset < 2**63:
+            raise pickle.UnpicklingError("unexpected storage in a file")
         if len(shape) > MOST_DIMENSIONS or len(strides) > MOST_DIMENSIONS or not all(isinstance(number, int) and 0 <= number < 2**63 for number in (*shape, *strides)):
             raise pickle.UnpicklingError("unexpected shape or strides of a tensor in the file")
         self.count(TENSOR + ENTRY * len(shape))

@@ -499,11 +499,9 @@ def test_samplers():
 
 
 def test_what_is_missing_says_so():
-    for run in (lambda: rustorch.fft, lambda: rustorch.nn.Conv4d, lambda: rustorch.uint8, lambda: rustorch.nn.functional.conv4d):
+    for run in (lambda: rustorch.fft, lambda: rustorch.nn.Conv4d, lambda: rustorch.complex64, lambda: rustorch.nn.functional.conv4d):
         with pytest.raises(AttributeError, match="[Rr]ustorch"):
             run()
     assert not hasattr(rustorch, "fft")
-    with pytest.raises(NotImplementedError, match="float16"):
-        rustorch.ones(1).half()
-    with pytest.raises(TypeError, match="uint8"):
-        rustorch.from_numpy(numpy.zeros(2, dtype="uint8"))
+    with pytest.raises(TypeError, match="complex64"):
+        rustorch.from_numpy(numpy.zeros(2, dtype="complex64"))

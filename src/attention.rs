@@ -203,6 +203,11 @@ pub fn scaled_dot_product_attention(
     else {
         return Err(error());
     };
+    let (dtype, wide) = (query.dtype(), query.dtype().wide());
+    if dtype.is_half() && key.dtype() == dtype && value.dtype() == dtype {
+        let [query, key, value] = [query.to(wide)?, key.to(wide)?, value.to(wide)?];
+        return scaled_dot_product_attention(&query, &key, &value, causal, scale)?.to(dtype);
+    }
     let empty = [query, key, value].iter().any(|input| input.numel() == 0);
     if batch != key_batch
         || batch != value_batch

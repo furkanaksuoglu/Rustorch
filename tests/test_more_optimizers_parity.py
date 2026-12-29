@@ -215,3 +215,27 @@ def test_lbfgs_keeps_no_lists_of_another_one():
         results.append((count, first.detach().numpy()))
     assert results[0][0] == results[1][0]
     np.testing.assert_allclose(results[1][1], results[0][1], rtol=1e-9)
+
+
+@pytest.mark.parametrize("name", ["SGD", "Adam", "AdamW", "RMSprop"])
+def test_learning_rate_as_a_tensor(name):
+    results = []
+    for lib in LIBRARIES:
+        rate = lib.tensor(0.1, dtype=lib.float64)
+        problem = Problem(lib, lambda optim, weights, rate=rate: getattr(optim, name)(weights, lr=rate))
+        schedule = lib.optim.lr_scheduler.StepLR(problem.optimizer, 2, 0.5)
+        for step in range(6):
+            problem.steps(1)
+            schedule.step()
+            if step == 3:
+                rate.fill_(0.3)
+        other = Problem(lib, lambda optim, weights: getattr(optim, name)(weights))
+        other.optimizer.load_state_dict(problem.optimizer.state_dict())
+        rate.fill_(0.7)
+        assert problem.optimizer.param_groups[0]["lr"] is rate
+        results.append([other.optimizer.param_groups[0]["lr"].item(), *(weight.detach().numpy() for weight in problem.weights)])
+        for wrong in (lib.tensor([0.1, 0.2]), lib.tensor(-0.1)):
+            with pytest.raises(ValueError):
+                getattr(lib.optim, name)([lib.nn.Parameter(lib.ones(1))], lr=wrong)
+    for expected, actual in zip(*results):
+        np.testing.assert_allclose(actual, expected, rtol=1e-9)

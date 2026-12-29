@@ -176,8 +176,8 @@ class Optimizer:
         return {key: state[key] for key in NATIVE if state.get(key) is not None}
 
     def options(self, group):
-        # The optimizers in Rust only take numbers.
-        return {key: group[key] if self.native else plain(key, group[key]) for key in self.defaults if key not in SPEED}
+        # The optimizers in Rust only take numbers. Except for the learning rate, they check that themselves.
+        return {key: group[key] if self.native and key != "lr" else plain(key, group[key]) for key in self.defaults if key not in SPEED}
 
     def build(self, group):
         return type(self).native(group["params"], **self.options(group))
@@ -201,7 +201,7 @@ class Optimizer:
 
     @lr.setter
     def lr(self, value):
-        self.natives[0].lr = value  # Checks the type.
+        self.natives[0].lr = plain("lr", value)  # Checks the type.
         for group in self.param_groups:
             set_rate(group, value)
 
@@ -262,7 +262,8 @@ class Optimizer:
             hook(self)
 
     def take_state_dict(self, state_dict):
-        groups = state_dict["param_groups"]
+        # A copy, because the learning rate can be a tensor that changes in place.
+        groups = copy.deepcopy(state_dict["param_groups"])
         if len(groups) != len(self.param_groups):
             raise ValueError("loaded state dict has a different number of parameter groups")
         if any(len(new["params"]) != len(old["params"]) for new, old in zip(groups, self.param_groups)):
@@ -334,8 +335,9 @@ class Adam(Optimizer):
         self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0, amsgrad=False, *, foreach=None, maximize=False,
         capturable=False, differentiable=False, fused=None, decoupled_weight_decay=False,
     ):
+        if isinstance(lr, Tensor) and foreach and not capturable:
+            raise ValueError("lr as a Tensor is not supported for capturable=False and foreach=True")
         super().__init__(params, chosen(locals()))
-
 
     def build(self, group):
         options = self.options(group)

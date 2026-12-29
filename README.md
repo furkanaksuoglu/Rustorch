@@ -118,7 +118,7 @@ Something that is missing raises an error; it is not left out silently. These th
   is an error. `x[0] = x[0] + y` works.
 - `print` shows tensors in another form.
 - Among equal values, `topk` and `argsort` can choose other positions.
-- `SGD`, `Adam` and `AdamW` take their options only as numbers, not as tensors.
+- `SGD`, `Adam` and `AdamW` take the learning rate also as a tensor, but their other options only as numbers.
 - `as_strided` makes a copy if its elements overlap.
 
 The [changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) lists smaller differences.

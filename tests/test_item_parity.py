@@ -118,9 +118,9 @@ def test_numpy_conversion_copies_views():
 
 
 @pytest.mark.parametrize("name,options", [
-    ("SGD", ["lr", "momentum", "dampening", "weight_decay"]),
-    ("Adam", ["lr", "eps", "weight_decay"]),
-    ("AdamW", ["lr", "eps", "weight_decay"]),
+    ("SGD", ["momentum", "dampening", "weight_decay"]),
+    ("Adam", ["eps", "weight_decay"]),
+    ("AdamW", ["eps", "weight_decay"]),
 ])
 def test_optimizer_settings_are_not_tensors(name, options):
     x, half = make(rustorch, [1.0], (1,)), plain(rustorch, [0.5], (), "float32")
@@ -131,5 +131,3 @@ def test_optimizer_settings_are_not_tensors(name, options):
     if name != "SGD":
         with pytest.raises(TypeError, match="not Tensor"):
             create([x], betas=(half, 0.9))
-    with pytest.raises(TypeError, match="not Tensor"):
-        create([x]).lr = half

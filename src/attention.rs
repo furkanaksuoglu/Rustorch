@@ -6,7 +6,7 @@ use crate::backend::{
     reserve_zeroed, rounded,
 };
 use crate::threads::for_matrices;
-use crate::{Tensor, TensorError, layout};
+use crate::{DType, Tensor, TensorError, layout};
 
 /// The sizes of an attention. In each of the `matrices`, `queries` are compared with `keys` by
 /// their `width` numbers, and the rows of `values` numbers that belong to the keys are mixed.
@@ -17,8 +17,8 @@ pub(crate) struct Attention {
     keys: usize,
     width: usize,
     values: usize,
-    scale: f64,
-    causal: bool,
+    pub(crate) scale: f64,
+    pub(crate) causal: bool,
 }
 
 /// The matrix number `index` of matrices of `len` elements.
@@ -117,6 +117,20 @@ impl Attention {
             },
         )?;
         Ok([for_query, for_key, for_value])
+    }
+
+    /// The same attention from operations that can be differentiated any number of times.
+    pub(crate) fn by_parts(&self, inputs: &[Tensor]) -> Result<Tensor, TensorError> {
+        let [query, key, value] = inputs else {
+            return Err(TensorError("internal error: attention has 3 inputs".into()));
+        };
+        let scores = query.matmul(&key.transpose(-1, -2)?)?;
+        let mut scores = scores.mul_scalar(self.scale)?;
+        if self.causal {
+            let ones = Tensor::ones_dtype(vec![self.queries, self.keys], DType::Bool)?;
+            scores = scores.masked_fill(&ones.triu(1)?, f64::NEG_INFINITY)?;
+        }
+        scores.softmax(-1)?.matmul(value)
     }
 
     /// The gradients of the three inputs. `saved` holds them and the shares.
@@ -253,8 +267,8 @@ pub fn scaled_dot_product_attention(
         Ok(Rule::Attention(
             sizes,
             Box::new([
-                autograd::keep([query, key]),
-                autograd::keep([value, shares]),
+                autograd::keep([query, key])?,
+                autograd::keep([value, shares])?,
             ]),
         ))
     })

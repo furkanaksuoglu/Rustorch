@@ -21,6 +21,7 @@ use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub(crate) mod autograd;
 mod nn;
 
 /// How the errors for missing derivatives start.
@@ -29,11 +30,28 @@ const MISSING: &str = "the derivative for ";
 impl From<TensorError> for PyErr {
     fn from(error: TensorError) -> Self {
         let message = error.to_string();
+        if let Some(error) = autograd::original(&message) {
+            return error;
+        }
         if message.starts_with(MISSING) {
             return PyNotImplementedError::new_err(message);
         }
         PyValueError::new_err(message)
     }
+}
+
+/// The result of a kernel that has no rule for its derivative: only `backward` fails.
+fn underived(
+    name: &str,
+    inputs: &[&Tensor],
+    compute: impl FnOnce() -> Result<Tensor, TensorError>,
+) -> PyResult<Tensor> {
+    let result = crate::no_grad(compute)?;
+    Ok(match inputs.iter().any(|input| input.requires_grad()) {
+        // All inputs, so that a gradient for any of them is an error.
+        true => result.without_derivative(inputs, name)?,
+        false => result,
+    })
 }
 
 fn type_name(value: &Bound<'_, PyAny>) -> String {
@@ -554,8 +572,7 @@ fn in_place(
     if recorded {
         // The object takes over the recorded result, because the graph needs the old values.
         drop(this);
-        *slf.try_borrow_mut()? = result;
-        return Ok(());
+        return autograd::take_over(slf, result);
     }
     Ok(this.overwrite(result)?)
 }
@@ -707,8 +724,15 @@ impl Tensor {
     }
 
     #[getter(grad)]
-    fn py_grad(&self) -> Option<Self> {
-        self.grad()
+    fn py_grad(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        if self.requires_grad() && !self.is_leaf() && !autograd::retains(self) {
+            let message = c"The .grad attribute of a Tensor that is not a leaf Tensor is being \
+                accessed. Its .grad attribute won't be populated during autograd.backward(). If \
+                you indeed want the .grad field to be populated for a non-leaf Tensor, use \
+                .retain_grad() on the non-leaf Tensor.";
+            PyErr::warn(py, &py.get_type::<PyUserWarning>(), message, 1)?;
+        }
+        Ok(self.grad())
     }
 
     #[setter(grad)]
@@ -729,22 +753,13 @@ impl Tensor {
                 type_name(gradient)
             ))
         })?;
-        Ok(tensor.keep_grad(gradient.borrow().detach())?)
+        Ok(tensor.keep_grad(gradient.borrow().alias())?)
     }
 
     #[pyo3(name = "detach")]
     fn py_detach(&self) -> Result<Self, TensorError> {
         self.validate()?;
         Ok(self.detach())
-    }
-
-    #[pyo3(name = "backward", signature = (gradient = None, retain_graph = false))]
-    fn py_backward(
-        &self,
-        gradient: Option<PyRef<'_, Self>>,
-        retain_graph: bool,
-    ) -> Result<(), TensorError> {
-        self.backward_with(gradient.as_deref(), retain_graph)
     }
 
     #[getter(dtype)]
@@ -1010,6 +1025,15 @@ impl Tensor {
                 "only the data of a leaf can be replaced, not that of a result",
             ));
         }
+        if tensor.shape == target.shape && tensor.dtype() == target.dtype() {
+            // The same leaf, with its gradient and hooks.
+            tensor.node = target.node.clone();
+            if let Some(node) = &tensor.node {
+                node.belongs_to(&tensor);
+            }
+            *target = tensor;
+            return Ok(());
+        }
         let gradient = target.grad();
         tensor.set_requires_grad(target.requires_grad())?;
         if let Some(gradient) = gradient
@@ -1036,24 +1060,18 @@ impl Tensor {
             result.node = this.node.clone();
         }
         drop(this);
-        *slf.try_borrow_mut()? = result;
-        Ok(())
+        autograd::take_over(slf, result)
     }
 
-    /// Gradients for `inputs`, without changing those that the leaves collect.
-    #[pyo3(signature = (inputs, gradient, retain_graph))]
-    fn _gradients(
-        &self,
-        inputs: Vec<PyRef<'_, Self>>,
-        gradient: Option<PyRef<'_, Self>>,
-        retain_graph: bool,
-    ) -> PyResult<Vec<Option<Self>>> {
-        let inputs: Vec<&Self> = inputs.iter().map(|input| &**input).collect();
-        self.gradients(&inputs, gradient.as_deref(), retain_graph)
-            .map_err(|error| match error.to_string() {
-                message if message.starts_with(MISSING) => PyNotImplementedError::new_err(message),
-                message => PyRuntimeError::new_err(message),
-            })
+    /// Fails if another tensor shares the memory of this one, which an operation has changed.
+    fn _check_alone(&self) -> PyResult<()> {
+        Ok(crate::autograd::check_replaceable(self, None)?)
+    }
+
+    /// This tensor as the input of a function whose slope is constant in parts.
+    fn _bent(&self) -> Result<Self, TensorError> {
+        self.detach()
+            .recorded(&[self], |_| Ok(crate::autograd::Rule::Bent))
     }
 
     fn _extremum(
@@ -1423,7 +1441,7 @@ impl Tensor {
             "ndtri" => Special::Ndtri,
             _ => return Err(PyValueError::new_err(format!("no function {name}"))),
         };
-        Ok(self.special(function)?)
+        underived(name, &[self], || self.special(function))
     }
 
     /// The same for `SpecialPair`.
@@ -1458,11 +1476,13 @@ impl Tensor {
             "legendre_polynomial_p" => SpecialPair::LegendreP,
             _ => return Err(PyValueError::new_err(format!("no function {name}"))),
         };
-        Ok(self.special_with(other, function)?)
+        underived(name, &[self, other], || self.special_with(other, function))
     }
 
     fn _dirichlet_slope(&self, shape: &Self, total: &Self) -> PyResult<Self> {
-        Ok(self.dirichlet_slope(shape, total)?)
+        underived("the slope of dirichlet", &[self, shape, total], || {
+            self.dirichlet_slope(shape, total)
+        })
     }
 
     /// `join` is "sum", "prod", "amax" or "amin".
@@ -1474,7 +1494,12 @@ impl Tensor {
             "amin" => Accumulation::Amin,
             _ => return Err(PyValueError::new_err(format!("no accumulation {join}"))),
         };
-        Ok(self.accumulate(positions, values, join)?)
+        if join == Accumulation::Sum {
+            return Ok(self.accumulate(positions, values, join)?);
+        }
+        underived("scatter_reduce", &[self, values], || {
+            self.accumulate(positions, values, join)
+        })
     }
 
     fn _searchsorted(&self, values: &Self, right: bool) -> PyResult<Self> {
@@ -1512,8 +1537,9 @@ impl Tensor {
         self.detach().view_of(0, vec![self.storage.len()], vec![1])
     }
 
-    fn _without_derivative(&self, input: &Self, name: &str) -> PyResult<Self> {
-        Ok(self.without_derivative(input, name)?)
+    fn _without_derivative(&self, inputs: Vec<PyRef<'_, Self>>, name: &str) -> PyResult<Self> {
+        let inputs: Vec<&Self> = inputs.iter().map(|input| &**input).collect();
+        Ok(self.without_derivative(&inputs, name)?)
     }
 
     fn _with_gradient_of(&self, other: &Self) -> PyResult<Self> {
@@ -1522,7 +1548,12 @@ impl Tensor {
 
     /// These values, computed from `inputs`. `backward` gets their gradient and returns a gradient
     /// or None for each input. It must not keep this tensor or its results alive.
-    fn _with_backward(&self, inputs: Vec<PyRef<'_, Self>>, backward: Py<PyAny>) -> PyResult<Self> {
+    fn _with_backward(
+        &self,
+        inputs: Vec<PyRef<'_, Self>>,
+        backward: Py<PyAny>,
+        name: String,
+    ) -> PyResult<Self> {
         let inputs: Vec<&Self> = inputs.iter().map(|input| &**input).collect();
         let function = move |gradient: &Self| {
             Python::attach(|py| {
@@ -1531,9 +1562,9 @@ impl Tensor {
                 let alias = |gradient: Option<PyRef<'_, Self>>| gradient.map(|x| x.alias());
                 Ok(gradients.into_iter().map(alias).collect())
             })
-            .map_err(|error: PyErr| TensorError(error.to_string()))
+            .map_err(autograd::raised)
         };
-        Ok(self.with_backward(&inputs, Arc::new(function))?)
+        Ok(self.with_backward(&inputs, Arc::new(function), name)?)
     }
 
     /// `kind` is "floor_divide", "remainder" or "fmod". `reversed` swaps the operands.
@@ -1757,8 +1788,7 @@ impl Tensor {
                 .map_err(|error| PyIndexError::new_err(error.to_string()))?;
             let result = this.recorded_index(&indices, &target, &source)?;
             drop((this, source, target));
-            *slf.try_borrow_mut()? = result;
-            return Ok(());
+            return autograd::take_over(slf, result);
         }
         let target = this
             .resolve_index(&indices)
@@ -2243,7 +2273,9 @@ fn _matrix_operation(
         _ => return Err(PyValueError::new_err(format!("unknown operation {name}"))),
     };
     let inputs: Vec<&Tensor> = inputs.iter().map(|input| &**input).collect();
-    Ok(Tensor::matrix_operation(operation, &inputs)?)
+    underived(name, &inputs, || {
+        Tensor::matrix_operation(operation, &inputs)
+    })
 }
 
 /// Samples of "gamma", "poisson", "binomial" or "normal", as float64.
@@ -2650,6 +2682,19 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_random_seed, module)?)?;
     module.add_function(wrap_pyfunction!(_generator_state, module)?)?;
     module.add_function(wrap_pyfunction!(_set_generator_state, module)?)?;
+    module.add_class::<autograd::GradNode>()?;
+    module.add_function(wrap_pyfunction!(autograd::_node, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_run_backward, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_join_results, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_keep, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_keep_result, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_set_pack, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_set_anomaly, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_set_forward, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_running, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_will_run, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_leads_elsewhere, module)?)?;
+    module.add_function(wrap_pyfunction!(autograd::_edge, module)?)?;
     add_submodules(module)?;
     module.add_class::<PyGenerator>()?;
     module.add_function(wrap_pyfunction!(nn::_size_pair, module)?)?;
@@ -2662,6 +2707,7 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     for (name, code) in [
         ("tensors", include_str!("python/tensors.py")),
         ("operations", include_str!("python/operations.py")),
+        ("gradients", include_str!("python/gradients.py")),
         ("functions", include_str!("python/functions.py")),
         ("linalg", include_str!("python/linalg.py")),
         ("special", include_str!("python/special.py")),
@@ -2673,6 +2719,8 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
         ("functional", include_str!("python/functional.py")),
         ("modules", include_str!("python/modules.py")),
         ("helpers", include_str!("python/helpers.py")),
+        ("derivatives", include_str!("python/derivatives.py")),
+        ("checkpoint", include_str!("python/checkpoint.py")),
         ("optim", include_str!("python/optim.py")),
         ("data", include_str!("python/data.py")),
         ("files", include_str!("python/files.py")),

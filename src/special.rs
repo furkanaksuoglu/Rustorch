@@ -1281,16 +1281,17 @@ impl Tensor {
         &self,
         inputs: &[&Self],
         backward: autograd::Function,
+        name: String,
     ) -> Result<Self, TensorError> {
         self.detach().recorded(inputs, |_| {
-            Ok(autograd::Rule::Function(Some(backward).into()))
+            Ok(autograd::Rule::Function(name, Some(backward).into()))
         })
     }
 
-    /// These values, computed from `input` by the function `name`, for which `backward` fails.
-    pub fn without_derivative(&self, input: &Self, name: &str) -> Result<Self, TensorError> {
+    /// These values, computed from `inputs` by the function `name`, for which `backward` fails.
+    pub fn without_derivative(&self, inputs: &[&Self], name: &str) -> Result<Self, TensorError> {
         self.detach()
-            .recorded(&[input], |_| Ok(autograd::Rule::Missing(name.into())))
+            .recorded(inputs, |_| Ok(autograd::Rule::Missing(name.into())))
     }
 }
 

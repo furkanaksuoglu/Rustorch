@@ -15,6 +15,8 @@ Rustorch is a device-independent, Rust-native deep learning framework under deve
 
 A tensor that requires gradients also holds a node of the autograd graph (`src/autograd.rs`): how it was made, the inputs' nodes, and snapshots of the values its derivative needs. `backward` visits nodes from the newest to the oldest. Operations without a derivative rule must call `autograd::reject`, so gradients are never lost silently.
 
+With `create_graph`, the gradients come from recorded operations, so they have a graph of their own. Rules that only combine such operations do this by themselves; the others have a second formula in `src/higher.rs`. `src/python/autograd.rs` connects the graph to Python: hooks, functions of the user and saved tensors. The public names are in `src/python/gradients.py`, `derivatives.py` and `checkpoint.py`.
+
 Metadata is logically device-independent. Stage 1 retains public shape/stride fields for native callers and validates them before execution. Storage is private so future device allocations cannot be mistaken for mutable host memory. Device allocation and transfer APIs will be fallible; a future storage variant must own the corresponding backend buffer and resource lifetime.
 
 ## Backend plan

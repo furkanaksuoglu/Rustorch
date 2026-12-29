@@ -22,6 +22,7 @@ mod autograd;
 mod backend;
 mod conv;
 mod half;
+mod higher;
 mod linalg;
 mod losses;
 #[cfg(feature = "python")]
@@ -1139,9 +1140,8 @@ impl Tensor {
             })
         };
         new(output)?.recorded(&[self], |_| {
-            Ok(Rule::Slope(autograd::save_slope(
-                slopes.map(new).transpose()?,
-            )))
+            let slopes = slopes.map(new).transpose()?;
+            Ok(Rule::Slope(activation, autograd::save_slope(slopes, self)?))
         })
     }
 
@@ -3318,7 +3318,7 @@ impl Tensor {
         }
         let axis = wrap_dim(dim, self.ndim().max(1))?;
         self.cumsum_along(axis, false)?
-            .recorded(&[self], |_| Ok(Rule::Cumsum(axis)))
+            .recorded(&[self], |_| Ok(Rule::Cumsum(axis, false)))
     }
 
     fn cumsum_along(&self, dim: usize, reverse: bool) -> Result<Self, TensorError> {

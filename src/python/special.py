@@ -13,24 +13,23 @@ def smooth(name, slope):
     """A function of one number, as in `_functions`."""
 
     def compute(input):
-        x = input.detach()
-        result = x._special(name)
-        return with_slopes(result, (input, lambda: slope(x, result)))
+        return with_slopes(f"special_{name}", compute, input.detach()._special(name), [input], lambda y, x: [lambda: slope(x, y)])
 
     SPECIAL[name] = compute
 
 
 def ratio(x, y):
     """`y / x`, and its limit 1/2 at 0."""
-    return (y / x).masked_fill(x == 0, 0.5)
+    # Not divided by 0, where the derivative of this would be nan.
+    return (y / x.masked_fill(x == 0, 1)).masked_fill(x == 0, 0.5)
 
 
-smooth("i0e", lambda x, y: x._special("i1e") - x.sign() * y)
-smooth("i1", lambda x, y: x._special("i0") - ratio(x, y))
-smooth("i1e", lambda x, y: x._special("i0e") - x.sign() * y - ratio(x, y))
+smooth("i0e", lambda x, y: SPECIAL["i1e"](x) - x.sign() * y)
+smooth("i1", lambda x, y: x.i0() - ratio(x, y))
+smooth("i1e", lambda x, y: SPECIAL["i0e"](x) - x.sign() * y - ratio(x, y))
 smooth("erfcx", lambda x, y: 2 * x * y - 2 / math.sqrt(math.pi))
 smooth("ndtr", lambda x, y: (-x * x / 2).exp() / math.sqrt(2 * math.pi))
-smooth("log_ndtr", lambda x, y: math.sqrt(2 / math.pi) / (-x / math.sqrt(2))._special("erfcx"))
+smooth("log_ndtr", lambda x, y: math.sqrt(2 / math.pi) / SPECIAL["erfcx"](-x / math.sqrt(2)))
 smooth("ndtri", lambda x, y: math.sqrt(2 * math.pi) * (y * y / 2).exp())
 
 
@@ -71,9 +70,8 @@ for name in POLYNOMIALS.split():
 
 def zeta(input, other):
     input, other = pair("special_zeta", input, other)
-    x, q = input.detach(), other.detach()
-    result = x._special_with(q, "zeta")
-    return with_slopes(result, (input, "special_zeta"), (other, lambda: -x * (x + 1)._special_with(q, "zeta")))
+    result = input.detach()._special_with(other.detach(), "zeta")
+    return with_slopes("special_zeta", zeta, result, [input, other], lambda y, x, q: ("special_zeta", lambda: -x * zeta(x + 1, q)))
 
 
 @in_single
@@ -82,14 +80,18 @@ def xlog1py(input, other):
     input, other = pair("special_xlog1py", input, other)
     x, y = floating(input.detach()), floating(other.detach())
     result = (x * y.log1p()).masked_fill((x == 0) & (y == y), 0)
-    return with_slopes(result, (input, lambda: y.log1p().masked_fill((x == 0) & (y <= -1), 0)), (other, lambda: x / (1 + y)))
+
+    def slopes(_, x, y):
+        return lambda: y.log1p().masked_fill((x == 0) & (y <= -1), 0), lambda: x / (1 + y)
+
+    return with_slopes("special_xlog1py", xlog1py, result, [input, other], slopes)
 
 
 @in_single
 def entr(input):
     """`-input * log(input)`"""
     x = floating(input.detach())
-    return with_slopes(-rt.xlogy(x, x).masked_fill(x < 0, math.inf), (input, lambda: -x.log() - 1))
+    return with_slopes("special_entr", entr, -rt.xlogy(x, x).masked_fill(x < 0, math.inf), [input], lambda y, x: [lambda: -x.log() - 1])
 
 
 def install():

@@ -61,6 +61,36 @@ def plain(value):
     return value.detach() if isinstance(value, Tensor) else value
 
 
+def again(gradient, compute, *inputs):
+    """The gradients of `compute(*inputs)`, a slower way with operations that have all derivatives."""
+    # Other names for the inputs, because one can come from another.
+    inputs = [input._with_gradient_of(input) for input in inputs]
+    needed = [input for input in inputs if input.requires_grad]
+    found = iter(rt.autograd.grad(compute(*inputs), needed, gradient, create_graph=True, allow_unused=True))
+    return [next(found) if input.requires_grad else None for input in inputs]
+
+
+def node_name(name):
+    """How PyTorch calls the node of a function."""
+    return "".join(part[:1].upper() + part[1:] for part in name.split("_")) + "Backward0"
+
+
+def derived(name, function, result, inputs, backward):
+    """`result`, which was computed from `inputs` without a graph, with a gradient.
+
+    `backward(gradient, result, *inputs)` returns a gradient or None for each input. For gradients of gradients, these
+    tensors have a graph, and `function(*inputs)` gives the result again, so both may only use operations with a gradient."""
+    if not tracked(*inputs):
+        return result
+    kept, known = [rt._keep(input) for input in inputs], rt._keep(result)
+
+    def formula(gradient):
+        values = [value() for value in kept]
+        return backward(gradient, function(*values) if is_grad_enabled() else known(), *values)
+
+    return result._with_backward(list(inputs), formula, node_name(name))
+
+
 def divide(kind, a, b, reversed=False):
     if not isinstance(a, Tensor):
         a, b, reversed = b, a, True
@@ -1223,47 +1253,6 @@ def type(self, dtype=None, non_blocking=False):
     return self.to(names.get(getattr(dtype, "dtype", dtype), getattr(dtype, "dtype", dtype)))
 
 
-def no_support(name):
-    def fail(self, *args, **options):
-        raise NotImplementedError(f"Rustorch does not support Tensor.{name} yet")
-
-    return fail
-
-
-def retain_grad(self):
-    """Nothing to do for a leaf, which always keeps its gradient."""
-    if not self.requires_grad:
-        raise RuntimeError("can't retain_grad on Tensor that has requires_grad=False")
-    if not self.is_leaf:
-        raise NotImplementedError("retain_grad on the result of an operation is not supported. Use rustorch.autograd.grad(loss, x) instead")
-
-
-def grad(outputs, inputs, grad_outputs=None, retain_graph=None, create_graph=False, allow_unused=None, is_grads_batched=False, materialize_grads=False):
-    """`rustorch.autograd.grad`"""
-    if create_graph or is_grads_batched:
-        raise NotImplementedError("gradients of gradients (create_graph=True) are not supported")
-    outputs = [outputs] if isinstance(outputs, Tensor) else list(outputs)
-    inputs = [inputs] if isinstance(inputs, Tensor) else list(inputs)
-    weights = [grad_outputs] if grad_outputs is None or isinstance(grad_outputs, Tensor) else list(grad_outputs)
-    if len(weights) != len(outputs):
-        weights = weights * len(outputs) if weights == [None] else weights
-        if len(weights) != len(outputs):
-            raise RuntimeError(f"got {len(outputs)} tensors and {len(weights)} gradients")
-    totals = [None] * len(inputs)
-    for index, (output, weight) in enumerate(zip(outputs, weights)):
-        keep = bool(retain_graph) or index + 1 < len(outputs)
-        for place, found in enumerate(output._gradients(inputs, weight, keep)):
-            if found is not None:
-                totals[place] = found if totals[place] is None else totals[place] + found
-    if materialize_grads:
-        totals = [rt.zeros_like(item) if total is None else total for item, total in zip(inputs, totals)]
-    if not allow_unused and any(total is None for total in totals):
-        raise RuntimeError(
-            "One of the differentiated Tensors appears to not have been used in the graph. Set allow_unused=True if this is the desired behavior."
-        )
-    return tuple(totals)
-
-
 def with_axis(name, native):
     """Also takes `axis` for `dim`, and for sums and products a `dtype`."""
 
@@ -1281,6 +1270,7 @@ def with_axis(name, native):
 
 
 def install():
+    rt._derived = derived  # For the files before this one.
     for name in "sum mean prod amax amin argmax argmin max min var std all any sort argsort softmax log_softmax".split():
         setattr(Tensor, name, with_axis(name, getattr(Tensor, name)))
     for name, method in METHODS.items():
@@ -1298,7 +1288,7 @@ def install():
         "nbytes": property(lambda self: self.dtype.itemsize * self.numel()), "mT": property(lambda self: self.transpose(-2, -1)),
         "H": property(lambda self: self.t()), "stride": lambda self, dim=None: tuple(self.strides) if dim is None else self.strides[dim],
         "equal": rt.equal, "allclose": rt.allclose, "isclose": rt.isclose, "is_complex": lambda self: False, "pin_memory": lambda self, device=None: self,
-        "retain_grad": retain_grad, "register_hook": no_support("register_hook"), "is_pinned": lambda self: False, "is_sparse": False, "layout": property(lambda self: "torch.strided"),
+        "is_pinned": lambda self: False, "is_sparse": False, "layout": property(lambda self: "torch.strided"),
     }
     for name, value in extra.items():
         setattr(Tensor, name, value)

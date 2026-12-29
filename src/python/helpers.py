@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import enum
+import functools
 import math
 import numbers
 
@@ -111,9 +112,9 @@ class BeforeCall:
 
 
 def hooks_before(module, kind, name):
-    """The handles and hooks of this kind for one attribute."""
+    """The hooks of this kind for one attribute, each with the function that takes it away."""
     hooks = {} if module._hooks is None else module._hooks[HOOKS.index("before")]
-    return [(handle, hook) for handle, (hook, *_) in hooks.items() if isinstance(hook, kind) and hook.name == name]
+    return [(functools.partial(hooks.pop, key), hook) for key, (hook, *_) in hooks.items() if isinstance(hook, kind) and hook.name == name]
 
 
 def parameter_of(module, name, kind):
@@ -129,9 +130,9 @@ def parameter_of(module, name, kind):
 
 def remover(kind):
     def remove(module, name="weight"):
-        for handle, hook in hooks_before(module, kind, name):
+        for remove_hook, hook in hooks_before(module, kind, name):
             hook.finish(module)
-            handle.remove()
+            remove_hook()
             return module
         raise ValueError(f"{kind.__name__} of '{name}' not found in {module}")
 
@@ -564,8 +565,8 @@ class BasePruningMethod(BeforeCall):
         if scores.shape != value.shape:
             raise AssertionError(f"importance_scores should have the same shape as parameter {name} of {module}")
         if found:
-            handle, old = found[0]
-            handle.remove()
+            remove_old, old = found[0]
+            remove_old()
             container = old if isinstance(old, PruningContainer) else PruningContainer(old)
             container.add_pruning_method(method)
             method, default = container, getattr(module, f"{name}_mask").detach().clone()
@@ -748,9 +749,9 @@ def global_unstructured(parameters, pruning_method, importance_scores=None, **op
 
 
 def remove_pruning(module, name):
-    for handle, hook in hooks_before(module, BasePruningMethod, name):
+    for remove_hook, hook in hooks_before(module, BasePruningMethod, name):
         hook.remove(module)
-        handle.remove()
+        remove_hook()
         return module
     raise ValueError(f"Parameter '{name}' of module {module} has to be pruned before pruning can be removed")
 

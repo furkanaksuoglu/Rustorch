@@ -11,6 +11,7 @@ from rustorch._blocks import BatchNorm3d, ConvTranspose1d, ConvTranspose2d, Inst
 from rustorch._layers import (
     REQUIRED, BatchNorm, BatchNorm1d, BatchNorm2d, Conv2d, Dropout, Embedding, Linear, Loss, Module, layer, loss, on_cpu, random_weights, set_optional, several,
 )
+from rustorch._operations import derived
 from rustorch._tensors import Tensor, full
 
 nn = rt.nn
@@ -363,10 +364,16 @@ class CrossMapLRN2d(Module):
         result = x * scale**-self.beta
         if not input.requires_grad:
             return result
-        # In the gradient of PyTorch, the window begins at another channel.
-        after = int(self.size - (self.size - 1) / 2)
-        others = sum_of_channels(input.square(), self.size - 1 - after, after)
-        return result._with_gradient_of(input * scale**-self.beta - result / scale * factor * self.beta * others)
+
+        def backward(gradient, result, x):
+            # In the gradient of PyTorch, the window begins at another channel.
+            after = int(self.size - (self.size - 1) / 2)
+            others = sum_of_channels((gradient * result / scale).detach(), after, self.size - 1 - after)
+            found = gradient.detach() * scale**-self.beta - 2 * x.detach() * factor * self.beta * others
+            # PyTorch has no second derivative either.
+            return [found._without_derivative([gradient, x], "CrossMapLRN2d")]
+
+        return derived("CrossMapLRN2d", lambda _: result, result, [input], backward)
 
     def extra_repr(self):
         return f"{self.size}, alpha={self.alpha}, beta={self.beta}, k={self.k}"

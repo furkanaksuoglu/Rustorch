@@ -9,11 +9,11 @@ from collections import namedtuple
 
 import rustorch._native as rt
 from rustorch._operations import (
-    FLOATS, FUNCTIONS, METHODS, TYPES, along, at_least, both, broadcast_shapes, cumulative, diag, flip, floor_divide, groups, iinfo, listed, middle, movedim,
+    FLOATS, FUNCTIONS, METHODS, TYPES, along, at_least, both, broadcast_shapes, cumulative, again, derived, diag, flip, floor_divide, groups, iinfo, listed, middle, movedim,
     nonzero, only_function, only_method, position, ranked, rows_along, tracked, written,
 )
 from rustorch._tensors import FUNCTIONS as PLAIN_FUNCTIONS, check_range
-from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, floating, full, in_single, submodule, tensor
+from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, floating, full, in_single, is_grad_enabled, submodule, tensor
 
 # Functions with a formula for their derivative
 
@@ -34,26 +34,30 @@ def pair(name, input, other):
     return (input, number(other, input)) if isinstance(input, Tensor) else (number(input, other), other)
 
 
-def with_slopes(result, *parts):
-    """`result` with a gradient: each part is an input and the derivative there, or the name of a function without one."""
-    carrier = 0
-    for input, slope in parts:
-        if tracked(input):
-            if isinstance(slope, str):
-                return result._without_derivative(input, slope)
-            carrier = carrier + input.to(result.dtype) * slope().detach().to(result.dtype)
-    if not isinstance(carrier, Tensor):
+def with_slopes(name, function, result, inputs, slopes):
+    """`result` of `function(*inputs)` with a gradient.
+
+    `slopes(result, *inputs)` has a function for each input that gives the derivative there, or the name of a function
+    without one, or None. As in `derived`, the derivatives may only use operations with a gradient."""
+    if not tracked(*inputs):
         return result
-    return result._with_gradient_of(carrier if carrier.shape == result.shape else carrier.expand(*result.shape))
+    needed = [input.requires_grad for input in inputs]
+    for input, needs, slope in zip(inputs, needed, slopes(result, *inputs)):
+        if needs and isinstance(slope, str):
+            return result._without_derivative(inputs, slope)
+
+    def backward(gradient, result, *inputs):
+        parts = zip(needed, slopes(result, *inputs))
+        return [gradient * slope().to(gradient.dtype) if needs and slope else None for needs, slope in parts]
+
+    return derived(name, function, result, inputs, backward)
 
 
 def smooth(name, slope):
     """A function of one number that Rust computes. `slope` gets the input and the result."""
 
     def compute(input):
-        x = input.detach()
-        result = x._special(name)
-        return with_slopes(result, (input, lambda: slope(x, result)))
+        return with_slopes(name, compute, input.detach()._special(name), [input], lambda y, x: [lambda: slope(x, y)])
 
     compute.__name__ = name
     return both(compute)
@@ -66,17 +70,17 @@ def sinc_slope(x, y):
 
 smooth("asin", lambda x, y: (1 - x * x).rsqrt())
 smooth("acos", lambda x, y: -(1 - x * x).rsqrt())
-smooth("sinh", lambda x, y: x._special("cosh"))
-smooth("cosh", lambda x, y: x._special("sinh"))
+smooth("sinh", lambda x, y: x.cosh())
+smooth("cosh", lambda x, y: x.sinh())
 smooth("asinh", lambda x, y: (x * x + 1).rsqrt())
 smooth("acosh", lambda x, y: (x * x - 1).rsqrt())
 smooth("atanh", lambda x, y: 1 / (1 - x * x))
 smooth("erfc", lambda x, y: -2 / math.sqrt(math.pi) * (-x * x).exp())
 smooth("erfinv", lambda x, y: math.sqrt(math.pi) / 2 * (y * y).exp())
-smooth("lgamma", lambda x, y: x._special("digamma"))
-smooth("digamma", lambda x, y: x._special("trigamma"))
+smooth("lgamma", lambda x, y: x.digamma())
+smooth("digamma", lambda x, y: x.polygamma(1))
 smooth("sinc", sinc_slope)
-smooth("i0", lambda x, y: x._special("i1"))
+smooth("i0", lambda x, y: rt.special.i1(x))
 
 
 def smooth_pair(name, slopes, both_tensors=True):
@@ -86,29 +90,27 @@ def smooth_pair(name, slopes, both_tensors=True):
         if both_tensors and not (isinstance(input, Tensor) and isinstance(other, Tensor)):
             raise TypeError(f"{name}(): both arguments must be Tensors")
         input, other = pair(name, input, other)
-        x, y = input.detach(), other.detach()
-        result = x._special_with(y, name)
-        for_input, for_other = slopes(x, y, result)
-        return with_slopes(result, (input, for_input), (other, for_other))
+        result = input.detach()._special_with(other.detach(), name)
+        return with_slopes(name, compute, result, [input, other], lambda r, x, y: slopes(x, y, r))
 
     compute.__name__ = name
     return both(compute)
 
 
 def gamma_density(a, x):
-    return ((a - 1) * x.log() - x - a._special("lgamma")).exp()
+    return ((a - 1) * x.log() - x - a.lgamma()).exp()
 
 
 def apart(x, y):
     """The difference, also for equal infinities."""
-    return (x - y).masked_fill(x == y, 0)
+    return (x - y).masked_fill((x == y) & x.isinf(), 0)
 
 
 smooth_pair("atan2", lambda y, x, r: (lambda: x / (x * x + y * y), lambda: -y / (x * x + y * y)))
 smooth_pair("hypot", lambda x, y, r: (lambda: x / r, lambda: y / r))
-smooth_pair("logaddexp", lambda x, y, r: (lambda: 1 / (1 + apart(y, x).exp()), lambda: 1 / (1 + apart(x, y).exp())))
-smooth_pair("logaddexp2", lambda x, y, r: (lambda: 1 / (1 + 2 ** apart(y, x)), lambda: 1 / (1 + 2 ** apart(x, y))))
-smooth_pair("copysign", lambda x, y, r: (lambda: (r / x).masked_fill(x == 0, 0), lambda: rt.zeros_like(r)), both_tensors=False)
+smooth_pair("logaddexp", lambda x, y, r: (lambda: apart(x, y).sigmoid(), lambda: apart(y, x).sigmoid()))
+smooth_pair("logaddexp2", lambda x, y, r: (lambda: (apart(x, y) * math.log(2)).sigmoid(), lambda: (apart(y, x) * math.log(2)).sigmoid()))
+smooth_pair("copysign", lambda x, y, r: (lambda: (r / x).detach().masked_fill(x == 0, 0), lambda: rt.zeros_like(r)), both_tensors=False)
 smooth_pair("xlogy", lambda x, y, r: (lambda: y.log().masked_fill((x == 0) & (y <= 0), 0), lambda: x / y), both_tensors=False)
 smooth_pair("nextafter", lambda x, y, r: ("nextafter", "nextafter"))
 smooth_pair("igamma", lambda a, x, r: ("igamma: input", lambda: gamma_density(a, x)))
@@ -133,13 +135,13 @@ shift("bitwise_right_shift", "shift_right")
 def polygamma(n, input):
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
+    x = input.detach()
     if n < 2:
-        x = input.detach()
         result = x._special("trigamma" if n else "digamma")
-        return with_slopes(result, (input, lambda: polygamma(n + 1, x)))
-    x = input.detach().to(input.dtype if input.is_floating_point() else rt.get_default_dtype())
-    result = tensor(n + 1.0, dtype=x.dtype)._special_with(x, "zeta") * ((1 if n % 2 else -1) * math.factorial(n))
-    return with_slopes(result, (input, lambda: polygamma(n + 1, x)))
+    else:
+        x = x if x.is_floating_point() else x.to(rt.get_default_dtype())
+        result = tensor(n + 1.0, dtype=x.dtype)._special_with(x, "zeta") * ((1 if n % 2 else -1) * math.factorial(n))
+    return with_slopes("polygamma", lambda x: polygamma(n, x), result, [input], lambda y, x: [lambda: polygamma(n + 1, x)])
 
 
 FUNCTIONS["polygamma"], METHODS["polygamma"] = polygamma, lambda self, n: polygamma(n, self)
@@ -160,10 +162,13 @@ def mvlgamma(input, p):
 @in_single
 def logit(input, eps=None):
     x = floating(input.detach())
-    inside = (x >= (0 if eps is None else eps)) & (x <= (1 if eps is None else 1 - eps))
     x = x if eps is None else x.clamp(eps, 1 - eps)
-    result = (x / (1 - x)).log()
-    return with_slopes(result, (input, lambda: (1 / (x * (1 - x))).masked_fill(~inside, math.nan if eps is None else 0)))
+
+    def slope(x):
+        inside = (x >= (0 if eps is None else eps)) & (x <= (1 if eps is None else 1 - eps))
+        return (1 / (x * (1 - x))).masked_fill(~inside, math.nan if eps is None else 0)
+
+    return with_slopes("logit", lambda x: logit(x, eps), (x / (1 - x)).log(), [input], lambda y, x: [lambda: slope(x)])
 
 
 # Elementwise
@@ -194,7 +199,7 @@ def heaviside(input, values):
     if input.dtype != values.dtype:
         raise RuntimeError("heaviside is not yet implemented for tensors with different dtypes.")
     result = rt.where(input == 0, values, (input > 0).to(input.dtype)).detach()
-    return with_slopes(result, (input, "heaviside"), (values, "heaviside"))
+    return with_slopes("heaviside", heaviside, result, [input, values], lambda *_: ("heaviside", "heaviside"))
 
 
 @both
@@ -282,7 +287,7 @@ def angle(input):
     """pi for negative numbers and 0 for others."""
     x = floating(input.detach())
     result = rt.where(x < 0, tensor(math.pi, dtype=x.dtype), x * 0).masked_fill(x > 0, 0)
-    return with_slopes(result, (input, lambda: rt.zeros_like(x)))
+    return with_slopes("angle", angle, result, [input], lambda y, x: [lambda: rt.zeros_like(x)])
 
 
 @both
@@ -1112,23 +1117,44 @@ def reduce_at(input, positions, values, reduce, include_self=True):
     else:
         start = x
     result = start._accumulate(positions, y, reduce)
-    if not tracked(input, values):
-        return result
-    own = rt.ones_like(x) if include_self else (~touched).to(x.dtype)
     at = lambda whole: whole.reshape(-1)[positions]  # noqa: E731
     sums = lambda part, first: first._accumulate(positions, part.to(x.dtype), "sum")  # noqa: E731
-    if reduce == "prod":
-        # The derivative for each factor is the product of the others, which is 0 if one of them is.
-        zeros = sums(y == 0, (x == 0).to(x.dtype) * own)
-        rest = start.masked_fill(start == 0, 1)._accumulate(positions, y.masked_fill(y == 0, 1), "prod")
-        slope = lambda part, zeros, rest: rt.where(part == 0, rest * (zeros == 1), rest / part * (zeros == 0))  # noqa: E731
-        for_input, for_values = slope(x, zeros, rest) * own, slope(y, at(zeros), at(rest))
-    else:
+    own = rt.ones_like(x) if include_self else (~touched).to(x.dtype)
+
+    def backward(gradient, result, x, y):
+        if reduce == "prod":
+            zeros = sums(y == 0, (x == 0).to(x.dtype) * own)
+            if is_grad_enabled() and bool(zeros.any()):
+                return again(gradient, lambda x, y: products_at(x, positions, y, touched, include_self), x, y)
+            # The derivative for each factor is the product of the others, which is 0 if one of them is.
+            rest = result
+            if bool(zeros.any()):
+                rest = x.masked_fill((x == 0) | (own == 0), 1)._accumulate(positions, y.masked_fill(y == 0, 1), "prod")
+            slope = lambda part, zeros, rest: rt.where(part == 0, rest * (zeros == 1), rest / part * (zeros == 0))  # noqa: E731
+            return gradient * slope(x, zeros, rest) * own, at(gradient) * slope(y, at(zeros), at(rest))
         # Equal extremes share the gradient, in PyTorch also with an element that does not count.
         for_input, for_values = (x == result).to(x.dtype), (y == at(result)).to(x.dtype)
         shares = sums(for_values, for_input)
-        for_input, for_values = for_input / shares * own, for_values / at(shares)
-    return result._with_gradient_of((input * for_input)._accumulate(positions, values * for_values, "sum"))
+        return gradient * for_input / shares * own, at(gradient) * for_values / at(shares)
+
+    function = lambda input, values: reduce_at(input, positions, values, reduce, include_self)  # noqa: E731
+    return derived("scatter_reduce", function, result, [input, values], backward)
+
+
+def products_at(x, positions, values, touched, include_self):
+    """The products of `reduce_at` from multiplications alone, which have all derivatives also next to zeros."""
+    if not positions.numel():
+        return x * 1
+    positions, values = positions.reshape(-1), values.reshape(-1)
+    order = positions.argsort(stable=True)
+    groups, counts = positions[order].unique_consecutive(return_counts=True)
+    starts = counts.cumsum(0) - counts
+    places = rt.arange(positions.numel()) - starts.repeat_interleave(counts)
+    rows, width = rt.arange(groups.numel()).repeat_interleave(counts), int(counts.max())
+    table = rt.ones(groups.numel(), width, dtype=x.dtype).index_put((rows, places), values[order])
+    flat = x.reshape(-1)
+    first = flat[groups] if include_self else rt.ones(groups.numel(), dtype=x.dtype)
+    return flat.index_put((groups,), table.prod(1) * first).reshape(tuple(x.shape))
 
 
 def gathered_places(input, dim, index, src):
@@ -1338,14 +1364,18 @@ def in_range(accepted, message):
         raise RuntimeError(message)
 
 
+def without_slope(name, result, *inputs):
+    """Random numbers, which do not follow a change of the inputs: their gradient is 0."""
+    return with_slopes(name, lambda *_: result, result, inputs, lambda y, *_: [lambda: rt.zeros_like(y)] * len(inputs))
+
+
 @only_function
 def poisson(input, generator=None):
     if not input.is_floating_point():
         raise RuntimeError(f"\"poisson_cpu\" not implemented for '{input.dtype}'")
     rate = input.detach().double()
     in_range(rate >= 0, "invalid Poisson rate, expected rate to be non-negative")
-    result = drawn(generator, rt._draw, "poisson", rate).to(input.dtype)
-    return with_slopes(result, (input, lambda: result * 0))
+    return without_slope("poisson", drawn(generator, rt._draw, "poisson", rate).to(input.dtype), input)
 
 
 @only_function
@@ -1353,14 +1383,14 @@ def binomial(count, prob, generator=None):
     n, p = rt.broadcast_tensors(count.detach().double(), prob.detach().double())
     in_range((n >= 0) & (p >= 0) & (p <= 1), "binomial needs counts that are not negative and probabilities from 0 to 1")
     result = drawn(generator, rt._draw, "binomial", n, p).to(rt.promote_types(count.dtype, prob.dtype))
-    return with_slopes(result, (count, lambda: result * 0), (prob, lambda: result * 0))
+    return without_slope("binomial", result, count, prob)
 
 
 def standard_gamma(input, generator=None):
     """Samples of the gamma distribution with the scale 1. Their gradient says how they move with the shape."""
     a = input.detach()
     result = drawn(generator, rt._draw, "gamma", a.double()).to(a.dtype).clamp(min=rt.finfo(a.dtype).tiny)
-    return with_slopes(result, (input, lambda: a._special_with(result, "gamma_slope")))
+    return with_slopes("_standard_gamma", lambda _: result, result, [input], lambda y, x: [lambda: x._special_with(y, "gamma_slope")])
 
 
 def sample_dirichlet(input, generator=None):
@@ -1369,13 +1399,14 @@ def sample_dirichlet(input, generator=None):
     # Without the smallest numbers, small shapes would give 0 / 0.
     result = drawn(generator, rt._draw, "gamma", a).clamp(min=rt.finfo(a.dtype).tiny)
     result = (result / result.sum(-1, True)).to(input.dtype).clamp(min=rt.finfo(input.dtype).tiny)
-    if not tracked(input):
-        return result
-    x = result.double()
-    slope = x._dirichlet_slope(a, a.sum(-1, True).expand(*a.shape).contiguous())
-    parts = input.double() * slope
-    # A change of one share takes from all others.
-    return result._with_gradient_of((parts - x * parts.sum(-1, True)).to(result.dtype))
+
+    def backward(gradient, x, a):
+        # A change of one share takes from all others.
+        gradient, x, a = gradient.double(), x.double(), a.double()
+        slope = x._dirichlet_slope(a, a.sum(-1, True).expand(*a.shape).contiguous())
+        return [slope * (gradient - (x * gradient).sum(-1, True))]
+
+    return derived("_sample_dirichlet", lambda _: result, result, [input], backward)
 
 
 def random_method(name, check, create):
@@ -1660,8 +1691,7 @@ def install():
     rt.set_default_tensor_type = lambda kind: rt.set_default_dtype(getattr(kind, "dtype", {f"torch.{name}": dtype for dtype, name in TYPES.items()}.get(kind, kind)))
     rt.get_float32_matmul_precision, rt.get_num_interop_threads = lambda: "highest", lambda: 1
     rt.set_flush_denormal = lambda mode: False
-    rt.is_inference_mode_enabled = rt.is_anomaly_enabled = lambda: False
-    rt.set_anomaly_enabled = lambda mode, check_nan=True: None
+    rt.is_inference_mode_enabled = lambda: False
     rt.get_rng_state, rt.set_rng_state = rt._generator_state, lambda new_state: rt._set_generator_state(new_state)
     submodule("random", fork_rng=fork_rng, **{name: getattr(rt, name) for name in ("manual_seed", "seed", "initial_seed", "get_rng_state", "set_rng_state")})
     rt.feature_dropout = lambda input, p, train: F.dropout2d(input, p, train)
@@ -1673,11 +1703,11 @@ def install():
         "__ipow__": at_once("pow_"), "__ilshift__": at_once("bitwise_left_shift_"), "__irshift__": at_once("bitwise_right_shift_"),
         "__array_priority__": 1000, "imag": property(FUNCTIONS["imag"]), "get_device": rt.get_device, "to_dense": lambda self, dtype=None: self.to(dtype) if dtype else self,
         "is_cpu": True, "is_quantized": False, "is_meta": False, "is_nested": False, "is_mkldnn": False, "is_xpu": False, "is_mps": False, "is_sparse_csr": False,
-        "is_shared": lambda self: False, "share_memory_": lambda self: self, "is_distributed": lambda self: False, "output_nr": 0, "volatile": False,
+        "is_shared": lambda self: False, "share_memory_": lambda self: self, "is_distributed": lambda self: False, "volatile": False,
         "hardshrink": lambda self, lambd=0.5: F.hardshrink(self, lambd), "prelu": lambda self, weight: F.prelu(self, weight),
         "new": lambda self, *data: rt.tensor(*data, dtype=self.dtype) if data and not isinstance(data[0], int) else rt.zeros(*data or (0,), dtype=self.dtype),
         "dim_order": lambda self: tuple(range(self.ndim)), "is_set_to": lambda self, other: self is other,
-        "mH": property(adjoint), "retains_grad": property(lambda self: False),
+        "mH": property(adjoint),
     }
     for name, value in operators.items():
         setattr(Tensor, name, value)

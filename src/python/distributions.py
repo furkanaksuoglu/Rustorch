@@ -201,21 +201,18 @@ class ExponentialFamily(Distribution):
 
     def normalizer_slopes(self):
         """The natural parameters, the logarithm of the normalizer, and its derivatives."""
+        natural = self._natural_params
+        records = tracked(*natural)
         with enable_grad():
-            params = [param.detach().clone().requires_grad_() for param in self._natural_params]
+            params = [param.view_as(param) if records and param.requires_grad else param.detach().requires_grad_() for param in natural]
             total = self._log_normalizer(*params)
-            slopes = rt.autograd.grad(total.sum(), params)
-        return [param.detach() for param in params], total.detach(), slopes
-
-    def without_slope(self, result, name):
-        """An error in `backward` for the parameters here, because that needs gradients of gradients, which are missing."""
-        parameter = next((param for param in self._natural_params if tracked(param)), None)
-        return result if parameter is None else result._without_derivative(parameter, name)
+            slopes = rt.autograd.grad(total.sum(), params, create_graph=records)
+        return (params, total, slopes) if records else ([param.detach() for param in params], total.detach(), slopes)
 
     def entropy(self):
         params, total, slopes = self.normalizer_slopes()
         parts = sum(sum_rightmost(param * slope, len(self.event_shape)) for param, slope in zip(params, slopes))
-        return self.without_slope(total - self._mean_carrier_measure - parts, "ExponentialFamily.entropy")
+        return total - self._mean_carrier_measure - parts
 
 
 # Numbers with a place and a size
@@ -2204,7 +2201,7 @@ def kl_exponential_family(p, q):
     params, total, slopes = p.normalizer_slopes()
     others = q._natural_params
     parts = sum(sum_rightmost((other - param) * slope, len(q.event_shape)) for param, other, slope in zip(params, others, slopes))
-    return p.without_slope(q._log_normalizer(*others) - total - parts, "kl_divergence")
+    return q._log_normalizer(*others) - total - parts
 
 
 # Names

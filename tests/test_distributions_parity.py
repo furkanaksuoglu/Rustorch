@@ -133,12 +133,12 @@ def test_probabilities(case):
     compare(case, lambda lib, d: d.log_prob(samples_of(lib, case, dtype="float32")), 1e-3, 1e-2, "float32")
 
 
-@pytest.mark.parametrize("case", CASES, ids=NAMES)
+# Of `Wishart`, PyTorch draws good samples again and keeps the wrong ones.
+SAME_SAMPLES = [(case, name) for case, name in zip(CASES, NAMES) if case[0] not in OTHER_GENERATOR | {"Wishart"}]
+
+
+@pytest.mark.parametrize("case", [case for case, _ in SAME_SAMPLES], ids=[name for _, name in SAME_SAMPLES])
 def test_samples_of_the_same_seed(case):
-    if case[0] in OTHER_GENERATOR:
-        pytest.skip("PyTorch has another random generator here")
-    if case[0] == "Wishart":
-        pytest.skip("PyTorch draws good samples again and keeps the wrong ones")
     for shape in ((4,), (2, 3)):
         compare(case, lambda lib, d: d.sample(shape), 1e-9)
         compare(case, lambda lib, d: d.rsample(shape), 1e-9, 5e-3)  # PyTorch's slopes of gamma samples have few digits.

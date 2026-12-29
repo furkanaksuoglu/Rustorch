@@ -164,10 +164,14 @@ def test_eigenvalues_that_need_many_rounds():
 
 
 def test_numbers_that_are_not_finite():
-    lost = numpy.array([[0.0, 1.0], [math.nan, 1.0]])
-    agree(lambda lib, x: [lib.linalg.det(x), lib.linalg.slogdet(x).logabsdet, lib.linalg.inv(x)], lost, gradients=False)
-    batch = numpy.stack([numpy.eye(3), numpy.eye(3) * math.nan, numpy.eye(3)])
-    agree(lambda lib, x, y: [lib.linalg.lstsq(x, y).solution], batch, numbers(3, 3, 2), gradients=False)
+    """Without PyTorch: what it does with them depends on the system, up to an internal error."""
+    lost = rustorch.tensor([[0.0, 1.0], [math.nan, 1.0]])
+    for result in (rustorch.linalg.det(lost), rustorch.linalg.slogdet(lost).logabsdet, rustorch.linalg.inv(lost)):
+        assert bool(result.isnan().all())
+    one, y = rustorch.eye(3, dtype=rustorch.float64), rustorch.tensor(numbers(3, 3, 2))
+    solution = rustorch.linalg.lstsq(rustorch.stack([one, one * math.nan, one]), y).solution
+    assert bool(solution[1].isnan().all())
+    assert rustorch.allclose(solution[::2], y[::2])
 
 
 def test_names_of_arguments():

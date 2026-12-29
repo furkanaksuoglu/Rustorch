@@ -43,6 +43,11 @@ pub fn no_grad<R>(body: impl FnOnce() -> R) -> R {
 /// The values that a derivative needs, until `backward` uses them up.
 pub(crate) type Saved = Mutex<Option<[Option<Tensor>; 2]>>;
 
+/// Turns the gradient of a result into those of its inputs.
+#[cfg(feature = "python")]
+pub(crate) type Function =
+    Arc<dyn Fn(&Tensor) -> Result<Vec<Option<Tensor>>, TensorError> + Send + Sync>;
+
 /// How a node turns the gradient of its result into the gradients of its inputs.
 pub(crate) enum Rule {
     /// A tensor the user marked; its gradient is kept instead of passed on.
@@ -94,6 +99,9 @@ pub(crate) enum Rule {
     Slice(usize, Vec<usize>),
     /// `conv2d` with this many groups, saving the filters and the images.
     Convolution(Windows, usize, Saved),
+    /// A formula in Python.
+    #[cfg(feature = "python")]
+    Function(Mutex<Option<Function>>),
     /// The function with this name has no derivative, which only matters for `backward`.
     Missing(String),
     /// Cutting images into patches for `conv2d`.
@@ -737,6 +745,16 @@ impl Node {
                     inverse[input_dim] = result_dim as isize;
                 }
                 vec![Some(gradient.permute(&inverse)?)]
+            }
+            #[cfg(feature = "python")]
+            Rule::Function(function) => {
+                let gradients = take_saved(function, retain_graph, Arc::clone)?(&gradient)?;
+                if gradients.len() != self.inputs.len() {
+                    return Err(TensorError(
+                        "internal error: a formula has the wrong size".into(),
+                    ));
+                }
+                gradients
             }
             Rule::Missing(name) => {
                 return Err(TensorError(format!(

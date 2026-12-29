@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — Linear algebra
+
+- `rustorch.linalg` with all functions of PyTorch except `eig` and `eigvals`, whose results are complex numbers: equations (`solve`, `lstsq`, `solve_triangular`, `lu_solve`, `ldl_solve`), decompositions (`svd`, `eigh`, `qr`, `lu`, `cholesky`, `ldl_factor`), `inv`, `pinv`, `det`, `slogdet`, `matrix_exp`, `matrix_rank`, `cond`, all matrix norms and others. They work on batches, and have gradients wherever PyTorch has them.
+- The older names, also as methods: `inverse`, `det`, `logdet`, `svd`, `qr`, `cholesky`, `cholesky_solve`, `lu`, `lu_unpack`, `triangular_solve`, `geqrf`, `ormqr`, `pinverse`, `matrix_exp`, and `svd_lowrank`, `pca_lowrank` and `lobpcg`. `matrix_power` takes negative exponents, and `norm` takes `"nuc"`.
+- `nn.utils.parametrizations.orthogonal` keeps the weights of a layer orthogonal while it is trained.
+- Different from PyTorch: the vectors of `svd` and `eigh` can have the opposite sign, which is just as correct. Both compute in `float64` and round the result.
+- Different from PyTorch: the gradient of `det` is also right for a matrix with one zero on the diagonal, where PyTorch 2.9.1 can return 0. `cholesky_solve` and `cholesky_inverse` give no gradient to the half of the triangle that they do not read. `cond` has a gradient for all norms. `lobpcg` computes all eigenvalues exactly and ignores the options for approximations. `svdvals`, `pinv`, `matrix_rank` and `cond` always raise `LinAlgError` for numbers that are not finite; PyTorch sometimes returns a number. `matrix_exp` refuses half precision, where PyTorch 2.9.1 returns wrong numbers.
+
 ## Unreleased — All number types
 
 - Tensors can be `uint8`, `int8`, `int16`, `int32`, `uint16`, `uint32`, `uint64`, `float16` and `bfloat16`, with PyTorch's rules for mixed types, overflow and rounding. They need as little memory as in PyTorch. As there, `uint16`, `uint32` and `uint64` have only the basic operations.

@@ -448,12 +448,12 @@ def tensor_any(self, dim=None, keepdim=False):
 
 @in_single
 def norm(self, p=2, dim=None, keepdim=False, *, dtype=None):
+    if not self.is_floating_point():
+        raise RuntimeError(f"linalg.vector_norm: Expected a floating point or complex tensor as input. Got {self.dtype}")
     x = self if dtype is None else self.to(dtype)
     if p == "nuc":
-        raise NotImplementedError("the nuclear norm needs singular values, which Rustorch does not have yet")
+        return rt.linalg.matrix_norm(x, p, tuple(range(x.ndim)) if dim is None else dim, keepdim)
     p = 2 if p in (None, "fro") else p
-    if not x.is_floating_point():
-        raise RuntimeError(f"linalg.vector_norm: Expected a floating point or complex tensor as input. Got {x.dtype}")
     if p in (math.inf, -math.inf):
         return x.abs().amax(dim, keepdim) if p > 0 else x.abs().amin(dim, keepdim)
     if p == 1:

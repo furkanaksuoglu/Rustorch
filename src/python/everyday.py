@@ -7,7 +7,7 @@ import types
 import warnings
 
 import rustorch._native as rt
-from rustorch import _blocks, _data, _functional, _functions, _helpers, _layers, _modules, _operations, _optim, _sequences, _tensors
+from rustorch import _blocks, _data, _functional, _functions, _helpers, _layers, _linalg, _modules, _operations, _optim, _sequences, _tensors
 from rustorch._files import load, save
 from rustorch._tensors import no_grad, submodule
 
@@ -57,13 +57,6 @@ def set_default_dtype(d):
     if d not in _tensors.DTYPES or not _tensors.DTYPES[d].is_floating_point:
         raise TypeError("only floating-point types are supported as the default type")
     rt._set_default_dtype(d)
-
-
-def frobenius(input, ord=None, dim=None, keepdim=False):
-    """`linalg.norm` for vectors, and for matrices without `ord`."""
-    if ord not in (None, "fro") and dim is None and input.ndim != 1:
-        raise NotImplementedError(f"linalg.norm of a matrix with ord={ord} is not supported")
-    return input.norm(2 if ord is None else ord, dim, keepdim)
 
 
 class Autocast(_tensors.GradMode):
@@ -174,8 +167,6 @@ def install():
     rt.cuda.synchronize, rt.cuda.memory_allocated, rt.cuda.max_memory_allocated = lambda device=None: None, lambda device=None: 0, lambda device=None: 0
     rt.autocast = amp.autocast
     submodule("version", cuda=None)
-    norm = lambda input, ord=None, dim=None, keepdim=False: input.norm(2 if ord is None else ord, dim, keepdim)  # noqa: E731
-    submodule("linalg", vector_norm=norm, norm=frobenius)
     modules = submodule("nn.modules", **{name: value for name, value in vars(rt.nn).items() if isinstance(value, type)})
     for name in "conv batchnorm linear loss pooling activation container dropout normalization module padding sparse rnn transformer".split():
         setattr(modules, name, modules)
@@ -199,6 +190,7 @@ def install():
         setattr(rt, name, tensor_type(name, dtype))
     rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
     _functions.install()
+    _linalg.install()
     _modules.refuse_uninitialized()
     name_functions()
     # `rustorch.nothing` then says where to look.

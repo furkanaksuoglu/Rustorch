@@ -3,9 +3,12 @@
 import copy
 import io
 import pickle
+import struct
 import sys
 import tracemalloc
 import zipfile
+import zlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy
@@ -450,6 +453,114 @@ def test_files_keep_plain_values_and_shared_memory(tmp_path):
     for value in (len, slice(1), rustorch.nn.Linear, numpy.float64(1)):
         with pytest.raises(TypeError, match="cannot save"):
             rustorch.save({"a": value}, path)
+
+
+def test_files_that_need_much_more_than_their_size():
+    text = b"\x80\x02]."
+    file = io.BytesIO()
+    with zipfile.ZipFile(file, "w") as made:
+        made.writestr("archive/data.pkl", text)
+        made.writestr("archive/byteorder", bytes(2**25), zipfile.ZIP_DEFLATED)
+    tracemalloc.start()
+    try:
+        with pytest.raises(RuntimeError, match="compressed"):
+            rustorch.load(file)
+        assert tracemalloc.get_traced_memory()[1] < 2**20
+    finally:
+        tracemalloc.stop()
+    # Two entries at the same place, the second one inside of the data of the first.
+    inner = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, 0, 0, 33, zlib.crc32(text), len(text), len(text), 16, 0) + b"archive/data.pkl" + text
+    file = io.BytesIO()
+    with zipfile.ZipFile(file, "w") as made:
+        made.writestr("archive/data/0", inner)
+        entry = zipfile.ZipInfo("archive/data.pkl")
+        entry.CRC, entry.file_size, entry.compress_size, entry.header_offset = zlib.crc32(text), len(text), len(text), 30 + 14
+        made.filelist.append(entry)
+        # A second name for the large entry, so that the sizes add up to more than the file.
+        again = zipfile.ZipInfo("archive/data/0")
+        again.CRC, again.file_size, again.compress_size, again.header_offset = zlib.crc32(inner), len(inner), len(inner), 0
+        made.filelist.append(again)
+    with pytest.raises(RuntimeError, match="overlap"):
+        rustorch.load(file)
+
+
+def test_deep_tuples_do_not_crash():
+    def nested(depth, start, end):
+        return archive(b"\x80\x04" + start + b")" + b"\x85" * (depth - 1) + end)
+
+    key = rustorch.load(nested(100, b"}", b"Ns."))
+    assert list(key.values()) == [None]
+    for start, end in ((b"}", b"Ns."), (b"\x8f(", b"\x90."), (b"", b".")):
+        for depth in (101, 1_000_000):
+            with pytest.raises(pickle.UnpicklingError, match="100 tuples"):
+                rustorch.load(nested(depth, start, end))
+    # Also with two and three elements, any number of them, and a tuple from the memo.
+    for wrap in (b"N\x86", b"NN\x87", b"q\x000(Nh\x00Nt"):
+        with pytest.raises(pickle.UnpicklingError, match="100 tuples"):
+            rustorch.load(archive(b"\x80\x02)" + wrap * 100 + b"."))
+    with pytest.raises(pickle.UnpicklingError, match="whole numbers"):
+        rustorch.load(archive(b"\x80\x02" + b"ctorch\nSize\n" * 200 + b")" + b"\x85\x85R" * 200 + b"."))
+
+
+def test_files_cannot_repeat_work_forever():
+    """Each file is small, and took minutes or hundreds of megabytes before."""
+    start, forever = b"\x80\x04", b")" + b"2\x86" * 99  # A tuple with the same tuple twice, 99 times.
+    number = lambda value: b"J" + struct.pack("<i", value)
+    size = 4000
+    storage = b"(X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpu" + number(size) + b"tQ"
+    view = lambda shape: b"ctorch._utils\n_rebuild_tensor_v2\n(" + storage + b"K\x00" + shape + b"K\x01K\x01\x86\x89NtR"
+    column, row = view(number(size) + b"K\x01\x86"), view(b"K\x01" + number(size) + b"\x86")
+    entries = b"(" + b"".join(number(key) + b"N" for key in range(100_000)) + b"u"
+    large = b"\x8b" + struct.pack("<i", 400_000) + b"\x01" * 400_000
+    bad = {
+        "a key": b"}" + forever + b"Ns.", "equal keys": b"}(" + forever + b"N" + forever + b"Nu.", "DICT": b"(" + forever + b"Nd.",
+        "a set": b"\x8f(" + forever + b"\x90.", "OrderedDict": b"ccollections\nOrderedDict\n](" + b"]" + forever + b"aNae\x85R.",
+        "a wide key": b"}(" + b"N" * 200_000 + b"tq\x00Ns" + b"h\x00Ns" * 100_000 + b".",
+        "a large number": b"}" + large + b"q\x00Ns" + b"h\x00Ns" * 100_000 + b".",
+        "a long shape": b"(" + storage + b"q\x02(" + b"K\x01" * 10_000 + b"tq\x03ctorch._utils\n_rebuild_tensor_v2\nq\x04(h\x02K\x00h\x03h\x03\x89Ntq\x050" + b"h\x04h\x05R" * 2000 + b"t.",
+        "ADDITEMS": column + b"(" + row + b"\x90.", "SETITEM": column + b"K\x00Ns.", "SETITEMS": column + b"(K\x00Nu.",
+        "APPEND": column + b"Na.", "APPENDS": column + b"(Ne.",
+        "BUILD": b"(}" + entries + b"q\x01ccollections\nOrderedDict\nq\x02" + b"h\x02)Rh\x01b" * 60 + b"t.",
+        "Counter": b"(}" + entries + b"\x85q\x01ccollections\nCounter\nq\x02" + b"h\x02h\x01R" * 60 + b"t.",
+    }
+    # All of these have the hash 0, so that a dict or a set would compare each with all others.
+    equal = [b"\x8a\x0a" + (key * (2**61 - 1)).to_bytes(10, "little") for key in range(1, 20_000)]
+    wide = b"(" + b"N" * 200_000 + b"t"
+    bad.update({
+        "equal hashes in a dict": b"}(" + b"N".join(equal) + b"Nu.", "in a set": b"\x8f(" + b"".join(equal) + b"\x90.",
+        "in set()": b"c__builtin__\nset\n](" + b"".join(equal) + b"e\x85R.", "in tuples": b"}(" + b"\x85N".join(equal) + b"\x85Nu.",
+        "in the memo": b"]" + b"".join(b"p%d\n" % (key * (2**61 - 1)) for key in range(1, 20_000)) + b".",
+        "BUILD compares": b"(ccollections\nOrderedDict\n)R}" + wide + b"Nsb}" + wide + b"Nsq\x010" + b"h\x01b" * 40_000 + b"t.",
+        "many sets": b"(" + b"\x8f" * 1_000_000 + b"t.", "many dicts": b"(ccollections\nOrderedDict\nq\x010" + b"h\x01)R" * 300_000 + b"t.",
+    })
+    shape = b"(" + large + b"q\x01" + b"h\x01" * 100 + b"t("  # Multiplied, these numbers have 40 MB.
+    bad["a huge shape"] = b"ctorch._utils\n_rebuild_tensor_v2\n(" + storage + b"K\x00" + shape + b"K\x00" * 101 + b"t\x89NtR."
+    for name, data in bad.items():
+        with pytest.raises((pickle.UnpicklingError, RuntimeError, KeyError), match="huge ones|too much memory|cannot change|unexpected|same hash|^112$"):
+            rustorch.load(archive(start + data, bytes(4 * size)))
+            pytest.fail(name)
+    file = io.BytesIO()
+    with zipfile.ZipFile(file, "w") as made:
+        made.writestr("archive/data.pkl", b"\x80\x02].")
+        made.getinfo("archive/data.pkl").compress_size = 200_000_000
+    with pytest.raises(RuntimeError, match="compressed"):
+        rustorch.load(file)
+
+
+def test_large_honest_files(tmp_path):
+    path = tmp_path / "saved.pt"
+    pairs = tuple((index, str(index)) for index in range(100_000))
+    value = {
+        "pairs": pairs, "by pair": dict.fromkeys(pairs, 1), "words": Counter({str(index): index for index in range(200_000)}),
+        "set": set(range(200_000)), "number": 3**100_000, "large keys": {2**64 + key: key for key in range(1000)},
+        "places": {(x, y, z, w): 1 for x in range(-3, 3) for y in range(-3, 3) for z in range(-3, 3) for w in range(-3, 3)},
+        "small": [[key] for key in range(100_000)], "floats": {key / 7: key for key in range(10_000)}, "tensors": [[1.0, 2.0]] * 3,
+    }
+    for writer in (torch, rustorch):
+        writer.save({**value, "tensors": [writer.tensor(row) for row in value["tensors"]]}, path)
+        loaded = rustorch.load(path)
+        loaded["tensors"] = [tensor.tolist() for tensor in loaded["tensors"]]
+        assert loaded == value
 
 
 def archive(data, storage=b"", compression=zipfile.ZIP_STORED):

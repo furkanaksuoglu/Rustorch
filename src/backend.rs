@@ -728,7 +728,8 @@ impl Arith for i64 {
 // The C math library, which `std` links too; its own `erf` is not stable yet. shortcut: one
 // number at a time; write a vector `erf` for f64 if float64 `gelu` must be fast.
 unsafe extern "C" {
-    fn erf(x: f64) -> f64;
+    /// Takes and returns plain numbers, so nothing can go wrong.
+    safe fn erf(x: f64) -> f64;
 }
 
 macro_rules! float_arith {
@@ -886,13 +887,12 @@ macro_rules! float_arith {
     )*};
 }
 
-// SAFETY: this C function takes and returns plain numbers.
 float_arith!(
     f32, single, vecmath::ln, vecmath::sin, vecmath::cos,
     |x, cosine| Some(vecmath::sines(x, cosine)), vecmath::erf, vecmath::normal, vecmath::extremum,
     vecmath::extremes;
-    f64, double, f64::ln, f64::sin, f64::cos, |_, _| None, |x| unsafe { erf(x) },
-    |x| 0.5 * (1.0 + unsafe { erf(x * std::f64::consts::FRAC_1_SQRT_2) }), |_, _| None, |_, _, _| 0
+    f64, double, f64::ln, f64::sin, f64::cos, |_, _| None, erf,
+    |x| 0.5 * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2)), |_, _| None, |_, _, _| 0
 );
 
 /// Functions of `Storage::activation`.
@@ -1854,15 +1854,16 @@ mod accelerate {
         starts: (usize, usize),
     ) -> Option<Storage> {
         let size = len.try_into().ok()?;
-        // SAFETY: both slices have `len` elements, and Accelerate reads only those.
         Some(Storage::Cpu(match (left, right) {
             (Storage::Cpu(CpuData::Float32(left)), Storage::Cpu(CpuData::Float32(right))) => {
                 let (left, right) = (&left[starts.0..][..len], &right[starts.1..][..len]);
+                // SAFETY: both slices have `len` elements, and Accelerate reads only those.
                 let sum = unsafe { cblas_sdot(size, left.as_ptr(), 1, right.as_ptr(), 1) };
                 CpuData::Float32(vec![sum])
             }
             (Storage::Cpu(CpuData::Float64(left)), Storage::Cpu(CpuData::Float64(right))) => {
                 let (left, right) = (&left[starts.0..][..len], &right[starts.1..][..len]);
+                // SAFETY: as above.
                 let sum = unsafe { cblas_ddot(size, left.as_ptr(), 1, right.as_ptr(), 1) };
                 CpuData::Float64(vec![sum])
             }

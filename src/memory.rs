@@ -179,9 +179,9 @@ mod tests {
     fn little_memory_is_kept() {
         let memory = Recycler::new();
         // Never written, so the system does not have to find real memory for these.
-        let blocks: Vec<_> = (0..6)
-            .map(|_| unsafe { memory.alloc(layout(LARGEST)) })
-            .collect();
+        // SAFETY: the size is not 0.
+        let alloc = |_| unsafe { memory.alloc(layout(LARGEST)) };
+        let blocks: Vec<_> = (0..6).map(alloc).collect();
         for block in blocks.into_iter().filter(|block| !block.is_null()) {
             // SAFETY: `alloc` made the block with this layout.
             unsafe { memory.dealloc(block, layout(LARGEST)) };

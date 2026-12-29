@@ -20,6 +20,9 @@ default = []
 # One build works for Python 3.9 and all later versions.
 python = ["dep:pyo3", "pyo3/abi3-py39"]
 
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
 # Compiling the crate as one piece lets the compiler join its generic loops: up to 2x faster.
 codegen-units = 1

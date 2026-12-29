@@ -15,3 +15,4 @@ pytest-ci.xml
 *.safetensors
 /shakespeare.txt
 /mnist/
+.DS_Store

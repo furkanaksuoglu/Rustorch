@@ -688,7 +688,8 @@ def cumulative(input, dim, join, start, dtype):
 
 @both
 def cumsum(input, dim, *, dtype=None):
-    return cumulative(input, dim, lambda a, b: a + b, 0, dtype)
+    input = input.to(dtype) if dtype else input if input.is_floating_point() else input.to("int64")
+    return input._cumsum(dim)
 
 
 @both

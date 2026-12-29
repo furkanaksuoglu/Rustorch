@@ -1,6 +1,10 @@
 //! `exp`, `tanh` and `erf` without branches or calls, so that the compiler turns loops over them
 //! into vector instructions, which the functions of the standard library prevent.
 
+use crate::TensorError;
+use crate::backend::COSTLY;
+use crate::threads::{collect_rows, no_output};
+
 /// a * b + c. Rounds once where the CPU surely has an instruction for that; elsewhere, `mul_add`
 /// would be a slow function call.
 macro_rules! mul_add {
@@ -48,6 +52,15 @@ macro_rules! exponential {
                 // Two steps, because 2^n itself can be too large or too small.
                 let half = n >> 1;
                 (1.0 + p) * power_of_two(half) * power_of_two(n - half)
+            }
+
+            /// `exp` for x up to 0, with 0 instead of numbers below the normal range.
+            #[inline(always)]
+            pub fn exp_below_one(x: $float) -> $float {
+                let lowest = (2 - $bias) as $float * std::$float::consts::LN_2;
+                let (n, p) = reduce(if x < lowest { lowest } else { x });
+                let result = (1.0 + p) * power_of_two(n);
+                if x < lowest { 0.0 } else { result }
             }
 
             /// e^x - 1 without losing digits near 0, for x between -1 and the logarithm of the
@@ -116,6 +129,125 @@ pub fn ln(x: f32) -> f32 {
     // Keeps infinity, and NaN fails both comparisons.
     let result = if x < f32::INFINITY { result } else { x };
     if x < 0.0 { f32::NAN } else { result }
+}
+
+/// The sine of x + `quarters` quarter turns: x = n pi / 2 + r with a whole n and |r| <= pi / 4, and
+/// the polynomials of the Cephes library for the sine and the cosine of r.
+#[inline(always)]
+fn sine(x: f32, quarters: i32) -> f32 {
+    let shifted = mul_add!(x, std::f32::consts::FRAC_2_PI, 12_582_912.0f32);
+    let n = shifted - 12_582_912.0;
+    // pi / 2 in four parts. The first three have so few digits that n times them is exact.
+    let r = x - n * 1.570_312_5;
+    let r = r - n * 4.837_513e-4;
+    let r = r - n * 7.549_533_6e-8;
+    let r = mul_add!(n, -2.563_344e-12_f32, r);
+    let square = r * r;
+    let mut sine = -1.951_529_6e-4f32;
+    sine = mul_add!(sine, square, 8.332_161e-3);
+    sine = mul_add!(sine, square, -0.166_666_55);
+    let sine = mul_add!(sine * square, r, r);
+    let mut cosine = 2.443_315_7e-5f32;
+    cosine = mul_add!(cosine, square, -1.388_731_6e-3);
+    cosine = mul_add!(cosine, square, 4.166_664_6e-2);
+    let cosine = mul_add!(cosine, square * square, mul_add!(square, -0.5f32, 1.0f32));
+    // The whole number is in the low bits.
+    let turns = (shifted.to_bits() as i32).wrapping_add(quarters);
+    let result = if turns & 1 == 0 { sine } else { cosine };
+    f32::from_bits(result.to_bits() ^ ((turns as u32 & 2) << 30))
+}
+
+/// Up to here, `sine` is within about 1 unit in the last place. NaN is not below it.
+const LARGEST_ANGLE: f32 = 8192.0;
+
+pub fn sin(x: f32) -> f32 {
+    if x.abs() < LARGEST_ANGLE {
+        small_sin(x)
+    } else {
+        x.sin()
+    }
+}
+
+#[inline(always)]
+fn small_sin(x: f32) -> f32 {
+    // Keeps the sign of -0.0.
+    if x == 0.0 { x } else { sine(x, 0) }
+}
+
+pub fn cos(x: f32) -> f32 {
+    if x.abs() < LARGEST_ANGLE {
+        sine(x, 1)
+    } else {
+        x.cos()
+    }
+}
+
+/// `sin` or `cos` of each element. Large ones need a function call, which would prevent vector
+/// instructions for all, so blocks without them are handled apart.
+pub fn sines(input: &[f32], cosine: bool) -> Result<Vec<f32>, TensorError> {
+    const BLOCK: usize = 64;
+    collect_rows(
+        (input.len(), BLOCK),
+        no_output(),
+        COSTLY,
+        |first, output, _| {
+            for block in input[first * BLOCK..][..output.len()].chunks(BLOCK) {
+                let small = block
+                    .iter()
+                    .fold(true, |all, x| all & (x.abs() < LARGEST_ANGLE));
+                match (small, cosine) {
+                    (true, false) => output.extend(block.iter().map(|&x| small_sin(x))),
+                    (true, true) => output.extend(block.iter().map(|&x| sine(x, 1))),
+                    (false, false) => output.extend(block.iter().map(|&x| sin(x))),
+                    (false, true) => output.extend(block.iter().map(|&x| cos(x))),
+                };
+            }
+        },
+    )
+}
+
+/// The share of the normal distribution below x: 2^Q(|x|) for negative x, with a polynomial Q
+/// fitted to the logarithm of the share between -5.7 and 0. Within about 3e-7 of the share.
+#[inline(always)]
+pub fn normal(x: f32) -> f32 {
+    const FACTORS: [f32; 9] = [
+        -2.772_108_2e-6,
+        3.862_146_2e-5,
+        -0.000_182_551_06,
+        -0.000_145_861_54,
+        0.007_075_46,
+        -0.052_505_02,
+        -0.459_204_9,
+        -1.151_105_7,
+        -1.0,
+    ];
+    /// 2^r for r between -1/2 and 1/2.
+    const POWERS: [f32; 6] = [
+        0.001_327_648_4,
+        0.009_675_545,
+        0.055_507_13,
+        0.240_221_2,
+        std::f32::consts::LN_2,
+        1.000_000_1,
+    ];
+    const ROUND: f32 = 12_582_912.0;
+    // From here on the result rounds to 0 or 1.
+    let size = x.abs();
+    let size = if size > 5.7 { 5.7 } else { size };
+    let mut q = 0.0f32;
+    for factor in FACTORS {
+        q = mul_add!(q, size, factor);
+    }
+    // The whole number is in the low bits.
+    let shifted = q + ROUND;
+    let r = q - (shifted - ROUND);
+    let mut p = 0.0f32;
+    for factor in POWERS {
+        p = mul_add!(p, r, factor);
+    }
+    let n = shifted.to_bits() as i32 - ROUND.to_bits() as i32;
+    let below = p * f32::from_bits(((n + 127) << 23) as u32);
+    0.5 + (0.5 - below).copysign(x)
 }
 
 /// `erf` = 1 - e^(-x P(x)), with a polynomial P fitted to -ln(erfc(x)) / x between 0 and 4.
@@ -230,6 +362,32 @@ pub fn extremes(_: &mut [f32], _: [&[f32]; 4], _largest: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sines_are_accurate() {
+        // Every 101st float below the limit, and what needs the slow way.
+        let numbers = (0..LARGEST_ANGLE.to_bits() + 2_000)
+            .step_by(101)
+            .map(f32::from_bits);
+        let special = [f32::NAN, f32::INFINITY, f32::MAX, 355.0, -355.0, -0.0, 1e6];
+        let input: Vec<f32> = numbers.flat_map(|x| [x, -x]).chain(special).collect();
+        for (cosine, exact) in [(false, f64::sin as fn(f64) -> f64), (true, f64::cos)] {
+            let result = sines(&input, cosine).unwrap();
+            for (&x, &y) in input.iter().zip(&result) {
+                let exact = exact(x.into());
+                // One unit in the last place is at most this share of a number.
+                let error = (f64::from(y) - exact).abs() / exact.abs().max(1e-30);
+                assert!(
+                    error < 1.5 * f64::from(f32::EPSILON) || exact.is_nan() && y.is_nan(),
+                    "{x}"
+                );
+            }
+            assert_eq!(
+                result[1].to_bits(),
+                if cosine { 1f32 } else { -0f32 }.to_bits()
+            );
+        }
+    }
 
     #[test]
     fn extremes_of_columns() {

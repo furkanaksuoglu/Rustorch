@@ -1066,6 +1066,18 @@ pub(super) fn py_layer_norm(
 }
 
 #[pyfunction]
+pub(super) fn _group_norm(
+    input: PyRef<'_, Tensor>,
+    groups: usize,
+    weight: Option<PyRef<'_, Tensor>>,
+    bias: Option<PyRef<'_, Tensor>>,
+    eps: f64,
+) -> PyResult<Tensor> {
+    let (weight, bias) = (weight.as_deref(), bias.as_deref());
+    Ok(crate::group_norm(&input, groups, weight, bias, eps)?)
+}
+
+#[pyfunction]
 pub(super) fn _attention(
     query: PyRef<'_, Tensor>,
     key: PyRef<'_, Tensor>,

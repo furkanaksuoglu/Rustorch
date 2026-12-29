@@ -157,7 +157,50 @@ fn interpolate2d_mixes_neighbours() {
     }
 }
 
-/// Without gradients, some systems compute a convolution in another way.
+/// Small groups of channels are computed without patches.
+#[test]
+fn groups_give_the_same_with_and_without_gradients() {
+    // Eighths, so that every sum is exact in any order.
+    let eighths = |shape: Vec<usize>, start: usize| {
+        let data = (0..shape.iter().product())
+            .map(|index| ((index * 7 + start) % 23) as f32 / 8.0 - 1.5)
+            .collect();
+        Tensor::from_vec(data, shape).unwrap()
+    };
+    // (groups, filters of each, channels of each, stride, padding, dilation)
+    let cases = [
+        (6, 1, 1, [1, 1], [1, 1], [1, 1]),
+        (6, 2, 1, [2, 1], [2, 0], [1, 2]),
+        (3, 2, 2, [1, 1], [0, 3], [2, 1]),
+        (2, 9, 3, [1, 1], [1, 1], [1, 1]),
+        (6, 1, 1, [1, 2], [1, 1], [1, 1]),
+        (6, 1, 1, [1, 1], [0, 0], [3, 5]),
+        (1, 2, 6, [1, 1], [1, 1], [1, 1]),
+    ];
+    for (groups, filters, channels, stride, padding, dilation) in cases {
+        let options = ConvOptions {
+            stride,
+            padding: Padding::Zeros(padding),
+            dilation,
+            groups,
+        };
+        for [height, width] in [[7, 11], [40, 45]] {
+            let input = eighths(vec![3, groups * channels, height, width], 1);
+            let mut weight = eighths(vec![groups * filters, channels, 3, 3], 4);
+            let without = conv2d_with(&input, &weight, None, options).unwrap();
+            weight.set_requires_grad(true).unwrap();
+            let with = conv2d_with(&input, &weight, None, options).unwrap();
+            assert_eq!(without.shape, with.shape);
+            assert_eq!(
+                without.cpu_values::<f32>().unwrap(),
+                with.cpu_values::<f32>().unwrap(),
+                "{groups} {filters} {channels} {stride:?} {padding:?} {dilation:?}"
+            );
+        }
+    }
+}
+
+/// The gradient must not change how a convolution is computed.
 #[test]
 fn recording_gradients_does_not_change_a_bit() {
     let thirds = |shape: Vec<usize>, start: usize| {
@@ -170,6 +213,9 @@ fn recording_gradients_does_not_change_a_bit() {
     let cases = [
         // A single position.
         ([3, 8, 8], [8, 8], [1, 1], Padding::Zeros([0, 0]), [1, 1]),
+        // Two and three positions.
+        ([9, 8, 9], [8, 8], [1, 1], Padding::Zeros([0, 0]), [1, 1]),
+        ([9, 10, 8], [8, 8], [1, 1], Padding::Zeros([0, 0]), [1, 1]),
         ([5, 6, 7], [3, 3], [1, 1], Padding::Zeros([1, 1]), [1, 1]),
         ([5, 9, 20], [3, 2], [2, 3], Padding::Zeros([1, 0]), [1, 2]),
         ([4, 7, 5], [2, 4], [1, 1], Padding::Same, [3, 1]),
@@ -202,6 +248,73 @@ fn recording_gradients_does_not_change_a_bit() {
                 with.cpu_values::<f32>().unwrap(),
                 "{image:?} {kernel:?} {batch}"
             );
+        }
+    }
+}
+
+/// Compare with the definition, for steps, sizes and groups that take different ways.
+#[test]
+fn convolutions_are_sums_over_the_filter() {
+    // Eighths, so that every sum is exact in any order.
+    let eighths = |len: usize, start: usize| -> Vec<f32> {
+        let number = |index: usize| ((index * 7 + start) % 23) as f32 / 8.0 - 1.5;
+        (0..len).map(number).collect()
+    };
+    // (groups, filters of each, channels of each, stride, padding, dilation)
+    let cases = [
+        (1, 20, 5, [1, 1], [1, 1], [1, 1]),
+        (1, 20, 5, [2, 2], [1, 1], [1, 1]),
+        (1, 13, 2, [1, 3], [0, 2], [2, 1]),
+        (1, 7, 3, [3, 5], [2, 4], [1, 3]),
+        (1, 1, 6, [2, 2], [1, 1], [1, 1]),
+        (4, 1, 1, [2, 2], [1, 1], [1, 1]),
+        (4, 2, 1, [1, 3], [1, 0], [2, 2]),
+        // A single position in each row, with a step that is larger than the image.
+        (4, 1, 1, [1, 90], [1, 1], [1, 1]),
+        (1, 9, 2, [1, 90], [1, 1], [1, 1]),
+        // A single row, with the largest step.
+        (1, 20, 2, [usize::MAX / 2, 1], [1, 1], [1, 1]),
+    ];
+    for (groups, filters, channels, stride, padding, dilation) in cases {
+        for [height, width] in [[7, 11], [9, 34], [12, 65]] {
+            let (batch, image) = (2, groups * channels * height * width);
+            let input = eighths(batch * image, 1);
+            let weight = eighths(groups * filters * channels * 9, 4);
+            let options = ConvOptions {
+                stride,
+                padding: Padding::Zeros(padding),
+                dilation,
+                groups,
+            };
+            let result = conv2d_with(
+                &Tensor::from_vec(input.clone(), vec![batch, groups * channels, height, width])
+                    .unwrap(),
+                &Tensor::from_vec(weight.clone(), vec![groups * filters, channels, 3, 3]).unwrap(),
+                None,
+                options,
+            )
+            .unwrap();
+            let (rows, columns) = (result.shape[2], result.shape[3]);
+            for (index, &value) in result.cpu_values::<f32>().unwrap().iter().enumerate() {
+                let (row, column) = (index / columns % rows, index % columns);
+                let index = index / (rows * columns);
+                let (picture, filter) = (index / (groups * filters), index % (groups * filters));
+                let mut expected = 0.0;
+                for place in 0..channels * 9 {
+                    let channel = filter / filters * channels + place / 9;
+                    let y = row * stride[0] + place / 3 % 3 * dilation[0];
+                    let x = column * stride[1] + place % 3 * dilation[1];
+                    let (y, x) = (y.wrapping_sub(padding[0]), x.wrapping_sub(padding[1]));
+                    if y < height && x < width {
+                        let pixel = picture * image + (channel * height + y) * width + x;
+                        expected += input[pixel] * weight[filter * channels * 9 + place];
+                    }
+                }
+                assert_eq!(
+                    value, expected,
+                    "{groups} {filters} {stride:?} {width} {index}"
+                );
+            }
         }
     }
 }

@@ -26,6 +26,7 @@ mod losses;
 mod memory;
 mod nn;
 mod optim;
+mod order;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod products;
 mod random;
@@ -36,7 +37,8 @@ pub use attention::scaled_dot_product_attention;
 use autograd::Rule;
 pub use autograd::no_grad;
 use backend::{
-    BinaryOp, BroadcastLayout, Change, ReduceOp, SharedStorage, Storage, UnaryOp, reserve,
+    Activation, BinaryOp, BroadcastLayout, Change, ReduceOp, SharedStorage, Storage, UnaryOp,
+    reserve,
 };
 pub use backend::{Comparison, DType, Device, Element};
 pub use conv::{
@@ -45,12 +47,13 @@ pub use conv::{
 };
 pub use losses::Reduction;
 pub use nn::{
-    Embedding, LayerNorm, Linear, RunningStatistics, batch_norm, embedding, layer_norm, linear,
+    Embedding, LayerNorm, Linear, RunningStatistics, batch_norm, embedding, group_norm, layer_norm,
+    linear,
 };
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::manual_seed;
 pub use safetensors::{load_safetensors, save_safetensors};
-use threads::{collect_rows, no_output};
+use threads::{collect_rows, for_matrices, for_rows, no_output};
 pub use threads::{get_num_threads, set_num_threads};
 
 #[cfg(feature = "python")]
@@ -130,6 +133,41 @@ fn axis_offsets(axes: &[(usize, usize)]) -> Result<Vec<usize>, TensorError> {
         offsets = next;
     }
     Ok(offsets)
+}
+
+/// The positions of `true`.
+fn positions_of(flags: &[bool]) -> Result<Vec<i64>, TensorError> {
+    /// How many flags are worth a thread.
+    const PART: usize = 32_768;
+    /// Without branches, which are slow if they follow no pattern.
+    fn positions_in(flags: &[bool], first: i64) -> Result<Vec<i64>, TensorError> {
+        // One more, because each position is written before it is known whether it counts.
+        let count = flags.iter().filter(|&&keep| keep).count();
+        let mut positions = reserve(count + 1)?;
+        positions.resize(count + 1, 0);
+        let mut found = 0;
+        for (position, &keep) in (first..).zip(flags) {
+            positions[found] = position;
+            found += usize::from(keep);
+        }
+        positions.truncate(count);
+        Ok(positions)
+    }
+    if flags.len() <= PART {
+        return positions_in(flags, 0);
+    }
+    let mut parts = vec![Vec::new(); flags.len().div_ceil(PART)];
+    for_matrices((&mut parts, 1), no_output(), 1, |index, part, _| {
+        let first = index * PART;
+        let flags = &flags[first..flags.len().min(first + PART)];
+        part[0] = positions_in(flags, first as i64)?;
+        Ok(())
+    })?;
+    let mut positions = reserve(parts.iter().map(Vec::len).sum())?;
+    parts
+        .iter()
+        .for_each(|part| positions.extend_from_slice(part));
+    Ok(positions)
 }
 
 /// Strides that broadcast a tensor of `shape` and `strides` to `rank` dimensions.
@@ -427,7 +465,7 @@ impl Clone for Tensor {
     fn clone(&self) -> Self {
         let copy = || -> Result<Self, TensorError> {
             Self {
-                storage: Arc::unwrap_or_clone(self.dense()?).into(),
+                storage: Storage::take(self.dense()?)?.into(),
                 offset: 0,
                 node: None,
                 shape: self.shape.clone(),
@@ -715,6 +753,10 @@ impl Tensor {
         if self.strides == dense && fits(len) {
             return Ok(());
         }
+        // One number for all elements, which only `backward` uses, and only for reading.
+        if self.strides.len() == self.ndim() && self.strides.iter().all(|&s| s == 0) && fits(1) {
+            return Ok(());
+        }
         let mut axes: Vec<(usize, usize)> = self
             .strides
             .iter()
@@ -820,7 +862,7 @@ impl Tensor {
         if self.is_contiguous() && self.numel() == self.storage.len() {
             let data = result.dense()?;
             drop(result);
-            self.storage.replace(Arc::unwrap_or_clone(data));
+            self.storage.replace(Storage::take(data)?);
             return Ok(());
         }
         self.assign(&IndexTarget::View(self.alias()), &result)
@@ -990,8 +1032,26 @@ impl Tensor {
     /// `torch.nn.functional.gelu`; float dtypes only. `approximate` uses a faster formula with
     /// `tanh`, as GPT-2 does.
     pub fn gelu(&self, approximate: bool) -> Result<Self, TensorError> {
-        self.require_float("GeluKernelImpl")?;
-        let (output, slopes) = self.dense()?.gelu(approximate, autograd::tracks(&[self]))?;
+        self.activation("GeluKernelImpl", Activation::Gelu { approximate })
+    }
+
+    /// The elements above 0, and the others times `slope`; float dtypes only.
+    pub fn leaky_relu(&self, slope: f64) -> Result<Self, TensorError> {
+        no_grad(|| self.activation("leaky_relu_cpu", Activation::LeakyRelu(slope)))?
+            .recorded(&[self], |_| {
+                Ok(Rule::LeakyRelu(slope, autograd::save(self)?))
+            })
+    }
+
+    /// `x * (x + 3) / 6` between -3 and 3, 0 below and `x` above; float dtypes only.
+    pub fn hardswish(&self) -> Result<Self, TensorError> {
+        self.activation("hardswish_cpu", Activation::HardSwish)
+    }
+
+    fn activation(&self, name: &str, activation: Activation) -> Result<Self, TensorError> {
+        self.require_float(name)?;
+        let tracked = autograd::tracks(&[self]);
+        let (output, slopes) = self.dense()?.activation(activation, tracked)?;
         let new = |storage: Storage| -> Result<Self, TensorError> {
             Ok(Self {
                 storage: storage.into(),
@@ -1719,7 +1779,7 @@ impl Tensor {
                 .recorded(&[self], |_| Ok(Rule::Reshape));
         }
         Self {
-            storage: Arc::unwrap_or_clone(self.dense()?).into(),
+            storage: Storage::take(self.dense()?)?.into(),
             offset: 0,
             node: None,
             strides: layout(&shape)?.1,
@@ -2154,10 +2214,7 @@ impl Tensor {
                                 dim + axis
                             )));
                         }
-                        let mut positions: Vec<i64> = (0..)
-                            .zip(flags)
-                            .filter_map(|(position, &keep)| keep.then_some(position))
-                            .collect();
+                        let mut positions = positions_of(flags)?;
                         let axis = if tensor.ndim() == 0 {
                             (1, 0)
                         } else if (dim + 1..dim + tensor.ndim()).all(|d| {
@@ -2277,6 +2334,26 @@ impl Tensor {
         selected_offsets.resize(count, base);
         for selector in &selectors {
             let (size, stride) = axes[selector.dim];
+            if selector.positions.len() == count {
+                // Every element has its own position, so several threads can share the work.
+                let fits = |&position: &i64| (0..size as i64).contains(&position);
+                if backend::all(&selector.positions, fits)? {
+                    let part = |first: usize, offsets: &mut [usize], _: &mut [()]| {
+                        for (offset, &position) in
+                            offsets.iter_mut().zip(&selector.positions[first..])
+                        {
+                            *offset += position as usize * stride;
+                        }
+                    };
+                    for_rows(
+                        (&mut selected_offsets, 1),
+                        no_output(),
+                        backend::COSTLY,
+                        part,
+                    );
+                    continue;
+                }
+            }
             let strides = compute_strides(&selector.shape)?;
             let strides = broadcast_strides(&selector.shape, &strides, selected.len());
             let lookup: Vec<_> = selected.iter().copied().zip(strides).collect();
@@ -2297,6 +2374,13 @@ impl Tensor {
             }
         }
         let (before, after) = (axis_offsets(&before)?, axis_offsets(&after)?);
+        if (&before[..], &after[..]) == (&[0], &[0]) {
+            return Ok(IndexTarget::Elements {
+                offsets: selected_offsets,
+                shape,
+                rule,
+            });
+        }
         let mut offsets = reserve(before.len() * selected_offsets.len() * after.len())?;
         for outer in &before {
             for middle in &selected_offsets {
@@ -2839,7 +2923,7 @@ impl Tensor {
             if value == 2.0 {
                 return self.square();
             } else if value == 3.0 {
-                return self.square()?.mul(self);
+                return self.activation("pow", Activation::Cube);
             } else if value == 0.5 {
                 return self.sqrt();
             }
@@ -2938,38 +3022,57 @@ impl Tensor {
                 index.shape, self.shape
             )));
         }
-        // The offsets in a contiguous tensor, first with position 0 along `dim`.
-        let strides = layout(&self.shape)?.1;
-        let mut axes: Vec<_> = index
-            .shape
-            .iter()
-            .copied()
-            .zip(strides.iter().copied())
-            .collect();
-        if let Some(axis) = axes.get_mut(dim) {
-            axis.1 = 0;
-        }
+        // The place in a contiguous tensor: first of each row of the index, with position 0 along
+        // `dim`, then of its elements. A tensor without dimensions has the stride 0.
+        let mut strides = layout(&self.shape)?.1;
         let (size, stride) = match self.ndim() {
             0 => (1, 0),
-            _ => (self.shape[dim], strides[dim]),
+            _ => (self.shape[dim], std::mem::take(&mut strides[dim])),
         };
-        let mut offsets = axis_offsets(&axes)?;
-        // An index with one dimension on a tensor without dimensions.
-        offsets.resize(index.numel(), 0);
+        let axes: Vec<_> = index.shape.iter().copied().zip(strides).collect();
+        let (starts, (width, step)) = match axes.split_last() {
+            // There may be a huge number of empty rows.
+            _ if index.numel() == 0 => (Vec::new(), (0, 0)),
+            Some((&last, axes)) => (axis_offsets(axes)?, last),
+            None => (vec![0], (index.numel(), 0)),
+        };
         let positions = index.dense()?;
         let positions = positions.cpu_values::<i64>().unwrap_or_default();
-        for (offset, position) in offsets.iter_mut().zip(positions) {
-            match usize::try_from(*position) {
-                Ok(position) if position < size => *offset += position * stride,
-                _ => {
-                    return Err(TensorError(format!(
-                        "index {position} is out of bounds for dimension {dim} with size {size}"
-                    )));
-                }
-            }
+        // Negative ones are too large as well.
+        let fits = |&position: &i64| (position as u64) < size as u64;
+        if !backend::all(positions, fits)? {
+            let position = positions.iter().find(|&position| !fits(position));
+            return Err(TensorError(format!(
+                "index {} is out of bounds for dimension {dim} with size {size}",
+                position.unwrap_or(&0)
+            )));
         }
+        let row = |row: usize| {
+            let positions = positions[row * width..][..width].iter().enumerate();
+            let start = starts[row];
+            positions
+                .map(move |(column, &position)| start + column * step + position as usize * stride)
+        };
+        let input = self.dense()?;
+        let tracked = autograd::tracks(&[self]);
+        let mut offsets = Vec::new();
+        let storage = if tracked {
+            offsets = collect_rows(
+                (positions.len(), width),
+                no_output(),
+                backend::COSTLY,
+                |first, output, _| {
+                    for index in first..first + output.len() / width {
+                        output.extend(row(index));
+                    }
+                },
+            )?;
+            input.gather(&offsets)?
+        } else {
+            input.gather_rows((positions.len(), width), row)?
+        };
         Self {
-            storage: self.dense()?.gather(&offsets)?.into(),
+            storage: storage.into(),
             offset: 0,
             node: None,
             shape: index.shape.clone(),
@@ -3014,56 +3117,58 @@ impl Tensor {
     /// The elements in order along `dim`, and their positions. Equal elements keep their order, and
     /// NaN counts as the largest.
     pub fn sort(&self, dim: isize, descending: bool) -> Result<(Self, Self), TensorError> {
-        fn order<T: Element + PartialOrd>(
-            values: &[T],
-            len: usize,
-            descending: bool,
-        ) -> Result<Vec<i64>, TensorError> {
-            // Only NaN is not equal to itself.
-            let is_nan = |value: &T| value.partial_cmp(value).is_none();
-            let compare = |a: &T, b: &T| {
-                let nan = || is_nan(a).cmp(&is_nan(b));
-                a.partial_cmp(b).unwrap_or_else(nan)
-            };
-            let mut positions = reserve(values.len())?;
-            for row in values.chunks_exact(len) {
-                let first = positions.len();
-                positions.extend(0..len as i64);
-                positions[first..].sort_by(|&a, &b| {
-                    let (a, b) = (&row[a as usize], &row[b as usize]);
-                    if descending {
-                        compare(b, a)
-                    } else {
-                        compare(a, b)
-                    }
-                });
-            }
-            Ok(positions)
-        }
+        self.first_sorted(dim, descending, usize::MAX)
+    }
+
+    /// The first `count` elements of `sort`, or all if there are fewer, without sorting the rest.
+    pub(crate) fn first_sorted(
+        &self,
+        dim: isize,
+        descending: bool,
+        count: usize,
+    ) -> Result<(Self, Self), TensorError> {
         self.validate()?;
-        if self.numel() == 0 || self.ndim() == 0 {
-            wrap_dim(dim, self.ndim().max(1))?;
-            return Ok((
-                self.alias(),
-                Self::zeros_dtype(self.shape.clone(), DType::Int64)?,
-            ));
+        let axis = wrap_dim(dim, self.ndim().max(1))?;
+        if self.ndim() == 0 {
+            return Ok((self.alias(), Self::zeros_dtype(vec![], DType::Int64)?));
         }
         let rows = self.detach().transpose(dim, -1)?;
-        let (len, storage) = (rows.shape[rows.ndim() - 1], rows.dense()?);
-        let positions = match self.dtype() {
-            DType::Bool => order::<bool>(storage.cpu_values().unwrap_or_default(), len, descending),
-            DType::Int64 => order::<i64>(storage.cpu_values().unwrap_or_default(), len, descending),
-            DType::Float32 => {
-                order::<f32>(storage.cpu_values().unwrap_or_default(), len, descending)
-            }
-            DType::Float64 => {
-                order::<f64>(storage.cpu_values().unwrap_or_default(), len, descending)
-            }
-        }?;
-        let positions = Self::from_vec(positions, rows.shape.clone())?
-            .transpose(dim, -1)?
+        let mut shape = rows.shape.clone();
+        let len = std::mem::take(&mut shape[self.ndim() - 1]);
+        let count = count.min(len);
+        shape[self.ndim() - 1] = count;
+        let positions = if self.numel() == 0 || count == 0 {
+            Vec::new()
+        } else {
+            order::first_positions(&*rows.dense()?, len, count, descending)?
+        };
+        let positions = Self::from_vec(positions, shape)?
+            .transpose(axis as isize, -1)?
             .contiguous()?;
         Ok((self.gather(dim, &positions)?, positions))
+    }
+
+    /// The sums of all elements up to each one along `dim`; no bool tensors.
+    pub fn cumsum(&self, dim: isize) -> Result<Self, TensorError> {
+        self.validate()?;
+        let axis = wrap_dim(dim, self.ndim().max(1))?;
+        self.cumsum_along(axis, false)?
+            .recorded(&[self], |_| Ok(Rule::Cumsum(axis)))
+    }
+
+    fn cumsum_along(&self, dim: usize, reverse: bool) -> Result<Self, TensorError> {
+        let sizes = self.shape.get(dim..).unwrap_or_default();
+        let (len, inner) = match sizes {
+            [len, inner @ ..] if self.numel() > 0 => (*len, inner.iter().product()),
+            _ => (1, 1),
+        };
+        Ok(Self {
+            storage: self.dense()?.cumsum(len, inner, reverse)?.into(),
+            offset: 0,
+            node: None,
+            shape: self.shape.clone(),
+            strides: layout(&self.shape)?.1,
+        })
     }
 
     /// The variance over `dims` (all dimensions when empty): the squared distances from the mean,
@@ -3162,11 +3267,14 @@ impl Tensor {
     /// `self.reciprocal() * scalar`. That rounds twice, so it can differ by one
     /// ulp from the correctly rounded quotient that `torch.div(scalar, self)` gives.
     pub fn rdiv_scalar(&self, scalar: impl Into<Scalar>) -> Result<Self, TensorError> {
-        no_grad(|| self.binary_scalar(Scalar::Int(1), BinaryOp::Div, true))?
+        let result = no_grad(|| self.binary_scalar(Scalar::Int(1), BinaryOp::Div, true))?
             .recorded(&[self], |result| {
                 Ok(Rule::Reciprocal(autograd::save(result)?))
-            })?
-            .mul_scalar(scalar)
+            })?;
+        match scalar.into() {
+            Scalar::Int(1) | Scalar::Float(1.0) => Ok(result),
+            scalar => result.mul_scalar(scalar),
+        }
     }
 
     pub fn __add__(&self, other: &Self) -> Result<Self, TensorError> {

@@ -623,7 +623,9 @@ def log_softmax(input, dim=None, _stacklevel=3, dtype=None):
 
 
 def leaky_relu(input, negative_slope=0.01, inplace=False):
-    return rt.where(input > 0, input, input * negative_slope)
+    if isinstance(negative_slope, rt.Tensor) and negative_slope.requires_grad:
+        raise TypeError("leaky_relu(): argument 'negative_slope' must be Number, not Tensor")
+    return input._leaky_relu(negative_slope)
 
 
 def elu(input, alpha=1.0, inplace=False):
@@ -650,7 +652,7 @@ def hardsigmoid(input, inplace=False):
 
 
 def hardswish(input, inplace=False):
-    return rt.where(input >= 3, input, rt.where(input <= -3, input * 0, input * (input + 3) / 6))
+    return input._hardswish()
 
 
 def softplus(input, beta=1.0, threshold=20.0):

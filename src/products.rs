@@ -24,6 +24,13 @@ const WIDTH: usize = 1024;
 const SHARED: usize = 262_144;
 /// Up to so many products, packing takes longer than it saves.
 const SMALL: usize = 4_096;
+/// A right matrix with up to so many elements is not packed: the threads would have to wait for the
+/// tiles that one of them has written. It has to fit into the L1 cache, which is small on x86.
+const DIRECT: usize = if cfg!(target_arch = "aarch64") {
+    16_384
+} else {
+    8_192
+};
 
 /// Whether this CPU has the instructions. Without them, `mul_add` would be a slow function call.
 pub fn available() -> bool {
@@ -46,6 +53,19 @@ pub trait Float: Arith {
         depths: Range<usize>,
         columns: Range<usize>,
     );
+    /// `add_image_tiles` with tiles of `COLUMNS`.
+    ///
+    /// # Safety
+    ///
+    /// Only on CPUs on which `products` are `available`.
+    unsafe fn add_image_tiles(
+        output: &mut [Self],
+        left: &[Self],
+        first: (usize, usize),
+        positions: &Positions<'_, Self>,
+    );
+    /// `add_direct` with tiles of `COLUMNS`.
+    fn add_direct(output: &mut [Self], left: &[Self], right: &[Self], sizes: [usize; 3]);
     /// `add_packed` with tiles of `COLUMNS`.
     fn add_packed(
         output: &mut [Self],
@@ -71,6 +91,19 @@ macro_rules! float {
                 columns: Range<usize>,
             ) {
                 pack::<Self, $columns>(packed, values, steps, depths, columns);
+            }
+            #[allow(unused_unsafe)]
+            unsafe fn add_image_tiles(
+                output: &mut [Self],
+                left: &[Self],
+                first: (usize, usize),
+                positions: &Positions<'_, Self>,
+            ) {
+                // SAFETY: the caller has checked the instructions.
+                unsafe { add_image_tiles::<Self, $columns>(output, left, first, positions) }
+            }
+            fn add_direct(output: &mut [Self], left: &[Self], right: &[Self], sizes: [usize; 3]) {
+                add_direct::<Self, $columns>(output, left, right, sizes);
             }
             fn add_packed(
                 output: &mut [Self],
@@ -130,6 +163,55 @@ fn pack<T: Float, const SIZE: usize>(
     }
 }
 
+/// Add the product of two packed tiles to `sums`. A function of its own, so that the compiler has
+/// enough registers for all sums.
+#[inline(never)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_tile<T: Float, const COLUMNS: usize>(
+    sums: &mut [[T; COLUMNS]; ROWS],
+    left: &[[T; ROWS]],
+    right: &[[T; COLUMNS]],
+) {
+    let mut local = *sums;
+    for (left, right) in left.iter().zip(right) {
+        add_step(&mut local, left, right);
+    }
+    *sums = local;
+}
+
+/// `add_tile` with the right rows at the `offsets` in an image.
+#[inline(never)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_image_tile<T: Float, const COLUMNS: usize>(
+    sums: &mut [[T; COLUMNS]; ROWS],
+    left: &[[T; ROWS]],
+    image: &[T],
+    offsets: &[usize],
+) {
+    let mut local = *sums;
+    for (left, &offset) in left.iter().zip(offsets) {
+        let Some(right) = image[offset..].first_chunk() else {
+            unreachable!("the image has more elements than needed");
+        };
+        add_step(&mut local, left, right);
+    }
+    *sums = local;
+}
+
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_step<T: Float, const COLUMNS: usize>(
+    sums: &mut [[T; COLUMNS]; ROWS],
+    left: &[T; ROWS],
+    right: &[T; COLUMNS],
+) {
+    for (sums, &factor) in sums.iter_mut().zip(left) {
+        for (sum, &value) in sums.iter_mut().zip(right) {
+            *sum = factor.mul_add(value, *sum);
+        }
+    }
+}
+
 /// Add the product of packed tiles to the given columns of `output`, whose rows have `n` numbers.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 fn add_tiles<T: Float, const COLUMNS: usize>(
@@ -148,42 +230,247 @@ fn add_tiles<T: Float, const COLUMNS: usize>(
         for (rows, left) in output.chunks_mut(ROWS * n).zip(lefts) {
             let (left, _) = left.as_chunks::<ROWS>();
             let mut sums = [[T::ZERO; COLUMNS]; ROWS];
-            for (sums, row) in sums.iter_mut().zip(rows.chunks_exact(n)) {
-                let row = &row[columns.clone()];
-                match row.first_chunk() {
-                    Some(full) => *sums = *full,
-                    None => sums[..row.len()].copy_from_slice(row),
-                }
-            }
-            for (left, right) in left.iter().zip(right) {
-                for (sums, &factor) in sums.iter_mut().zip(left) {
-                    for (sum, &value) in sums.iter_mut().zip(right) {
-                        *sum = factor.mul_add(value, *sum);
-                    }
-                }
-            }
-            for (sums, row) in sums.iter().zip(rows.chunks_exact_mut(n)) {
-                let row = &mut row[columns.clone()];
-                match row.first_chunk_mut() {
-                    Some(full) => *full = *sums,
-                    None => row.copy_from_slice(&sums[..row.len()]),
+            load(&mut sums, rows, n, columns.clone());
+            add_tile(&mut sums, left, right);
+            store(&sums, rows, n, columns.clone());
+        }
+    }
+}
+
+/// The same product row by row, without copies, for the given columns only. Faster for a few rows
+/// and for small matrices.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_rows<T: Float>(
+    output: &mut [T],
+    left: &[T],
+    left_steps: [usize; 2],
+    right: &[T],
+    (n, columns): (usize, Range<usize>),
+) {
+    let k = right.len() / n;
+    for (index, output) in output.chunks_exact_mut(columns.len()).enumerate() {
+        let factor = |row: usize| left[index * left_steps[1] + row * left_steps[0]];
+        add_scaled(output, k, factor, |row| &right[row * n..][columns.clone()]);
+    }
+}
+
+/// Add `factor(index) * row(index)` for each index below `count` to `sums`, in order.
+#[inline]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_scaled<'a, T: Float>(
+    sums: &mut [T],
+    count: usize,
+    factor: impl Fn(usize) -> T,
+    row: impl Fn(usize) -> &'a [T],
+) {
+    // Four rows at once, so that the sums are read and written less often.
+    let blocks = count / 4 * 4;
+    for first in (0..blocks).step_by(4) {
+        let [a, b, c, d]: [T; 4] = std::array::from_fn(|i| factor(first + i));
+        let [w, x, y, z]: [&[T]; 4] = std::array::from_fn(|i| row(first + i));
+        for ((((sum, &w), &x), &y), &z) in sums.iter_mut().zip(w).zip(x).zip(y).zip(z) {
+            *sum = d.mul_add(z, c.mul_add(y, b.mul_add(x, a.mul_add(w, *sum))));
+        }
+    }
+    for index in blocks..count {
+        let factor = factor(index);
+        for (sum, &value) in sums.iter_mut().zip(row(index)) {
+            *sum = factor.mul_add(value, *sum);
+        }
+    }
+}
+
+/// The right matrix of `add_from_image`: its element in the row `r` and the column of the position
+/// (y, x) is `image[offsets[r] + y * step + x]`.
+pub struct Positions<'a, T> {
+    /// Has `COLUMNS` elements more than needed.
+    pub image: &'a [T],
+    pub offsets: &'a [usize],
+    pub step: usize,
+    pub size: [usize; 2],
+}
+
+/// Add the product of an `m x k` matrix from `pack_left` and the matrix of `positions` to `output`,
+/// with the results of `add_product` but without packing the right matrix.
+#[allow(unused_unsafe)]
+pub fn add_from_image<T: Float>(
+    output: &mut [T],
+    left: &[T],
+    m: usize,
+    positions: &Positions<'_, T>,
+) {
+    let (k, height) = (positions.offsets.len(), m.div_ceil(ROWS) * ROWS);
+    let n = positions.size[0] * positions.size[1];
+    assert!(available() && k > 0 && n > 0);
+    assert_eq!([left.len(), output.len()], [height * k, m * n]);
+    let size = (output, ROWS * n);
+    for_rows(
+        size,
+        no_output(),
+        (SHARED / k).max(1),
+        |first, output, _| {
+            // SAFETY: as for `add_tiles` in `add_packed`.
+            unsafe { T::add_image_tiles(output, left, (first, height), positions) }
+        },
+    );
+}
+
+/// `add_from_image` for some rows of tiles, beginning with number `first`.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_image_tiles<T: Float, const COLUMNS: usize>(
+    output: &mut [T],
+    left: &[T],
+    (first, height): (usize, usize),
+    positions: &Positions<'_, T>,
+) {
+    let [rows, width] = positions.size;
+    for (left, offsets) in left
+        .chunks(height * DEPTH)
+        .zip(positions.offsets.chunks(DEPTH))
+    {
+        let left = &left[first * ROWS * offsets.len()..];
+        for y in 0..rows {
+            for x in (0..width).step_by(COLUMNS) {
+                let image = &positions.image[y * positions.step + x..];
+                let place = y * width + x..y * width + width.min(x + COLUMNS);
+                let lefts = left.chunks_exact(offsets.len() * ROWS);
+                for (output, left) in output.chunks_mut(ROWS * rows * width).zip(lefts) {
+                    let mut sums = [[T::ZERO; COLUMNS]; ROWS];
+                    load(&mut sums, output, rows * width, place.clone());
+                    add_image_tile(&mut sums, left.as_chunks().0, image, offsets);
+                    store(&sums, output, rows * width, place.clone());
                 }
             }
         }
     }
 }
 
-/// The same product row by row, without copies. Faster for a few rows and for small matrices.
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
-fn add_rows<T: Float>(output: &mut [T], n: usize, left: &[T], left_steps: [usize; 2], right: &[T]) {
-    for (index, output) in output.chunks_exact_mut(n).enumerate() {
-        let factors = left[index * left_steps[1]..].iter().step_by(left_steps[0]);
-        for (&factor, right) in factors.zip(right.chunks_exact(n)) {
-            for (sum, &value) in output.iter_mut().zip(right) {
-                *sum = factor.mul_add(value, *sum);
+/// `add_product` for a small right matrix, without packing any of the two.
+fn add_direct<T: Float, const COLUMNS: usize>(
+    output: &mut [T],
+    left: &[T],
+    right: &[T],
+    [m, k, n]: [usize; 3],
+) {
+    assert!(available() && (1..=DEPTH).contains(&k) && n > 0);
+    assert_eq!(
+        [left.len(), right.len(), output.len()],
+        [m * k, k * n, m * n]
+    );
+    let size = (output, ROWS * n);
+    for_rows(
+        size,
+        no_output(),
+        (SHARED / k).max(1),
+        |first, output, _| {
+            let left = &left[first * ROWS * k..];
+            // SAFETY: as for `add_tiles` in `add_packed`.
+            #[allow(unused_unsafe)]
+            unsafe {
+                add_direct_tiles::<T, COLUMNS>(output, left, right, [k, n]);
             }
+        },
+    );
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_direct_tiles<T: Float, const COLUMNS: usize>(
+    output: &mut [T],
+    left: &[T],
+    right: &[T],
+    [k, n]: [usize; 2],
+) {
+    // The last columns, if they do not fill a tile.
+    let full = n - n % COLUMNS;
+    let mut rest = [[T::ZERO; COLUMNS]; DEPTH];
+    let rest = &mut rest.as_flattened_mut()[..k * COLUMNS];
+    if full < n {
+        pack::<T, COLUMNS>(rest, right, [n, 1], 0..k, full..n);
+    }
+    for (rows, left) in output.chunks_mut(ROWS * n).zip(left.chunks(ROWS * k)) {
+        // Rows that are missing in the last tile are not used.
+        let left: [&[T]; ROWS] = std::array::from_fn(|row| {
+            let row = if row * k < left.len() { row } else { 0 };
+            &left[row * k..][..k]
+        });
+        for column in (0..n).step_by(COLUMNS) {
+            let columns = column..n.min(column + COLUMNS);
+            let mut sums = [[T::ZERO; COLUMNS]; ROWS];
+            load(&mut sums, rows, n, columns.clone());
+            if column < full {
+                add_direct_tile(&mut sums, left, &right[column..], n);
+            } else {
+                add_direct_tile(&mut sums, left, rest, COLUMNS);
+            }
+            store(&sums, rows, n, columns);
         }
     }
+}
+
+/// `add_tile` with the rows of a left matrix, and the first columns of a right one with rows of `n`.
+#[inline(never)]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+fn add_direct_tile<T: Float, const COLUMNS: usize>(
+    sums: &mut [[T; COLUMNS]; ROWS],
+    [a, b, c, d, e, f]: [&[T]; ROWS],
+    right: &[T],
+    n: usize,
+) {
+    let mut local = *sums;
+    let left = a.iter().zip(b).zip(c).zip(d).zip(e).zip(f);
+    for ((((((&a, &b), &c), &d), &e), &f), right) in left.zip(right.chunks(n)) {
+        let Some(right) = right.first_chunk() else {
+            unreachable!("every row has all columns");
+        };
+        add_step(&mut local, &[a, b, c, d, e, f], right);
+    }
+    *sums = local;
+}
+
+/// Copy some columns of up to `ROWS` rows of `n` elements into `sums`.
+#[inline(always)]
+fn load<T: Float, const COLUMNS: usize>(
+    sums: &mut [[T; COLUMNS]; ROWS],
+    rows: &[T],
+    n: usize,
+    columns: Range<usize>,
+) {
+    for (sums, row) in sums.iter_mut().zip(rows.chunks_exact(n)) {
+        let row = &row[columns.clone()];
+        match row.first_chunk() {
+            Some(full) => *sums = *full,
+            None => sums[..row.len()].copy_from_slice(row),
+        }
+    }
+}
+
+/// The reverse of `load`.
+#[inline(always)]
+fn store<T: Float, const COLUMNS: usize>(
+    sums: &[[T; COLUMNS]; ROWS],
+    rows: &mut [T],
+    n: usize,
+    columns: Range<usize>,
+) {
+    for (sums, row) in sums.iter().zip(rows.chunks_exact_mut(n)) {
+        let row = &mut row[columns.clone()];
+        match row.first_chunk_mut() {
+            Some(full) => *full = *sums,
+            None => row.copy_from_slice(&sums[..row.len()]),
+        }
+    }
+}
+
+/// Add the products of all `factors` and the parts of `image` that begin at `offsets` to `sums`,
+/// in order.
+#[allow(unused_unsafe)]
+pub fn add_parts<T: Float>(sums: &mut [T], factors: &[T], image: &[T], offsets: &[usize]) {
+    assert!(available());
+    let len = sums.len();
+    let part = |index: usize| &image[offsets[index]..][..len];
+    // SAFETY: `available` has found the instructions. On other CPUs than x86, this is a safe
+    // function.
+    unsafe { add_scaled(sums, factors.len(), |index| factors[index], part) };
 }
 
 /// Add `left @ right` to `output`, for an `m x k` and a `k x n` matrix. A flipped one is stored
@@ -212,8 +499,28 @@ pub fn add_product<T: Float>(
     // ...and the next row and the next column on the right.
     let right_steps = if flipped[1] { [1, k] } else { [n, 1] };
     if (m < ROWS || m * k * n <= SMALL) && (!flipped[1] || n == 1) {
-        // SAFETY: as for `add_tiles` below.
-        unsafe { add_rows(output, n, left, left_steps, right) };
+        // The threads can only share the columns of a single row.
+        let (width, grain) = if m == 1 {
+            (64, (SHARED / k).max(1))
+        } else {
+            (m * n, usize::MAX)
+        };
+        for_rows((output, width), no_output(), grain, |first, output, _| {
+            let first = first * width;
+            let columns = first..first + output.len() / m;
+            // SAFETY: as for `add_tiles` below.
+            unsafe { add_rows(output, left, left_steps, right, (n, columns)) };
+        });
+        return Ok(());
+    }
+    // For a few rows, packing a larger one is not worth it either.
+    let most = if m < 128 && cfg!(target_arch = "aarch64") {
+        4 * DIRECT
+    } else {
+        DIRECT
+    };
+    if flipped == [false; 2] && k <= DEPTH && k * n <= most {
+        T::add_direct(output, left, right, [m, k, n]);
         return Ok(());
     }
     let pack = |tiles: &mut [T], depths, columns| {

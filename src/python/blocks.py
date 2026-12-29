@@ -427,15 +427,13 @@ def unfold(input, kernel_size, dilation=1, padding=0, stride=1):
 
 
 def group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
+    if num_groups < 0:
+        raise RuntimeError(f"Expected num groups to be greater than 0, got {num_groups}")
     if input.ndim < 2 or input.shape[1] % num_groups:
         raise RuntimeError(f"Expected number of channels in input to be divisible by num_groups, but got input of shape {list(input.shape)} and num_groups={num_groups}")
-    parts = input.reshape(input.shape[0], num_groups, -1)
-    if parts.shape[-1] * input.shape[0] <= 1:
+    if math.prod(input.shape) <= num_groups:
         raise ValueError(f"Expected more than 1 value per channel when training, got input size {input.shape}")
-    result = F.layer_norm(parts, (parts.shape[-1],), eps=eps).reshape(*input.shape)
-    shape = (-1,) + (1,) * (input.ndim - 2)
-    result = result if weight is None else result * weight.reshape(*shape)
-    return result if bias is None else result + bias.reshape(*shape)
+    return rt._group_norm(input, num_groups, weight, bias, eps)
 
 
 class GroupNorm(Module):

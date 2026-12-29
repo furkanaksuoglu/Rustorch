@@ -61,6 +61,8 @@ pub(crate) enum Rule {
     Neg,
     /// Saves the input for `abs`, `square` and `log`, otherwise the result.
     Unary(UnaryOp, Saved),
+    /// `leaky_relu` with this slope, saving the input.
+    LeakyRelu(f64, Saved),
     /// A function of each element, saving its slope there.
     Slope(Saved),
     /// `1 / input`, saving the result.
@@ -77,6 +79,8 @@ pub(crate) enum Rule {
     Rows(Mutex<Option<Arc<Vec<usize>>>>),
     /// The input shape with every summed dimension as size 1.
     Sum(Vec<usize>),
+    /// `cumsum` along this dimension.
+    Cumsum(usize),
     Mean(Vec<usize>),
     /// Also the reduced dimension (None for all), and the saved input and result.
     Product(Vec<usize>, Option<usize>, Saved),
@@ -88,6 +92,8 @@ pub(crate) enum Rule {
     Permute(Vec<usize>),
     /// Basic indexing: the result's offset and strides within a contiguous input.
     Slice(usize, Vec<usize>),
+    /// `conv2d` with this many groups, saving the filters and the images.
+    Convolution(Windows, usize, Saved),
     /// Cutting images into patches for `conv2d`.
     Windows(Windows),
     /// Adding up patches to images for `conv_transpose2d`.
@@ -428,15 +434,45 @@ fn combine(
     let storage = kernel(&*gradient.dense()?, &*saved.dense()?)?;
     Ok(Tensor {
         storage: storage.into(),
-        ..gradient.snapshot()?
+        offset: 0,
+        node: None,
+        shape: saved.shape.clone(),
+        strides: layout(&saved.shape)?.1,
     })
 }
 
-/// Repeat a reduction's `gradient`, first given the shape `kept`, over the `input`.
+/// `combine` with a kernel that can use a `gradient` of one number for all elements.
+fn by_element(
+    gradient: &Tensor,
+    saved: &Tensor,
+    kernel: impl Fn(&Storage, &Storage) -> Result<Storage, TensorError>,
+) -> Result<Tensor, TensorError> {
+    let single = gradient.numel() > 1 && gradient.strides.iter().all(|&stride| stride == 0);
+    if !single || gradient.shape != saved.shape {
+        return combine(gradient, saved, kernel);
+    }
+    let number = gradient.view_of(gradient.offset, vec![], vec![]).dense()?;
+    Ok(Tensor {
+        storage: kernel(&number, &*saved.dense()?)?.into(),
+        ..saved.snapshot()?
+    })
+}
+
+/// Repeat a reduction's `gradient`, first given the shape `kept`, over the `input`. A single number
+/// is not copied for each element.
 fn expand(gradient: &Tensor, kept: &[usize], input: &Edge) -> Result<Tensor, TensorError> {
     let gradient = with_shape(gradient, kept)?;
     let strides = gradient.broadcast_strides(input.shape.len())?;
     let values = gradient.storage_as(input.dtype)?;
+    if gradient.numel() == 1 {
+        return Ok(Tensor {
+            storage: values.into(),
+            offset: 0,
+            node: None,
+            shape: input.shape.clone(),
+            strides,
+        });
+    }
     Ok(Tensor {
         storage: values.gather_view(0, &input.shape, &strides)?.into(),
         offset: 0,
@@ -463,6 +499,42 @@ fn sum_to(gradient: Tensor, shape: &[usize]) -> Result<Tensor, TensorError> {
         .map(|dim| dim as isize)
         .collect();
     with_shape(&gradient.sum_dims(&dims, true)?, shape)
+}
+
+/// `gradient * other` for an input that may have been broadcast. If each of its numbers was
+/// multiplied by many that follow each other, this adds up the products as they are made.
+fn product_to(gradient: &Tensor, other: &Tensor, edge: &Edge) -> Result<Tensor, TensorError> {
+    let shape = &gradient.shape;
+    // The dimensions that were not broadcast must be next to each other.
+    let kept = shape.len().checked_sub(edge.shape.len()).and_then(|added| {
+        let kept = |&dim: &usize| dim >= added && edge.shape[dim - added] != 1;
+        let first = (0..shape.len()).find(kept)?;
+        let last = (0..shape.len()).rfind(kept)?;
+        let same = (first..=last).all(|dim| edge.shape[dim - added] == shape[dim]);
+        same.then_some(first..last + 1)
+    });
+    if let Some(kept) = kept
+        && other.shape == *shape
+        && gradient.dtype() == edge.dtype
+        && other.dtype() == edge.dtype
+        && gradient.is_contiguous()
+        && gradient.numel() > 0
+    {
+        let run: usize = shape[kept.end..].iter().product();
+        let count: usize = shape[kept].iter().product();
+        if run >= 32 {
+            let sums = gradient.dense()?;
+            let sums = sums.sum_products(&*other.dense()?, run, count)?;
+            return Ok(Tensor {
+                storage: sums.into(),
+                offset: 0,
+                node: None,
+                shape: edge.shape.clone(),
+                strides: layout(&edge.shape)?.1,
+            });
+        }
+    }
+    gradient.mul(other)
 }
 
 fn with_shape(tensor: &Tensor, shape: &[usize]) -> Result<Tensor, TensorError> {
@@ -588,6 +660,14 @@ impl Node {
         let one = |value: Option<Tensor>| {
             value.ok_or_else(|| TensorError("internal error: a saved value is missing".into()))
         };
+        // These rules can use one number for all elements, see `expand`. Others may read the
+        // gradient several times.
+        let gradient = match &self.rule {
+            Rule::Copy | Rule::Add | Rule::Sub | Rule::Neg => gradient,
+            Rule::Mul(_) | Rule::Slope(_) | Rule::Unary(..) | Rule::LeakyRelu(..) => gradient,
+            _ if gradient.is_contiguous() => gradient,
+            _ => gradient.snapshot()?,
+        };
         Ok(match &self.rule {
             Rule::Leaf(_) => Vec::new(),
             Rule::Copy => vec![Some(gradient)],
@@ -598,10 +678,11 @@ impl Node {
             }
             Rule::Mul(saved) => {
                 let [left, right] = take(saved)?;
-                vec![
-                    right.map(|right| gradient.mul(&right)).transpose()?,
-                    left.map(|left| gradient.mul(&left)).transpose()?,
-                ]
+                let part = |other: Option<Tensor>, edge: &Edge| {
+                    let part = other.map(|other| product_to(&gradient, &other, edge));
+                    part.transpose()
+                };
+                vec![part(right, &self.inputs[0])?, part(left, &self.inputs[1])?]
             }
             Rule::Matmul(saved) => matmul_gradients(&gradient, &self.inputs, take(saved)?)?,
             Rule::Attention(sizes, saved) => {
@@ -676,6 +757,56 @@ impl Node {
                     .add_rows(&rows, input.shape[1..].iter().product(), result.numel())?
                     .into();
                 vec![Some(result)]
+            }
+            Rule::Convolution(windows, groups, saved) => {
+                // A convolution is a matrix product with the patches of the images.
+                let [weight, images] = take(saved)?;
+                let [filters, patch] = {
+                    let shape = &self.inputs[0].shape;
+                    [shape[0], shape[1..].iter().product()]
+                };
+                let positions = windows.output.iter().product();
+                let (batch, groups) = (windows.batch, *groups);
+                let mut shapes = [
+                    vec![filters / groups, patch],
+                    vec![batch, patch, positions],
+                    vec![batch, filters / groups, positions],
+                ];
+                if groups > 1 {
+                    shapes[0].insert(0, groups);
+                    shapes[1].insert(1, groups);
+                    shapes[2].insert(1, groups);
+                }
+                let patches = |images: Tensor| -> Result<Tensor, TensorError> {
+                    with_shape(&crate::conv::patches(&images, *windows)?, &shapes[1])
+                };
+                let saved = [
+                    weight
+                        .map(|weight| with_shape(&weight, &shapes[0]))
+                        .transpose()?,
+                    images.map(patches).transpose()?,
+                ];
+                let edges = [0, 1].map(|index| Edge {
+                    node: self.inputs[index].node.clone(),
+                    shape: shapes[index].clone(),
+                    dtype: self.inputs[index].dtype,
+                });
+                let gradient = with_shape(&gradient, &shapes[2])?;
+                let mut gradients = matmul_gradients(&gradient, &edges, saved)?.into_iter();
+                let weight = gradients.next().flatten();
+                let patches = gradients.next().flatten();
+                let input = &self.inputs[1];
+                let images = |patches: Tensor| {
+                    let mut result = Tensor::zeros_dtype(input.shape.clone(), input.dtype)?;
+                    result.storage = patches.dense()?.add_windows(windows)?.into();
+                    Ok::<_, TensorError>(result)
+                };
+                vec![
+                    weight
+                        .map(|weight| with_shape(&weight, &self.inputs[0].shape))
+                        .transpose()?,
+                    patches.map(images).transpose()?,
+                ]
             }
             Rule::Windows(windows) => {
                 let input = &self.inputs[0];
@@ -812,10 +943,17 @@ impl Node {
             }
             Rule::Unary(operation, saved) => {
                 let [value, _] = take(saved)?;
-                vec![Some(combine(
+                let value = one(value)?;
+                vec![Some(by_element(&gradient, &value, |gradient, saved| {
+                    gradient.unary_gradient(saved, *operation)
+                })?)]
+            }
+            Rule::LeakyRelu(slope, saved) => {
+                let [input, _] = take(saved)?;
+                vec![Some(by_element(
                     &gradient,
-                    &one(value)?,
-                    |gradient, saved| gradient.unary_gradient(saved, *operation),
+                    &one(input)?,
+                    |gradient, input| gradient.leaky_relu_gradient(input, *slope),
                 )?)]
             }
             Rule::Softmax { dim, log, result } => {
@@ -839,6 +977,7 @@ impl Node {
                 let result = one(result)?;
                 vec![Some(gradient.neg()?.mul(&result.mul(&result)?)?)]
             }
+            Rule::Cumsum(dim) => vec![Some(gradient.cumsum_along(*dim, true)?)],
             Rule::Sum(kept) => vec![Some(expand(&gradient, kept, &self.inputs[0])?)],
             Rule::Product(kept, dim, saved) => {
                 let [input, result] = take(saved)?;
@@ -865,8 +1004,8 @@ impl Node {
                 let size = |shape: &[usize]| shape.iter().product::<usize>();
                 // The number of elements in each mean; an empty input has no gradients.
                 let count = size(&input.shape).checked_div(size(kept)).unwrap_or(1);
-                let gradient = expand(&gradient, kept, input)?;
-                vec![Some(gradient.div_scalar(count as i64)?)]
+                let gradient = gradient.div_scalar(count as i64)?;
+                vec![Some(expand(&gradient, kept, input)?)]
             }
         })
     }

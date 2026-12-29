@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Many faster operations
+
+- `topk`, `sort`, `argsort`, `gather`, `cumsum`, selecting with a mask, `sin`, `cos`, `gelu`, `x ** 3`, `leaky_relu`, `hardswish`, `cat` and `stack` of whole tensors, global average pooling, sums over the image dimensions, and convolutions with `groups` and few channels in each are several times faster. `topk` of 1024 rows of 1024 numbers was 49 times slower than PyTorch on a Mac with 4 threads and is now faster than PyTorch.
+- On Linux and Windows, convolutions and small matrix products are faster, and the product of a matrix and a vector is up to 4 times faster. On a Mac, the product of two vectors is about 40 times faster.
+- `LayerNorm` and `GroupNorm` are faster without gradients, and large tensors are copied with several threads.
+- Threads no longer go to sleep between two operations that follow each other closely.
+- The last digits of these results can differ from before. They still do not depend on the number of threads. `gelu` is more accurate than before.
+- `leaky_relu` and `hardswish` of integers are an error now, as in PyTorch.
+
 ## Unreleased — Packages for `pip install rustorch`
 
 - One package for each system works with Python 3.9 and all later versions: macOS (Apple and Intel), Linux (Intel/AMD and ARM, glibc 2.17 or later) and Windows (Intel/AMD). A workflow builds them, installs them on systems without using Rust, and runs the examples. It does not publish them.

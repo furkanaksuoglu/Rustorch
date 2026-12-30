@@ -2,6 +2,7 @@
 
 use crate::TensorError;
 use crate::complex::{self, Complex, Complex32, Complex64, Complex128};
+use crate::fused::Places;
 use crate::half::{Bf16, F16};
 use crate::products;
 use crate::sparse::Parts;
@@ -3003,6 +3004,72 @@ fn sparse_products<T: Arith>(
     Ok(output)
 }
 
+/// Two sparse matrices by rows, for their product.
+#[cfg(feature = "python")]
+pub(super) struct Factors<'a> {
+    /// Where the values of each row that is not empty begin on the left.
+    pub rows: &'a [usize],
+    /// The column of each value on the left.
+    pub columns: &'a [i64],
+    /// Where the values of each row begin on the right, and the end of the last one.
+    pub starts: &'a [i64],
+    /// The column of each value on the right.
+    pub targets: &'a [i64],
+}
+
+/// The columns and the values of some rows of a product, and how many each row has.
+#[cfg(feature = "python")]
+type Rows<T> = (Vec<T>, Vec<usize>, Vec<i64>);
+
+#[cfg(feature = "python")]
+fn sparse_product<T: Arith>(
+    left: &[T],
+    right: &[T],
+    factors: &Factors<'_>,
+) -> Result<Rows<T>, TensorError> {
+    let places = |column: i64| {
+        let column = column as usize;
+        factors.starts[column] as usize..factors.starts[column + 1] as usize
+    };
+    let work: usize = factors.columns.iter().map(|&x| places(x).len()).sum();
+    let count = factors.rows.len();
+    let blocks = parts_of(work, COSTLY).min(count).max(1) * 4;
+    let mut parts: Vec<Rows<T>> = Vec::new();
+    parts.resize_with(blocks, Default::default);
+    for_matrices((&mut parts, 1), no_output(), 1, |block, part, _| {
+        let (values, counts, columns) = &mut part[0];
+        let mut row: Vec<(i64, T)> = Vec::new();
+        for index in block * count / blocks..(block + 1) * count / blocks {
+            let end = factors.rows.get(index + 1).copied();
+            let line = factors.rows[index]..end.unwrap_or(left.len());
+            row.clear();
+            for (&column, &value) in factors.columns[line.clone()].iter().zip(&left[line]) {
+                let places = places(column);
+                let pairs = factors.targets[places.clone()].iter().zip(&right[places]);
+                row.extend(pairs.map(|(&target, &other)| (target, value.mul(other))));
+            }
+            // Products for the same place keep their order, so the sum is always the same.
+            row.sort_by_key(|&(target, _)| target);
+            let before = columns.len();
+            for same in row.chunk_by(|a, b| a.0 == b.0) {
+                let sum = same[1..].iter().fold(same[0].1, |sum, x| sum.add(x.1));
+                columns.push(same[0].0);
+                values.push(sum);
+            }
+            counts.push(columns.len() - before);
+        }
+        Ok(())
+    })?;
+    let total = parts.iter().map(|part| part.0.len()).sum();
+    let mut all = (reserve(total)?, reserve(count)?, reserve(total)?);
+    for (values, counts, columns) in &parts {
+        all.0.extend_from_slice(values);
+        all.1.extend_from_slice(counts);
+        all.2.extend_from_slice(columns);
+    }
+    Ok(all)
+}
+
 /// `keep_dtype` for kernels that calculate, in `DType::wide`.
 macro_rules! calculate {
     ($storage:expr, $values:ident => $body:expr) => {{
@@ -3786,19 +3853,38 @@ impl Storage {
         }))
     }
 
-    /// The elements at the places `row(index)`, for `len` elements in rows of `width`.
-    pub fn gather_rows<I: ExactSizeIterator<Item = usize>>(
+    /// The values of the product of two sparse matrices with the values `self` and `right`, how many
+    /// each row of `factors` has, and their columns.
+    #[cfg(feature = "python")]
+    pub fn sparse_product(
         &self,
-        (len, width): (usize, usize),
-        row: impl Fn(usize) -> I + Sync,
-    ) -> Result<Self, TensorError> {
-        Ok(keep_dtype!(self, input => {
-            collect_rows((len, width), no_output(), COSTLY, |first, output, _| {
-                for index in first..first + output.len() / width {
-                    output.extend(row(index).map(|place| input[place]));
-                }
-            })?
-        }))
+        right: &Self,
+        factors: &Factors<'_>,
+    ) -> Result<(Self, Vec<usize>, Vec<i64>), TensorError> {
+        let (counts, columns);
+        let right = right.cast(right.dtype().wide())?;
+        let values = calculate!(self, left => {
+            let right = right.cpu_values().ok_or_else(not_wide)?;
+            let values;
+            (values, counts, columns) = sparse_product(left, right, factors)?;
+            values
+        });
+        Ok((values, counts, columns))
+    }
+
+    /// The elements at `places`. None if one of them is out of range.
+    pub fn gather_places(&self, places: &Places) -> Result<Option<Self>, TensorError> {
+        Ok(Some(keep_dtype!(self, input => {
+            let Some(output) = places.read(input)? else {
+                return Ok(None);
+            };
+            output
+        })))
+    }
+
+    /// The reverse of `gather_places`: `len` zeros, to which the elements of `self` are added.
+    pub fn add_places(&self, places: &Places, len: usize) -> Result<Self, TensorError> {
+        Ok(calculate!(self, values => places.add(values, len)?))
     }
 
     /// The sums of all elements up to each one along an axis of `len` elements, `inner` places
@@ -4944,7 +5030,8 @@ impl Storage {
     }
 
     /// Scale each row of `len` elements to mean 0 and variance 1, adding `eps` to the variance.
-    /// Also returns what each row was multiplied by, its mean and its variance.
+    /// Also returns what each row was multiplied by, its mean in two parts, where the second is what
+    /// rounding took from the first, and its variance.
     ///
     /// With `affine`, the output is then multiplied by its first storage and the second is added:
     /// one number of each for every `run` elements, and from the first again after the last one.
@@ -4953,19 +5040,19 @@ impl Storage {
         len: usize,
         eps: f64,
         affine: Option<([&Self; 2], usize)>,
-    ) -> Result<(Self, [Self; 3]), TensorError> {
+    ) -> Result<(Self, [Self; 4]), TensorError> {
         fn compute<T: Arith>(
             input: &[T],
             len: usize,
             eps: T,
             affine: Option<([&[T]; 2], usize)>,
-        ) -> Result<(Vec<T>, [Vec<T>; 3]), TensorError> {
-            // The three numbers of each row.
-            let mut all = reserve_zeroed(input.len() / len * 3)?;
-            let (size, second) = ((input.len(), len), (&mut all[..], 3));
+        ) -> Result<(Vec<T>, [Vec<T>; 4]), TensorError> {
+            // The four numbers of each row.
+            let mut all = reserve_zeroed(input.len() / len * 4)?;
+            let (size, second) = ((input.len(), len), (&mut all[..], 4));
             let output = collect_rows(size, second, COSTLY, |first, output, all| {
                 let rows = input[first * len..].chunks_exact(len);
-                for ((row, to), index) in rows.zip(all.as_chunks_mut::<3>().0).zip(first..) {
+                for ((row, to), index) in rows.zip(all.as_chunks_mut::<4>().0).zip(first..) {
                     let mean = pairwise_sum(row).div_len(len);
                     // Twice, because the first mean is rounded: equal numbers must become exactly 0.
                     let [rest, squares] = moments(row, mean).map(|sum| sum.div_len(len));
@@ -4993,11 +5080,11 @@ impl Storage {
                             }
                         }
                     }
-                    *to = [scale, mean.add(rest), variance];
+                    *to = [scale, mean, rest, variance];
                 }
             })?;
-            let column = |index: usize| all.iter().skip(index).step_by(3).copied().collect();
-            Ok((output, [0, 1, 2].map(column)))
+            let column = |index: usize| all.iter().skip(index).step_by(4).copied().collect();
+            Ok((output, [0, 1, 2, 3].map(column)))
         }
         if let Some(wide) = self.widened()? {
             let affine = match affine {
@@ -5008,9 +5095,15 @@ impl Storage {
                 None => None,
             };
             let affine = affine.as_ref().map(|(parts, run)| (parts.each_ref(), *run));
-            let (output, [scales, means, variances]) = wide.normalize_rows(len, eps, affine)?;
+            let (output, [scales, means, rests, variances]) =
+                wide.normalize_rows(len, eps, affine)?;
             let narrow = |storage: Self| storage.cast(self.dtype());
-            let all = [narrow(scales)?, narrow(means)?, narrow(variances)?];
+            let all = [
+                narrow(scales)?,
+                narrow(means)?,
+                narrow(rests)?,
+                narrow(variances)?,
+            ];
             return Ok((narrow(output)?, all));
         }
         let Self::Cpu(input) = self;

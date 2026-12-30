@@ -5,6 +5,15 @@
 The first version on PyPI. The newest changes come first, so an older part can describe a limit that is gone by now;
 the [README](README.md) says what works today.
 
+### Faster operations
+
+- `GRU` and `GRUCell` compute a step in one pass, with gradients and gradients of gradients.
+- `group_norm` with a weight and a bias is one recorded operation, which needs half of the time in
+  training. Its `grad_fn` is `NativeGroupNormBackward0`, as in PyTorch.
+- `gather` reads and adds up without a list of all places.
+- The product of two sparse matrices without gradients works row by row, and `to_sparse`,
+  `to_dense` and `sparse_coo_tensor` have fewer steps.
+
 ### The same training as in PyTorch for the same seed
 
 - **Changed:** random numbers follow the order in memory, as in PyTorch. This changes `dropout`, `rand_like`, `randn_like`, `randint_like`, `nn.init` and functions such as `normal_` for transposed tensors, and so the training of `Transformer` layers with `batch_first=True` and dropout.

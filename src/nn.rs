@@ -2,7 +2,7 @@
 
 use crate::autograd::{self, Rule};
 use crate::backend::{Storage, reserve};
-use crate::{DType, Tensor, TensorError, layout};
+use crate::{DType, Tensor, TensorError, fused, layout};
 
 /// `input @ weight.t() + bias`, for an input of shape (..., in).
 pub fn linear(
@@ -198,6 +198,11 @@ pub fn group_norm(
     {
         return Ok(normalize(input, len, eps, Some(([weight, bias], run)))?.0);
     }
+    if let (Some(weight), Some(bias)) = (weight, bias)
+        && input.numel() > 0
+    {
+        return fused::scaled_channels(input, weight, bias, (len, run), eps);
+    }
     let (mut output, _) = normalize(input, len, eps, None)?;
     // One number for each channel, in a shape that broadcasts with the input.
     let mut wide = vec![1; input.ndim() - 1];
@@ -234,7 +239,8 @@ fn normalize(
     };
     let affine = storages.as_ref();
     let affine = affine.map(|(weight, bias, run)| ([&**weight, &**bias], *run));
-    let (output, [scales, means, variances]) = input.dense()?.normalize_rows(len, eps, affine)?;
+    let (output, [scales, means, rests, variances]) =
+        input.dense()?.normalize_rows(len, eps, affine)?;
     let rows = scales.len();
     let output = new(output, input.shape.clone())?.recorded(&[input], |output| {
         let scales = new(scales, vec![rows])?;
@@ -244,10 +250,8 @@ fn normalize(
             autograd::save_with_result(output, &scales)?,
         ))
     })?;
-    Ok((
-        output,
-        [new(means, vec![rows])?, new(variances, vec![rows])?],
-    ))
+    let means = new(means, vec![rows])?.add(&new(rests, vec![rows])?)?;
+    Ok((output, [means, new(variances, vec![rows])?]))
 }
 
 /// The averages of the means and variances that `batch_norm` has seen, one for each channel.

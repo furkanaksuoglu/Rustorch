@@ -2818,6 +2818,7 @@ fn add_submodules(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(nn::_interpolate2d, module)?)?;
     module.add_function(wrap_pyfunction!(nn::_attention, module)?)?;
     module.add_function(wrap_pyfunction!(nn::_group_norm, module)?)?;
+    module.add_function(wrap_pyfunction!(nn::_gru_step, module)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_batch_norm, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_max_pool2d, &functional)?)?;
     functional.add_function(wrap_pyfunction!(nn::py_avg_pool2d, &functional)?)?;
@@ -2893,6 +2894,10 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sparse::_coordinates, module)?)?;
     module.add_function(wrap_pyfunction!(sparse::_sum_rows, module)?)?;
     module.add_function(wrap_pyfunction!(sparse::_sparse_matmul, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_sparse_product, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_to_sparse_coo, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_to_dense, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_inside, module)?)?;
     module.add_function(wrap_pyfunction!(sparse::_add_to_rows, module)?)?;
     module.add_function(wrap_pyfunction!(autograd::_run_backward, module)?)?;
     module.add_function(wrap_pyfunction!(autograd::_join_results, module)?)?;

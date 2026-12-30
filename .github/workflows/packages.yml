@@ -1,8 +1,14 @@
 name: Packages
 
-# Builds and tests the files for PyPI. It does not publish them.
+# Builds and tests the files for PyPI. It publishes them only if somebody starts it on `main` with `publish`, and
+# approves it in the environment `pypi` of the repository settings.
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish on PyPI after all tests. This cannot be undone
+        type: boolean
+        default: false
   pull_request:
     paths: [.github/workflows/packages.yml, scripts/ci/packages.py, Cargo.toml, Cargo.lock, pyproject.toml]
 
@@ -15,8 +21,9 @@ defaults:
     shell: bash
 
 concurrency:
-  group: packages-${{ github.ref }}
-  cancel-in-progress: true
+  # A new run must not stop one that is publishing.
+  group: packages-${{ github.ref }}-${{ inputs.publish || false }}
+  cancel-in-progress: ${{ !inputs.publish }}
 
 jobs:
   build:
@@ -119,3 +126,21 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
+  publish:
+    name: Publish on PyPI
+    needs: collect
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rustorch/
+    # PyPI knows this workflow (Trusted Publishing), so there is no password or token.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: pypi
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

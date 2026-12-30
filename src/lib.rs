@@ -24,6 +24,7 @@ mod complex;
 mod conv;
 mod eig;
 mod fft;
+mod fused;
 mod half;
 mod higher;
 mod linalg;
@@ -54,6 +55,7 @@ pub use conv::{
     Conv2d, ConvOptions, ConvTransposeOptions, Interpolation, Padding, adaptive_avg_pool2d,
     avg_pool2d, conv_transpose2d, conv2d, conv2d_with, interpolate2d, max_pool2d,
 };
+pub use fused::gru_step;
 pub use half::{Bf16, F16};
 pub use linalg::MatrixOperation;
 pub use losses::Reduction;
@@ -159,9 +161,15 @@ fn positions_of(flags: &[bool]) -> Result<Vec<i64>, TensorError> {
         let mut positions = reserve(count + 1)?;
         positions.resize(count + 1, 0);
         let mut found = 0;
-        for (position, &keep) in (first..).zip(flags) {
-            positions[found] = position;
-            found += usize::from(keep);
+        for (first, flags) in (first..).step_by(16).zip(flags.chunks(16)) {
+            // Most parts of a sparse tensor have none.
+            if !flags.iter().fold(false, |any, &keep| any | keep) {
+                continue;
+            }
+            for (position, &keep) in (first..).zip(flags) {
+                positions[found] = position;
+                found += usize::from(keep);
+            }
         }
         positions.truncate(count);
         Ok(positions)
@@ -3495,40 +3503,19 @@ impl Tensor {
             Some((&last, axes)) => (axis_offsets(axes)?, last),
             None => (vec![0], (index.numel(), 0)),
         };
-        let positions = index.storage_as(DType::Int64)?;
-        let positions = positions.cpu_values::<i64>().unwrap_or_default();
-        // Negative ones are too large as well.
-        let fits = |&position: &i64| (position as u64) < size as u64;
-        if !backend::all(positions, fits)? {
-            let position = positions.iter().find(|&position| !fits(position));
+        let places = fused::Places {
+            positions: index.storage_as(DType::Int64)?,
+            starts,
+            width,
+            step,
+            stride,
+            size,
+        };
+        let Some(storage) = self.dense()?.gather_places(&places)? else {
             return Err(TensorError(format!(
                 "index {} is out of bounds for dimension {dim} with size {size}",
-                position.unwrap_or(&0)
+                places.wrong()
             )));
-        }
-        let row = |row: usize| {
-            let positions = positions[row * width..][..width].iter().enumerate();
-            let start = starts[row];
-            positions
-                .map(move |(column, &position)| start + column * step + position as usize * stride)
-        };
-        let input = self.dense()?;
-        let tracked = autograd::tracks(&[self]);
-        let mut offsets = Vec::new();
-        let storage = if tracked {
-            offsets = collect_rows(
-                (positions.len(), width),
-                no_output(),
-                backend::COSTLY,
-                |first, output, _| {
-                    for index in first..first + output.len() / width {
-                        output.extend(row(index));
-                    }
-                },
-            )?;
-            input.gather(&offsets)?
-        } else {
-            input.gather_rows((positions.len(), width), row)?
         };
         Self {
             storage: storage.into(),
@@ -3537,7 +3524,7 @@ impl Tensor {
             shape: index.shape.clone(),
             strides: layout(&index.shape)?.1,
         }
-        .recorded(&[self], |_| Ok(Rule::elements(offsets)))
+        .recorded(&[self], |_| Ok(Rule::gather(places)))
     }
 
     /// The largest elements along `dim`, and their positions. Unlike `amax`, only the first of

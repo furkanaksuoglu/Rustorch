@@ -1153,6 +1153,16 @@ pub(super) fn _group_norm(
     Ok(crate::group_norm(&input, groups, weight, bias, eps)?)
 }
 
+/// One step of a GRU, see `crate::fused::gru_step`.
+#[pyfunction]
+pub(super) fn _gru_step(
+    input: PyRef<'_, Tensor>,
+    state: PyRef<'_, Tensor>,
+    hidden: PyRef<'_, Tensor>,
+) -> PyResult<Option<Tensor>> {
+    Ok(crate::fused::gru_step(&input, &state, &hidden)?)
+}
+
 #[pyfunction]
 pub(super) fn _attention(
     query: PyRef<'_, Tensor>,

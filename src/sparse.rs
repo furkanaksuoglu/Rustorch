@@ -4,12 +4,17 @@
 //! any other, and a sparse tensor needs no rules. The shared memory of a sparse tensor holds its
 //! `Parts` in the place of elements. Functions that do not know sparse tensors fail in `validate`.
 
-use crate::autograd::{self, Rule, lock};
 #[cfg(feature = "python")]
-use crate::backend::SparseRows;
-use crate::backend::{SharedStorage, Storage, reserve};
+use crate::Comparison;
+use crate::autograd::{self, Rule, lock};
+use crate::backend::{self, SharedStorage, Storage, reserve};
+#[cfg(feature = "python")]
+use crate::backend::{COSTLY, Factors, SparseRows};
+#[cfg(feature = "python")]
+use crate::threads::{for_rows, no_output};
 use crate::{Change, DType, Device, Tensor, TensorError, layout};
-use std::sync::Mutex;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 
 /// How the positions of a sparse tensor are written down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,9 +70,40 @@ fn error<T>(message: String) -> Result<T, TensorError> {
 }
 
 /// The positions in a tensor in row-major order.
-fn numbers(tensor: &Tensor) -> Result<Vec<i64>, TensorError> {
-    let storage = tensor.storage_as(DType::Int64)?;
-    Ok(storage.cpu_values::<i64>().unwrap_or_default().to_vec())
+struct Numbers(Arc<Storage>);
+
+impl Deref for Numbers {
+    type Target = [i64];
+
+    fn deref(&self) -> &[i64] {
+        self.0.cpu_values().unwrap_or_default()
+    }
+}
+
+fn numbers(tensor: &Tensor) -> Result<Numbers, TensorError> {
+    Ok(Numbers(tensor.storage_as(DType::Int64)?))
+}
+
+/// The first number that is not a position below `size`.
+fn outside(places: &[i64], size: usize) -> Result<Option<i64>, TensorError> {
+    // Negative ones are too large as well.
+    let fits = |&place: &i64| (place as u64) < size as u64;
+    Ok(match backend::all(places, fits)? {
+        true => None,
+        false => places.iter().copied().find(|place| !fits(place)),
+    })
+}
+
+/// Whether each row of `indices` only has positions below the size of its dimension.
+#[cfg(feature = "python")]
+pub(crate) fn inside(indices: &Tensor, sizes: &[usize]) -> Result<bool, TensorError> {
+    let &[dims, count] = &indices.shape[..] else {
+        return Ok(false);
+    };
+    let indices = numbers(indices)?;
+    let rows = indices.chunks_exact(count.max(1)).zip(sizes);
+    let mut wrong = rows.map(|(row, &size)| Ok(outside(row, size)?.is_some()));
+    Ok(dims == sizes.len() && !wrong.any(|wrong: Result<_, TensorError>| wrong != Ok(false)))
 }
 
 fn product(sizes: &[usize]) -> usize {
@@ -143,8 +179,8 @@ impl Tensor {
                 return wrong();
             }
             for (dim, row) in numbers(index)?.chunks_exact(count.max(1)).enumerate() {
-                if let Some(place) = row.iter().find(|&&x| x < 0 || x as usize >= shape[dim]) {
-                    let size = shape[dim];
+                let size = shape[dim];
+                if let Some(place) = outside(row, size)? {
                     return error(format!(
                         "size is inconsistent with indices: for dim {dim}, size is {size} but \
                          found index {place}"
@@ -194,8 +230,7 @@ impl Tensor {
                     ));
                 }
             }
-            let outside = |x: &&i64| **x < 0 || **x as usize >= places;
-            if let Some(place) = numbers(others)?.iter().find(outside) {
+            if let Some(place) = outside(&numbers(others)?, places)? {
                 return error(format!(
                     "the position {place} is outside of a sparse tensor with {places} places"
                 ));
@@ -452,6 +487,124 @@ impl Tensor {
             shape,
             strides,
         })
+    }
+
+    /// The product of two "coo" matrices whose positions are in order, without a record: each value
+    /// of a row on the left meets a row on the right.
+    #[cfg(feature = "python")]
+    pub(crate) fn sparse_product(&self, other: &Self) -> Result<Self, TensorError> {
+        let (&[height, inner], &[lines, width]) = (&self.shape[..], &other.shape[..]) else {
+            return error("a product of two sparse tensors needs two matrices".into());
+        };
+        let (Some(left), Some(right)) = (self.parts(), other.parts()) else {
+            return error("a product of two sparse tensors needs two matrices".into());
+        };
+        let coalesced = |parts: &Parts| parts.layout == Layout::Coo && parts.coalesced;
+        let numbers_only = left.values.ndim() == 1 && right.values.ndim() == 1;
+        if inner != lines || !numbers_only || !coalesced(&left) || !coalesced(&right) {
+            return error(format!(
+                "sparse matrices of the shapes {:?} and {:?} do not fit",
+                self.shape, other.shape
+            ));
+        }
+        if left.values.dtype() != right.values.dtype() {
+            return error("both matrices of a product must have the same dtype".into());
+        }
+        let (a, b) = (numbers(&left.indices[0])?, numbers(&right.indices[0])?);
+        let (a, b) = (a.split_at(a.len() / 2), b.split_at(b.len() / 2));
+        // They were right at first, but programs can write to them.
+        for (places, size) in [(a.0, height), (a.1, inner), (b.0, inner), (b.1, width)] {
+            if outside(places, size)?.is_some() || size == 0 && !places.is_empty() {
+                return error("a sparse tensor has positions outside of its shape".into());
+            }
+        }
+        if !a.0.is_sorted() || !b.0.is_sorted() {
+            return error("the positions of a coalesced tensor are not in order".into());
+        }
+        let (mut rows, mut starts) = (reserve(a.0.len())?, backend::reserve_zeroed(inner + 1)?);
+        rows.extend((0..a.0.len()).filter(|&index| index == 0 || a.0[index] != a.0[index - 1]));
+        for &row in b.0 {
+            starts[row as usize + 1] += 1i64;
+        }
+        for row in 0..inner {
+            starts[row + 1] += starts[row];
+        }
+        let factors = Factors {
+            rows: &rows,
+            columns: a.1,
+            starts: &starts,
+            targets: b.1,
+        };
+        let (left, right) = (left.values.dense()?, right.values.dense()?);
+        let (values, counts, columns) = left.sparse_product(&right, &factors)?;
+        let count = columns.len();
+        let mut places = reserve(2 * count)?;
+        for (&first, &count) in rows.iter().zip(&counts) {
+            places.extend(std::iter::repeat_n(a.0[first], count));
+        }
+        places.extend_from_slice(&columns);
+        let parts = Parts {
+            layout: Layout::Coo,
+            indices: vec![Self::from_vec(places, vec![2, count])?],
+            values: Self {
+                storage: values.into(),
+                offset: 0,
+                node: None,
+                shape: vec![count],
+                strides: vec![1],
+            },
+            coalesced: true,
+        };
+        parts.into_tensor(vec![height, width])
+    }
+
+    /// The parts of this dense tensor that are not 0, as "coo" with positions in the first `dims`
+    /// dimensions.
+    #[cfg(feature = "python")]
+    pub(crate) fn to_sparse_coo(&self, dims: usize) -> Result<Self, TensorError> {
+        let (sizes, rest) = self.shape.split_at(dims);
+        let (len, width) = (product(sizes), product(rest));
+        let used = self
+            .detach()
+            .compare_scalar(0i64, Comparison::Ne)?
+            .dense()?;
+        let used = used.cpu_values::<bool>().unwrap_or_default();
+        let joined: Vec<bool>;
+        let used = match width {
+            1 => used,
+            0 => &[],
+            _ => {
+                joined = used
+                    .chunks_exact(width)
+                    .map(|row| row.contains(&true))
+                    .collect();
+                &joined
+            }
+        };
+        let keys = crate::positions_of(used)?;
+        let count = keys.len();
+        let mut places = backend::reserve_zeroed(dims * count)?;
+        for (dim, places) in places.chunks_exact_mut(count.max(1)).enumerate() {
+            // Every size is above 0 if there is a key.
+            let inner = product(&sizes[dim + 1..]) as u64;
+            let size = sizes[dim] as u64;
+            for_rows((places, 1), no_output(), COSTLY, |first, places, _| {
+                for (place, &key) in places.iter_mut().zip(&keys[first..]) {
+                    // Nothing is above the first dimension.
+                    let whole = key as u64 / inner;
+                    *place = if dim == 0 { whole } else { whole % size } as i64;
+                }
+            });
+        }
+        let rows = autograd::with_shape(self, &[&[len], rest].concat())?;
+        let keys = keys.into_iter().map(|key| key as usize).collect();
+        let parts = Parts {
+            layout: Layout::Coo,
+            indices: vec![Self::from_vec(places, vec![dims, count])?],
+            values: rows.contiguous()?.take_rows(keys, &[count])?,
+            coalesced: true,
+        };
+        parts.into_tensor(self.shape.clone())
     }
 
     /// `self * factor`, which can be sparse.

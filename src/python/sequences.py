@@ -127,8 +127,12 @@ def lstm_cell(input, linear, hidden, memory):
 
 
 def gru_cell(input, linear, hidden):
+    old = linear(hidden)
+    result = rt._gru_step(input, old, hidden)
+    if result is not None:
+        return (result,)
     reset, update, new = input.chunk(3, -1)
-    old_reset, old_update, old_new = linear(hidden).chunk(3, -1)
+    old_reset, old_update, old_new = old.chunk(3, -1)
     update = (update + old_update).sigmoid()
     new = (new + (reset + old_reset).sigmoid() * old_new).tanh()
     return (new - update * (new - hidden),)

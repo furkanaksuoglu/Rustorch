@@ -6,6 +6,7 @@
 
 use crate::autograd::{Edge, Node, Region, Rule, one, sum_to, take, take_saved, with_shape};
 use crate::backend::{Activation, UnaryOp};
+use crate::fused;
 use crate::{Accumulation, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, LN_2, LN_10};
 use std::sync::Arc;
@@ -274,6 +275,33 @@ impl Node {
                     let result = input.sub(&input.mean_dims(&[1], true)?)?.div(&scale)?;
                     with_shape(&result, &shape)
                 })?
+            }
+            Rule::ScaledChannels((len, run), eps, saved) => {
+                let ([input, weight], bias) = (take(&saved[0], retain_graph)?, &self.inputs[2]);
+                // The gradients do not depend on the bias.
+                let bias = Tensor::zeros_dtype(bias.shape.clone(), bias.dtype)?;
+                let inputs = [
+                    self.linked(0, one(input)?),
+                    self.linked(1, one(weight)?),
+                    self.linked(2, bias),
+                ];
+                again(gradient, &inputs, |inputs| {
+                    fused::channels_by_parts(inputs, (*len, *run), *eps)
+                })?
+            }
+            Rule::GruStep(saved) => {
+                let [input, state] = take(&saved[0], retain_graph)?;
+                let [hidden, _] = take(&saved[1], retain_graph)?;
+                let inputs = [
+                    self.linked(0, one(input)?),
+                    self.linked(1, one(state)?),
+                    self.linked(2, one(hidden)?),
+                ];
+                again(gradient, &inputs, fused::gru_by_parts)?
+            }
+            Rule::Gather(places) => {
+                let places = take_saved(places, retain_graph, Arc::clone)?;
+                vec![Some(put(gradient, &places.offsets(), first())?)]
             }
             Rule::Rows(rows) => {
                 let rows = take_saved(rows, retain_graph, Arc::clone)?;

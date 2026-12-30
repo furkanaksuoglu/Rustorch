@@ -125,6 +125,36 @@ pub(super) fn _sparse_matmul(
     Ok(tensor.sparse_matmul(&dense)?)
 }
 
+/// The product of two coalesced "coo" matrices, without a gradient.
+#[pyfunction]
+pub(super) fn _sparse_product(
+    left: PyRef<'_, Tensor>,
+    right: PyRef<'_, Tensor>,
+) -> PyResult<Tensor> {
+    Ok(left.sparse_product(&right)?)
+}
+
+/// The parts of a dense tensor that are not 0, with positions in the first `dims` dimensions.
+#[pyfunction]
+pub(super) fn _to_sparse_coo(tensor: PyRef<'_, Tensor>, dims: usize) -> PyResult<Tensor> {
+    if dims == 0 || dims > tensor.ndim() {
+        return Err(PyValueError::new_err("wrong number of sparse dimensions"));
+    }
+    Ok(tensor.to_sparse_coo(dims)?)
+}
+
+/// All elements of a sparse tensor.
+#[pyfunction]
+pub(super) fn _to_dense(tensor: PyRef<'_, Tensor>) -> PyResult<Tensor> {
+    Ok(tensor.to_dense()?)
+}
+
+/// Whether each row of `indices` only has positions below the size of its dimension.
+#[pyfunction]
+pub(super) fn _inside(indices: PyRef<'_, Tensor>, sizes: Vec<usize>) -> PyResult<bool> {
+    Ok(crate::sparse::inside(&indices, &sizes)?)
+}
+
 fn rows_of(rows: &Tensor, count: usize, len: usize) -> Result<Vec<usize>, TensorError> {
     let storage = rows.dense()?;
     let rows = storage.cpu_values::<i64>().unwrap_or_default();

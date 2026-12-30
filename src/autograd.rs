@@ -6,6 +6,7 @@
 
 use crate::attention::Attention;
 use crate::backend::{Activation, Regions, Resizing, Storage, UnaryOp, Windows};
+use crate::fused::{self, Places};
 use crate::{Comparison, Complex, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -186,6 +187,14 @@ pub(crate) enum Rule {
     /// `layer_norm` over rows of this length, with its `eps`, saving the result and the scale of
     /// each row.
     Normalize(usize, f64, Saved),
+    /// `group_norm` with its weight and bias, over rows of the first length, where each channel has
+    /// the second one, and with its `eps`. Saves the input and the weight, and the statistics of
+    /// each row.
+    ScaledChannels((usize, usize), f64, Box<[Saved; 3]>),
+    /// `gru_step`, saving its inputs and its gates.
+    GruStep(Box<[Saved; 2]>),
+    /// `gather`: the element of a contiguous input that each result element comes from.
+    Gather(Mutex<Option<Arc<Places>>>),
     /// `take_rows`: the row of the input that each row of the result comes from.
     Rows(Mutex<Option<Arc<Vec<usize>>>>),
     /// The input shape with every summed dimension as size 1.
@@ -285,6 +294,10 @@ impl Rule {
 
     pub(crate) fn accumulate(offsets: Vec<usize>) -> Self {
         Self::Accumulate(Mutex::new(Some(Arc::new(offsets))))
+    }
+
+    pub(crate) fn gather(places: Places) -> Self {
+        Self::Gather(Mutex::new(Some(Arc::new(places))))
     }
 
     pub(crate) fn elements(offsets: Vec<usize>) -> Self {
@@ -1068,6 +1081,22 @@ impl Node {
                     &one(output)?,
                     |gradient, output| gradient.normalize_rows_gradient(output, &scales, *len),
                 )?)]
+            }
+            Rule::ScaledChannels(sizes, _, saved) => {
+                fused::scaled_channels_gradients(&gradient, saved, *sizes, retain_graph)?
+            }
+            Rule::GruStep(saved) => fused::gru_gradients(&gradient, saved, retain_graph)?,
+            Rule::Gather(places) => {
+                let places = take_saved(places, retain_graph, Arc::clone)?;
+                let input = &self.inputs[0];
+                let (len, strides) = layout(&input.shape)?;
+                vec![Some(Tensor {
+                    storage: gradient.dense()?.add_places(&places, len)?.into(),
+                    offset: 0,
+                    node: None,
+                    shape: input.shape.clone(),
+                    strides,
+                })]
             }
             Rule::Rows(rows) => {
                 let rows = take_saved(rows, retain_graph, Arc::clone)?;
@@ -2313,6 +2342,9 @@ impl Node {
             Rule::Softmax { log: true, .. } => "LogSoftmax",
             Rule::Softmax { .. } => "Softmax",
             Rule::Normalize(..) => "NativeLayerNorm",
+            Rule::ScaledChannels(..) => "NativeGroupNorm",
+            Rule::GruStep(_) => "GruCell",
+            Rule::Gather(_) => "Gather",
             Rule::Rows(_) => "Embedding",
             Rule::Sum(_) => "Sum",
             Rule::Cumsum(..) => "Cumsum",

@@ -279,7 +279,8 @@ def sparse_coo_tensor(indices=None, values=None, size=None, *, dtype=None, devic
     dims, count = indices.shape
     if count != values.shape[0]:
         raise RuntimeError(f"indices and values must have same nnz, but got nnz from indices: {count}, nnz from values: {values.shape[0]}")
-    if count and bool((indices < 0).any()):
+    checked = size is not None and len(size) == dims + values.ndim - 1 and min(size, default=0) >= 0 and rt._inside(indices, list(size[:dims]))
+    if count and not checked and bool((indices < 0).any()):
         smallest = indices.amin(1).tolist()
         dim = next(dim for dim, place in enumerate(smallest) if place < 0)
         raise RuntimeError(f"found negative index {smallest[dim]} for dim {dim}")
@@ -294,7 +295,7 @@ def sparse_coo_tensor(indices=None, values=None, size=None, *, dtype=None, devic
         raise RuntimeError(f"number of dimensions must be sparse_dim ({dims}) + dense_dim ({values.ndim - 1}), but got {len(size)}")
     if tuple(values.shape[1:]) != size[dims:]:
         raise RuntimeError(f"values has incorrect size, expected {[count, *size[dims:]]}, got {list(values.shape)}")
-    for dim, place in enumerate(indices.amax(1).tolist() if count and dims else ()):
+    for dim, place in enumerate(indices.amax(1).tolist() if count and dims and not checked else ()):
         if place >= size[dim]:
             raise RuntimeError(f"size is inconsistent with indices: for dim {dim}, size is {size[dim]} but found index {place}")
     if is_coalesced and grouped(keys_of(indices, size))[1] is not None:
@@ -378,21 +379,16 @@ def to_dense(self, dtype=None, *, masked_grad=None):
         return self if dtype is None else self.to(dtype)
     if dtype is not None:
         raise RuntimeError("dtype argument is not supported by sparse_to_dense")
-    kind, (indices, *_), values, _ = parts(self) if kind_of(self) == "coo" else parts(as_coo(self))
-    count = indices.shape[0]
-    sizes = self.shape[:count]
-    return rt._sum_rows(values, keys_of(indices, sizes), math.prod(sizes)).reshape(tuple(self.shape))
+    return rt._to_dense(self)
 
 
 def from_dense(tensor, dims):
     """The parts of a dense tensor that are not 0, as "coo"."""
     if not dims:
         return coo(rt.zeros(0, 1, dtype="int64"), tensor[None], tensor.shape, True)
-    sizes = tensor.shape[:dims]
-    rows = tensor.reshape(math.prod(sizes), *tensor.shape[dims:])
-    used = rows.detach() != 0
-    keys = (used if dims == tensor.ndim else used.reshape(used.shape[0], math.prod(used.shape[1:])).any(1)).nonzero().reshape(-1)
-    return coo(positions_of(keys, sizes), rows[keys], tensor.shape, True)
+    if not watch.sparse:
+        watch.change(sparse=True)
+    return rt._to_sparse_coo(tensor, dims)
 
 
 def to_sparse(self, sparse_dim=None, *, layout=None, blocksize=None, dense_dim=None):
@@ -727,6 +723,8 @@ def times_dense(tensor, dense, reduce="sum"):
 def times_sparse(left, right):
     """The product of two "coo" matrices: each value of the left one meets a row of the right one."""
     left, right = coalesced(left), coalesced(right)
+    if not tracked(left, right):
+        return rt._sparse_product(left, right)
     ((rows, columns),), a = parts(left)[1:3]
     ((others, targets),), b = parts(right)[1:3]
     counts = others.bincount(minlength=right.shape[0])

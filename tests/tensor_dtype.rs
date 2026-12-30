@@ -28,6 +28,12 @@ fn zeros_and_ones_for_every_dtype() {
         assert_eq!((zeros.numel(), ones.numel()), (6, 6));
         // Converting to float64 is exact for 0 and 1 in every dtype.
         let as_f64 = |t: &Tensor| {
+            let t = if dtype.is_complex() {
+                assert!(t.to(DType::Float64).is_err(), "the imaginary part is lost");
+                t.real().unwrap()
+            } else {
+                t.clone()
+            };
             t.to(DType::Float64)
                 .unwrap()
                 .cpu_values::<f64>()
@@ -129,7 +135,7 @@ fn dtype_names_and_repr() {
         assert_eq!(dtype.name().parse::<DType>().unwrap(), dtype);
         assert_eq!(dtype.to_string(), dtype.name());
     }
-    assert!("complex64".parse::<DType>().is_err());
+    assert!("complex256".parse::<DType>().is_err());
 
     let floats = Tensor::new(vec![1.5], vec![1]).unwrap();
     assert_eq!(

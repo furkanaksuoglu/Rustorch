@@ -6,7 +6,7 @@
 
 use crate::attention::Attention;
 use crate::backend::{Activation, Regions, Resizing, Storage, UnaryOp, Windows};
-use crate::{Comparison, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
+use crate::{Comparison, Complex, DType, IndexTarget, Tensor, TensorError, TensorIndex, layout};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -141,6 +141,34 @@ pub(crate) enum Rule {
     /// Saves the queries and keys, then the values and the shares.
     Attention(Attention, Box<[Saved; 2]>),
     Neg,
+    Conj,
+    /// The derivatives of the functions that have none in the sense of complex analysis. The
+    /// gradient of a complex number is that of its real part plus i times that of the other.
+    Size(Saved),
+    Sgn(Saved),
+    Angle(Saved),
+    /// The real parts (0) or the imaginary parts (1).
+    RealPart(usize),
+    AsReal,
+    AsComplex,
+    /// `Tensor::fft`, `rfft` and `irfft`, where `len` counts the real numbers.
+    Fourier {
+        dim: usize,
+        inverse: bool,
+        scale: f64,
+    },
+    RealFourier {
+        dim: usize,
+        len: usize,
+        scale: f64,
+    },
+    HalfFourier {
+        dim: usize,
+        len: usize,
+        scale: f64,
+    },
+    /// A complex number from its two parts.
+    Parts,
     /// Saves the input for `abs`, `square` and `log`, otherwise the result.
     Unary(UnaryOp, Saved),
     /// `leaky_relu` with this slope, saving the input.
@@ -856,6 +884,33 @@ impl Node {
         gradient: Tensor,
         retain_graph: bool,
     ) -> Result<Vec<Option<Tensor>>, TensorError> {
+        // These rules multiply by a derivative. For complex numbers, the gradient is a product with
+        // the mirrored derivative, which is the mirrored product with the mirrored gradient. While
+        // a graph is recorded, the last two come from the rules of their steps, which do that already.
+        let multiplies = matches!(
+            self.rule,
+            Rule::Mul(_)
+                | Rule::Div(_)
+                | Rule::Pow(_)
+                | Rule::Matmul(_)
+                | Rule::Unary(..)
+                | Rule::Reciprocal(_)
+                | Rule::Softmax { .. }
+        ) || matches!(self.rule, Rule::Product(..) | Rule::Convolution(..))
+            && !recording();
+        if !multiplies || !gradient.dtype().is_complex() {
+            return self.rule_gradients(gradient, retain_graph);
+        }
+        let gradients = self.rule_gradients(gradient.conj()?, retain_graph)?;
+        let mirrored = |gradient: Option<Tensor>| gradient.map(|x| x.conj()).transpose();
+        gradients.into_iter().map(mirrored).collect()
+    }
+
+    fn rule_gradients(
+        self: &Arc<Self>,
+        gradient: Tensor,
+        retain_graph: bool,
+    ) -> Result<Vec<Option<Tensor>>, TensorError> {
         let recording = recording();
         // The rules below only combine recorded operations if these values are linked.
         let take = |saved: &Saved| take(saved, retain_graph);
@@ -942,7 +997,7 @@ impl Node {
                     let slope = left.pow(&right)?.mul(&left.to(gradient.dtype())?.log()?)?;
                     let constant = left
                         .compare_scalar(0i64, Comparison::Eq)?
-                        .bitwise_and(&right.compare_scalar(0i64, Comparison::Ge)?)?;
+                        .bitwise_and(&right.real()?.compare_scalar(0i64, Comparison::Ge)?)?;
                     Tensor::where_cond(&constant, &zero, &gradient.mul(&slope)?)
                 };
                 let needed = |index: usize| self.inputs[index].node.is_some();
@@ -1213,6 +1268,50 @@ impl Node {
                 gradients
             }
             Rule::Neg => vec![Some(gradient.neg()?)],
+            Rule::Conj => vec![Some(gradient.conj()?)],
+            Rule::Size(saved) => {
+                let [input, _] = take_inputs(saved)?;
+                vec![Some(one(input)?.sgn()?.mul(&gradient)?)]
+            }
+            Rule::Sgn(saved) => {
+                // Only the part of the gradient along the circle counts.
+                let [input, _] = take_inputs(saved)?;
+                let input = one(input)?;
+                let zero = input.compare_scalar(0i64, Comparison::Eq)?;
+                let direction = input.sgn()?;
+                let along = gradient.mul(&direction.conj()?)?.imag()?;
+                let turned = direction.mul_scalar(Complex::new(0.0, 1.0))?;
+                let size = input.masked_fill(&zero, 1i64)?.abs()?;
+                vec![Some(turned.mul(&along.div(&size)?)?)]
+            }
+            Rule::Angle(saved) => {
+                let [input, _] = take_inputs(saved)?;
+                let input = one(input)?;
+                let zero = input.compare_scalar(0i64, Comparison::Eq)?;
+                let input = input.masked_fill(&zero, 1i64)?.conj()?;
+                let slope = input.rdiv_scalar(Complex::new(0.0, 1.0))?;
+                vec![Some(slope.mul(&gradient)?.masked_fill(&zero, 0i64)?)]
+            }
+            Rule::RealPart(0) => vec![Some(gradient.to(self.inputs[0].dtype)?)],
+            Rule::RealPart(_) => vec![Some(
+                gradient
+                    .to(self.inputs[0].dtype)?
+                    .mul_scalar(Complex::new(0.0, 1.0))?,
+            )],
+            Rule::AsReal => vec![Some(gradient.contiguous()?.view_as_complex()?)],
+            Rule::AsComplex => vec![Some(gradient.view_as_real()?)],
+            Rule::Fourier {
+                dim,
+                inverse,
+                scale,
+            } => vec![Some(gradient.fft(*dim as isize, !inverse, *scale)?)],
+            Rule::RealFourier { dim, len, scale } => {
+                vec![Some(gradient.rfft_gradient(*dim, *len, *scale)?)]
+            }
+            Rule::HalfFourier { dim, len, scale } => {
+                vec![Some(gradient.irfft_gradient(*dim, *len, *scale)?)]
+            }
+            Rule::Parts => vec![Some(gradient.real()?), Some(gradient.imag()?)],
             Rule::Slope(_, saved) => {
                 let [slope, _] = take(saved)?;
                 vec![Some(gradient.mul(&one(slope)?)?)]
@@ -1220,6 +1319,11 @@ impl Node {
             Rule::Unary(operation, saved) => {
                 let [value, _] = take(saved)?;
                 let value = one(value)?;
+                if value.dtype().is_complex() {
+                    return Ok(vec![Some(
+                        gradient.mul(&crate::higher::slope(*operation, &value)?)?,
+                    )]);
+                }
                 vec![Some(by_element(&gradient, &value, |gradient, saved| {
                     gradient.unary_gradient(saved, *operation)
                 })?)]
@@ -1312,9 +1416,9 @@ impl Tensor {
                     .into(),
             ));
         }
-        if requires_grad && crate::category(self.dtype()) != 2 {
+        if requires_grad && crate::category(self.dtype()) < 2 {
             return Err(TensorError(
-                "only Tensors of floating point dtype can require gradients".into(),
+                "only Tensors of floating point and complex dtype can require gradients".into(),
             ));
         }
         match &self.node {
@@ -1571,6 +1675,12 @@ fn starts(
             }
             Some(gradient) if create_graph => gradient.alias(),
             Some(gradient) => gradient.detach(),
+            None if root.numel() == 1 && root.dtype().is_complex() => {
+                return Err(TensorError(format!(
+                    "grad can be implicitly created only for real scalar outputs but got {}",
+                    root.dtype()
+                )));
+            }
             None if root.numel() == 1 => Tensor::ones_dtype(root.shape.clone(), root.dtype())?,
             None => {
                 return Err(TensorError(
@@ -1578,6 +1688,15 @@ fn starts(
                 ));
             }
         };
+        if gradient.dtype().is_complex() != root.dtype().is_complex() {
+            return Err(TensorError(format!(
+                "For complex Tensors, both grad_output and output are required to have the same \
+                 dtype. Mismatch in dtype: grad_output[{index}] has a dtype of {} and \
+                 output[{index}] has a dtype of {}.",
+                gradient.dtype(),
+                root.dtype()
+            )));
+        }
         Ok((node, gradient.to(root.dtype())?))
     };
     roots.iter().enumerate().map(start).collect()
@@ -1845,7 +1964,14 @@ impl Node {
     ) -> Result<(), TensorError> {
         let fit = |(edge, gradient): (&Edge, Option<Tensor>)| match (&edge.node, gradient) {
             (Some(_), Some(gradient)) => {
-                let gradient = sum_to(gradient, &edge.shape)?.to(edge.dtype)?;
+                let gradient = sum_to(gradient, &edge.shape)?;
+                let gradient = match edge.dtype.is_complex() {
+                    true => gradient,
+                    // A change of the imaginary part is impossible.
+                    false if gradient.dtype().is_complex() => gradient.real()?.clone(),
+                    false => gradient,
+                };
+                let gradient = gradient.to(edge.dtype)?;
                 Ok(Some(gradient))
             }
             _ => Ok(None),
@@ -2127,6 +2253,18 @@ impl Node {
             Rule::Matmul(_) => "Mm",
             Rule::Attention(..) => "ScaledDotProductFlashAttentionForCpu",
             Rule::Neg => "Neg",
+            Rule::Conj => "Conj",
+            Rule::Size(_) => "Abs",
+            Rule::Sgn(_) => "Sgn",
+            Rule::Angle(_) => "Angle",
+            Rule::RealPart(0) => "Real",
+            Rule::RealPart(_) => "Imag",
+            Rule::AsReal => "ViewAsReal",
+            Rule::AsComplex => "ViewAsComplex",
+            Rule::Fourier { .. } => "FftC2C",
+            Rule::RealFourier { .. } => "FftR2C",
+            Rule::HalfFourier { .. } => "FftC2R",
+            Rule::Parts => "Complex",
             Rule::Unary(operation, _) => return format!("{operation:?}Backward0"),
             Rule::LeakyRelu(..) => "LeakyRelu",
             Rule::Slope(Activation::HardSwish, _) => "Hardswish",

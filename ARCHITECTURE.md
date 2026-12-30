@@ -17,6 +17,8 @@ A tensor that requires gradients also holds a node of the autograd graph (`src/a
 
 With `create_graph`, the gradients come from recorded operations, so they have a graph of their own. Rules that only combine such operations do this by themselves; the others have a second formula in `src/higher.rs`. `src/python/autograd.rs` connects the graph to Python: hooks, functions of the user and saved tensors. The public names are in `src/python/gradients.py`, `derivatives.py` and `checkpoint.py`.
 
+Complex numbers (`src/complex.rs`) are pairs of floats, so a view can read the same memory as complex numbers or as their parts. The gradient of a complex number holds the derivatives for its real and its imaginary part, as in PyTorch. Rules that multiply by a derivative in the sense of complex analysis conjugate it. `src/fft.rs` has the Fourier transforms, `src/linalg.rs` the decompositions of matrices for floats and complex numbers, and `src/eig.rs` the eigenvalues of matrices without symmetry.
+
 Metadata is logically device-independent. Stage 1 retains public shape/stride fields for native callers and validates them before execution. Storage is private so future device allocations cannot be mistaken for mutable host memory. Device allocation and transfer APIs will be fallible; a future storage variant must own the corresponding backend buffer and resource lifetime.
 
 ## Backend plan

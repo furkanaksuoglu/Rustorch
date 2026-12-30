@@ -3,8 +3,9 @@
 use crate::backend::{BinaryOp, Bytes, for_dtype};
 use crate::optim::NamedTensors;
 use crate::{
-    Accumulation, Adam, AdamOptions, Comparison, DType, Draw, MatrixOperation, Optimizer,
-    Reduction, Scalar, Sgd, SgdOptions, Special, SpecialPair, Tensor, TensorError, TensorIndex,
+    Accumulation, Adam, AdamOptions, Comparison, Complex, Complex128, DType, Draw, MatrixOperation,
+    Optimizer, Reduction, Scalar, Sgd, SgdOptions, Special, SpecialPair, Tensor, TensorError,
+    TensorIndex,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::basic::CompareOp;
@@ -14,8 +15,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PyMapping, PySlice,
-    PyTuple,
+    PyBool, PyBytes, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyIterator, PyList, PyMapping,
+    PySlice, PyTuple,
 };
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -335,7 +336,7 @@ impl<F: Fn(&Tensor, &Tensor) -> Result<Tensor, TensorError>> TensorOp for F {}
 trait ScalarOp: Fn(&Tensor, Scalar) -> Result<Tensor, TensorError> {}
 impl<F: Fn(&Tensor, Scalar) -> Result<Tensor, TensorError>> ScalarOp for F {}
 
-/// A Tensor or a Python bool, int or float operand.
+/// A Tensor or a Python bool, int, float or complex operand.
 enum Operand<'py> {
     Tensor(PyRef<'py, Tensor>),
     Scalar(Scalar),
@@ -354,6 +355,8 @@ fn operand<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Operand<'py>>> {
         Scalar::Int(value.extract()?)
     } else if value.is_instance_of::<PyFloat>() {
         Scalar::Float(value.extract()?)
+    } else if let Ok(value) = value.cast::<PyComplex>() {
+        Scalar::Complex(Complex::new(value.real(), value.imag()))
     } else {
         return Ok(None);
     };
@@ -371,7 +374,7 @@ fn optional_operand<'py>(bound: Option<&Bound<'py, PyAny>>) -> PyResult<Option<O
 fn required_operand<'py>(value: &Bound<'py, PyAny>, role: &str) -> PyResult<Operand<'py>> {
     operand(value)?.ok_or_else(|| {
         PyTypeError::new_err(format!(
-            "{role} must be a Tensor or a Python bool, int or float"
+            "{role} must be a Tensor or a Python bool, int, float or complex"
         ))
     })
 }
@@ -578,6 +581,13 @@ fn in_place(
 }
 
 impl Tensor {
+    /// A copy of the real parts, with PyTorch's warning.
+    fn without_imaginary(&self, py: Python<'_>) -> PyResult<Self> {
+        let warning = c"Casting complex values to real discards the imaginary part";
+        PyErr::warn(py, &py.get_type::<PyUserWarning>(), warning, 1)?;
+        Ok(self.real()?.clone())
+    }
+
     /// `item`, with the error of Python's `float(tensor)` and `int(tensor)`.
     fn python_scalar(&self) -> PyResult<Scalar> {
         self.item().map_err(|_| {
@@ -663,6 +673,17 @@ impl Tensor {
             DType::Float16 | DType::BFloat16 => {
                 Self::from_vec(data.extract::<Vec<f32>>()?, shape)?.to(dtype)
             }
+            DType::Complex32 | DType::Complex64 | DType::Complex128 => {
+                let number = |item: PyResult<Bound<'_, PyAny>>| -> PyResult<Complex128> {
+                    let item = item?;
+                    Ok(match item.cast::<PyComplex>() {
+                        Ok(number) => Complex::new(number.real(), number.imag()),
+                        Err(_) => Complex::new(item.extract()?, 0.0),
+                    })
+                };
+                let data = data.try_iter()?.map(number).collect::<PyResult<Vec<_>>>()?;
+                Self::from_vec(data, shape)?.to(dtype)
+            }
             DType::UInt64 => match data.extract::<Vec<u64>>() {
                 Ok(data) => Self::from_vec(data, shape),
                 // Negative numbers wrap.
@@ -695,8 +716,60 @@ impl Tensor {
     }
 
     #[pyo3(name = "to")]
-    fn py_to(&self, dtype: &str) -> Result<Self, TensorError> {
-        self.to(dtype.parse()?)
+    fn py_to(&self, py: Python<'_>, dtype: &str) -> PyResult<Self> {
+        let dtype: DType = dtype.parse()?;
+        if self.dtype().is_complex() && !dtype.is_complex() && dtype != DType::Bool {
+            return Ok(self.without_imaginary(py)?.to(dtype)?);
+        }
+        Ok(self.to(dtype)?)
+    }
+
+    fn _real(&self) -> Result<Self, TensorError> {
+        self.real()
+    }
+
+    fn _imag(&self) -> Result<Self, TensorError> {
+        self.imag()
+    }
+
+    fn _conj(&self) -> Result<Self, TensorError> {
+        self.conj()
+    }
+
+    fn _sgn(&self) -> Result<Self, TensorError> {
+        self.sgn()
+    }
+
+    fn _angle(&self) -> Result<Self, TensorError> {
+        self.angle()
+    }
+
+    #[pyo3(name = "view_as_real")]
+    fn py_view_as_real(&self) -> Result<Self, TensorError> {
+        self.view_as_real()
+    }
+
+    #[pyo3(name = "view_as_complex")]
+    fn py_view_as_complex(&self) -> Result<Self, TensorError> {
+        self.view_as_complex()
+    }
+
+    fn _fft(&self, dim: isize, inverse: bool, scale: f64) -> Result<Self, TensorError> {
+        self.fft(dim, inverse, scale)
+    }
+
+    fn _rfft(&self, dim: isize, scale: f64) -> Result<Self, TensorError> {
+        self.rfft(dim, scale)
+    }
+
+    fn _irfft(&self, dim: isize, len: usize, scale: f64) -> Result<Self, TensorError> {
+        self.irfft(dim, len, scale)
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "_complex")]
+    fn py_complex(real: &Self, imag: &Self) -> Result<Self, TensorError> {
+        Self::complex(real, imag)
     }
 
     #[getter(requires_grad)]
@@ -787,6 +860,14 @@ impl Tensor {
             DType::Float32 => list::<f32>(self, py),
             DType::Float64 => list::<f64>(self, py),
             DType::Float16 | DType::BFloat16 => list::<f32>(&self.to(DType::Float32)?, py),
+            DType::Complex32 | DType::Complex64 | DType::Complex128 => {
+                let storage = self.dense()?.cast(DType::Complex128)?;
+                let values = storage.cpu_values::<Complex128>().unwrap_or_default();
+                let numbers = values
+                    .iter()
+                    .map(|z| PyComplex::from_doubles(py, z.re, z.im));
+                PyList::new(py, numbers)
+            }
             _ => list::<i64>(&self.to(DType::Int64)?, py),
         }
     }
@@ -822,6 +903,7 @@ impl Tensor {
             Scalar::Bool(value) => value.into_bound_py_any(py),
             Scalar::Int(value) => value.into_bound_py_any(py),
             Scalar::Float(value) => value.into_bound_py_any(py),
+            Scalar::Complex(z) => Ok(PyComplex::from_doubles(py, z.re, z.im).into_any()),
         }
     }
 
@@ -895,12 +977,29 @@ impl Tensor {
             Scalar::Bool(value) => f64::from(u8::from(value)),
             Scalar::Int(value) => value as f64,
             Scalar::Float(value) => value,
+            Scalar::Complex(z) if z.im == 0.0 => z.re,
+            Scalar::Complex(_) => {
+                return Err(TensorError(
+                    "value cannot be converted to type double without overflow".into(),
+                )
+                .into());
+            }
+        })
+    }
+
+    fn __complex__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyComplex>> {
+        Ok(match self.python_scalar()? {
+            Scalar::Complex(z) => PyComplex::from_doubles(py, z.re, z.im),
+            _ => PyComplex::from_doubles(py, self.__float__()?, 0.0),
         })
     }
 
     /// Rounds toward zero; Python itself raises for NaN and infinity.
     fn __int__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.python_scalar()?;
+        if let Scalar::Complex(_) = self.python_scalar()? {
+            let number = PyFloat::new(py, self.__float__()?);
+            return number.call_method0("__int__");
+        }
         self.py_item(py)?.call_method0("__int__")
     }
 
@@ -1200,6 +1299,9 @@ impl Tensor {
 
     #[pyo3(name = "view", signature = (*shape))]
     fn py_view(&self, shape: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        if let Ok((name,)) = shape.extract::<(pyo3::pybacked::PyBackedStr,)>() {
+            return self.view_as_dtype(name.parse()?);
+        }
         Ok(self.view(&int_args(shape)?)?)
     }
 
@@ -1750,6 +1852,12 @@ impl Tensor {
     ) -> PyResult<()> {
         let dtype = slf.borrow().dtype();
         let number = |scalar| -> PyResult<PyRef<'_, Self>> {
+            if matches!(scalar, Scalar::Complex(z) if z.im != 0.0) && !dtype.is_complex() {
+                return Err(PyRuntimeError::new_err(format!(
+                    "value cannot be converted to type {} without overflow",
+                    crate::torch_type_name(dtype).to_lowercase()
+                )));
+            }
             let tensor = crate::checked_scalar_tensor(scalar, dtype)?;
             Ok(Bound::new(slf.py(), tensor)?.borrow())
         };
@@ -1770,6 +1878,11 @@ impl Tensor {
                     crate::torch_type_name(dtype)
                 )));
             }
+        };
+        let lost = source.dtype().is_complex() && !dtype.is_complex() && dtype != DType::Bool;
+        let source = match lost {
+            true => Bound::new(slf.py(), source.without_imaginary(slf.py())?)?.borrow(),
+            false => source,
         };
         let items = match key.cast::<PyBool>() {
             // PyTorch special-cases a bare bool: `t[False] = x` does nothing, whatever the
@@ -1883,7 +1996,7 @@ impl Tensor {
 
     /// `~t`: like PyTorch, floats raise TypeError here (the method raises ValueError).
     fn __invert__(&self) -> PyResult<Self> {
-        if self.dtype().is_float() {
+        if self.dtype().is_float() || self.dtype().is_complex() {
             return Err(PyTypeError::new_err(
                 "~ (operator.invert) is only implemented on integer and Boolean-type tensors",
             ));
@@ -2243,6 +2356,51 @@ fn _promote_types(first: &str, second: &str) -> PyResult<&'static str> {
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
 
+impl Tensor {
+    /// The same memory as another dtype. Only for complex numbers and their parts.
+    fn view_as_dtype(&self, dtype: DType) -> PyResult<Self> {
+        if dtype == self.dtype() {
+            return Ok(self.view(
+                &self
+                    .shape
+                    .iter()
+                    .map(|&size| size as isize)
+                    .collect::<Vec<_>>(),
+            )?);
+        }
+        let mut shape: Vec<isize> = self.shape.iter().map(|&size| size as isize).collect();
+        let Some(last) = shape.last_mut() else {
+            return Err(PyRuntimeError::new_err(format!(
+                "self.dim() cannot be 0 to view {} as {} (different element sizes)",
+                self.dtype().torch_name(),
+                dtype.torch_name()
+            )));
+        };
+        if dtype == self.dtype().real() {
+            *last *= 2;
+            return Ok(self.view_as_real()?.view(&shape)?);
+        }
+        if dtype.real() != self.dtype() {
+            return Err(PyNotImplementedError::new_err(format!(
+                "view({dtype}) of a {} tensor is not implemented, only between complex numbers and \
+                 their parts",
+                self.dtype()
+            )));
+        }
+        if *last % 2 != 0 {
+            return Err(PyRuntimeError::new_err(format!(
+                "self.size(-1) must be divisible by 2 to view {} as {} (different element sizes), \
+                 but got {last}",
+                self.dtype().torch_name(),
+                dtype.torch_name()
+            )));
+        }
+        *last /= 2;
+        shape.push(2);
+        Ok(self.view(&shape)?.view_as_complex()?)
+    }
+}
+
 /// See `MatrixOperation`; `first` and `second` are its options.
 #[pyfunction]
 #[pyo3(signature = (name, inputs, first = false, second = false))]
@@ -2264,12 +2422,13 @@ fn _matrix_operation(
         "qr" => MatrixOperation::Qr,
         "reflect" => MatrixOperation::Reflect { transpose: first },
         "eigh" => MatrixOperation::Eigh { vectors: first },
+        "eig" => MatrixOperation::Eig { vectors: first },
         "svd" => MatrixOperation::Svd {
             vectors: first,
             full: second,
         },
-        "ldl" => MatrixOperation::Ldl,
-        "ldl_solve" => MatrixOperation::LdlSolve,
+        "ldl" => MatrixOperation::Ldl { hermitian: first },
+        "ldl_solve" => MatrixOperation::LdlSolve { hermitian: first },
         _ => return Err(PyValueError::new_err(format!("unknown operation {name}"))),
     };
     let inputs: Vec<&Tensor> = inputs.iter().map(|input| &**input).collect();
@@ -2711,6 +2870,7 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
         ("functions", include_str!("python/functions.py")),
         ("linalg", include_str!("python/linalg.py")),
         ("special", include_str!("python/special.py")),
+        ("spectral", include_str!("python/spectral.py")),
         ("transforms", include_str!("python/transforms.py")),
         ("distributions", include_str!("python/distributions.py")),
         ("layers", include_str!("python/layers.py")),

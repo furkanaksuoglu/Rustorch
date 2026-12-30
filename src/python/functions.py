@@ -9,11 +9,11 @@ from collections import namedtuple
 
 import rustorch._native as rt
 from rustorch._operations import (
-    FLOATS, FUNCTIONS, METHODS, TYPES, along, at_least, both, broadcast_shapes, cumulative, again, derived, diag, flip, floor_divide, groups, iinfo, listed, middle, movedim,
+    FLOATS, FUNCTIONS, METHODS, TYPES, along, at_least, both, broadcast_shapes, cumulative, again, derived, diag, flip, floor_divide, groups, iinfo, kind, listed, middle, movedim,
     nonzero, only_function, only_method, position, ranked, rows_along, tracked, written,
 )
 from rustorch._tensors import FUNCTIONS as PLAIN_FUNCTIONS, check_range
-from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, floating, full, in_single, is_grad_enabled, submodule, tensor
+from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, floating, full, in_single, inexact, is_grad_enabled, real_only, submodule, tensor
 
 # Functions with a formula for their derivative
 
@@ -22,7 +22,9 @@ def number(value, like):
     """A plain number as a tensor that does not change the dtype of `like`, unless it needs floats."""
     if isinstance(value, Tensor):
         return value
-    if isinstance(value, float) and not like.is_floating_point():
+    if isinstance(value, complex) and not like.is_complex():
+        return tensor(value, dtype=like.dtype.to_complex() if like.is_floating_point() else None)
+    if isinstance(value, float) and not inexact(like):
         return tensor(value)
     return tensor(value, dtype=None if isinstance(value, bool) else like.dtype if like.dtype != "bool" else None)
 
@@ -34,11 +36,11 @@ def pair(name, input, other):
     return (input, number(other, input)) if isinstance(input, Tensor) else (number(input, other), other)
 
 
-def with_slopes(name, function, result, inputs, slopes):
+def with_slopes(name, function, result, inputs, slopes, numbers="real"):
     """`result` of `function(*inputs)` with a gradient.
 
     `slopes(result, *inputs)` has a function for each input that gives the derivative there, or the name of a function
-    without one, or None. As in `derived`, the derivatives may only use operations with a gradient."""
+    without one, or None. As in `derived`, also for `numbers`, the derivatives may only use operations with a gradient."""
     if not tracked(*inputs):
         return result
     needed = [input.requires_grad for input in inputs]
@@ -50,14 +52,14 @@ def with_slopes(name, function, result, inputs, slopes):
         parts = zip(needed, slopes(result, *inputs))
         return [gradient * slope().to(gradient.dtype) if needs and slope else None for needs, slope in parts]
 
-    return derived(name, function, result, inputs, backward)
+    return derived(name, function, result, inputs, backward, numbers)
 
 
 def smooth(name, slope):
     """A function of one number that Rust computes. `slope` gets the input and the result."""
 
     def compute(input):
-        return with_slopes(name, compute, input.detach()._special(name), [input], lambda y, x: [lambda: slope(x, y)])
+        return with_slopes(name, compute, input.detach()._special(name), [input], lambda y, x: [lambda: slope(x, y)], "holomorphic")
 
     compute.__name__ = name
     return both(compute)
@@ -73,7 +75,7 @@ smooth("acos", lambda x, y: -(1 - x * x).rsqrt())
 smooth("sinh", lambda x, y: x.cosh())
 smooth("cosh", lambda x, y: x.sinh())
 smooth("asinh", lambda x, y: (x * x + 1).rsqrt())
-smooth("acosh", lambda x, y: (x * x - 1).rsqrt())
+smooth("acosh", lambda x, y: (x + 1).rsqrt() * (x - 1).rsqrt() if x.is_complex() else (x * x - 1).rsqrt())
 smooth("atanh", lambda x, y: 1 / (1 - x * x))
 smooth("erfc", lambda x, y: -2 / math.sqrt(math.pi) * (-x * x).exp())
 smooth("erfinv", lambda x, y: math.sqrt(math.pi) / 2 * (y * y).exp())
@@ -83,7 +85,7 @@ smooth("sinc", sinc_slope)
 smooth("i0", lambda x, y: rt.special.i1(x))
 
 
-def smooth_pair(name, slopes, both_tensors=True):
+def smooth_pair(name, slopes, both_tensors=True, numbers="real"):
     """A function of two numbers. `slopes` gets them and the result, and returns two functions for the derivatives."""
 
     def compute(input, other):
@@ -91,7 +93,7 @@ def smooth_pair(name, slopes, both_tensors=True):
             raise TypeError(f"{name}(): both arguments must be Tensors")
         input, other = pair(name, input, other)
         result = input.detach()._special_with(other.detach(), name)
-        return with_slopes(name, compute, result, [input, other], lambda r, x, y: slopes(x, y, r))
+        return with_slopes(name, compute, result, [input, other], lambda r, x, y: slopes(x, y, r), numbers)
 
     compute.__name__ = name
     return both(compute)
@@ -108,7 +110,12 @@ def apart(x, y):
 
 smooth_pair("atan2", lambda y, x, r: (lambda: x / (x * x + y * y), lambda: -y / (x * x + y * y)))
 smooth_pair("hypot", lambda x, y, r: (lambda: x / r, lambda: y / r))
-smooth_pair("logaddexp", lambda x, y, r: (lambda: apart(x, y).sigmoid(), lambda: apart(y, x).sigmoid()))
+def share(x, y, result):
+    """The part of `exp(x)` in `exp(result)`, which is `exp(x) + exp(y)`."""
+    return apart(x, result).exp() if x.is_complex() else apart(x, y).sigmoid()
+
+
+smooth_pair("logaddexp", lambda x, y, r: (lambda: share(x, y, r), lambda: share(y, x, r)), numbers="holomorphic")
 smooth_pair("logaddexp2", lambda x, y, r: (lambda: (apart(x, y) * math.log(2)).sigmoid(), lambda: (apart(y, x) * math.log(2)).sigmoid()))
 smooth_pair("copysign", lambda x, y, r: (lambda: (r / x).detach().masked_fill(x == 0, 0), lambda: rt.zeros_like(r)), both_tensors=False)
 smooth_pair("xlogy", lambda x, y, r: (lambda: y.log().masked_fill((x == 0) & (y <= 0), 0), lambda: x / y), both_tensors=False)
@@ -161,6 +168,7 @@ def mvlgamma(input, p):
 @both
 @in_single
 def logit(input, eps=None):
+    real_only("logit", input)
     x = floating(input.detach())
     x = x if eps is None else x.clamp(eps, 1 - eps)
 
@@ -189,9 +197,10 @@ def fmin(input, other):
 
 @both
 def float_power(input, exponent):
-    """The power in float64."""
+    """The power in float64, or in complex128."""
     input, exponent = pair("float_power", input, exponent)
-    return input.double() ** exponent.double()
+    dtype = "complex128" if input.is_complex() or exponent.is_complex() else "float64"
+    return input.to(dtype) ** exponent.to(dtype)
 
 
 @both
@@ -240,17 +249,19 @@ def signbit(input):
 
 @both
 def isposinf(input):
+    real_only("isposinf", input)
     return input == math.inf if input.is_floating_point() else rt.zeros_like(input, dtype="bool")
 
 
 @both
 def isneginf(input):
+    real_only("isneginf", input)
     return input == -math.inf if input.is_floating_point() else rt.zeros_like(input, dtype="bool")
 
 
 @both
 def isreal(input):
-    return rt.ones_like(input, dtype="bool")
+    return input.imag == 0 if input.is_complex() else rt.ones_like(input, dtype="bool")
 
 
 @only_function
@@ -274,54 +285,97 @@ def positive(input):
 
 @both
 def rad2deg(input):
+    real_only("rad2deg", input)
     return input * (180 / math.pi)
 
 
 @both
 def deg2rad(input):
+    real_only("deg2rad", input)
     return input * (math.pi / 180)
 
 
 @both
 def angle(input):
-    """pi for negative numbers and 0 for others."""
+    """For real numbers, pi for negative ones and 0 for others."""
+    if input.is_complex():
+        return input._angle()
     x = floating(input.detach())
     result = rt.where(x < 0, tensor(math.pi, dtype=x.dtype), x * 0).masked_fill(x > 0, 0)
     return with_slopes("angle", angle, result, [input], lambda y, x: [lambda: rt.zeros_like(x)])
 
 
-@both
+@only_function
 def real(input):
-    return input
+    """The real parts, in the same memory."""
+    return input._real() if input.is_complex() else input
 
 
 @only_function
 def imag(input):
-    raise RuntimeError("imag is not implemented for tensors with non-complex dtypes.")
+    return input._imag()
 
 
-def same(name):
-    """The functions for complex numbers that return real ones unchanged."""
+def part(read):
+    """`x.real` and `x.imag`, which a program can also write to."""
 
-    def compute(input):
-        return input
+    def write(self, value):
+        read(self)[...] = value
 
-    compute.__name__ = name
-    return both(compute)
+    return property(read, write)
 
 
-for name in ("conj", "resolve_conj", "resolve_neg"):
-    same(name)
+@both
+def conj(input):
+    """A copy. In PyTorch it is a view, so that later changes of the input reach it."""
+    return input._conj() if input.is_complex() else input
 
 
 @both
 def conj_physical(input):
+    return conj(input)
+
+
+@both
+def resolve_conj(input):
+    return input
+
+
+@both
+def resolve_neg(input):
     return input
 
 
 @both
 def sgn(input):
-    return input.sign()
+    return input._sgn() if input.is_complex() else input.sign()
+
+
+def from_parts(real, imag):
+    """Complex numbers from their parts."""
+    return Tensor._complex(real, imag)
+
+
+from_parts.__name__ = "complex"
+only_function(from_parts)
+
+
+@only_function
+def polar(abs, angle):
+    if abs.dtype != angle.dtype:
+        raise RuntimeError(f"Expected object of scalar type {TYPES[abs.dtype][:-6]} but got scalar type {TYPES[angle.dtype][:-6]} for second argument")
+    return Tensor._complex(abs * angle.cos(), abs * angle.sin())
+
+
+@only_function
+def view_as_real(input):
+    """Pairs of real numbers in a new last dimension, in the same memory."""
+    return input.view_as_real()
+
+
+@only_function
+def view_as_complex(input):
+    return input.view_as_complex()
 
 
 @both
@@ -354,7 +408,7 @@ def is_same_size(input, other):
 
 for name in ("is_conj", "is_neg", "is_inference"):
     FUNCTIONS[name] = METHODS[name] = lambda input: False
-FUNCTIONS["is_complex"] = lambda input: False
+FUNCTIONS["is_complex"] = lambda input: input.is_complex()
 FUNCTIONS["is_nonzero"] = lambda input: input.is_nonzero()
 
 
@@ -370,11 +424,6 @@ def result_type(tensor1, tensor2):
 @only_function
 def promote_types(type1, type2):
     return DTYPES[rt._promote_types(as_dtype(type1), as_dtype(type2))]
-
-
-def kind(dtype):
-    dtype = DTYPES[as_dtype(dtype)]
-    return 0 if dtype == "bool" else 2 if dtype.is_floating_point else 1
 
 
 @only_function
@@ -429,7 +478,7 @@ def ravel(input):
 def adjoint(input):
     if input.ndim == 1:
         raise RuntimeError("tensor.adjoint() is only supported on matrices or batches of matrices. Got 1-D tensor.")
-    return input.transpose(-2, -1) if input.ndim else input
+    return conj(input.transpose(-2, -1) if input.ndim else input)
 
 
 @only_function
@@ -605,7 +654,7 @@ def sum_to_size(input, *size):
 
 def blended(input, product, beta, alpha):
     """`beta * input + alpha * product`. With `beta` 0, even NaN in `input` does not count."""
-    if not input.is_floating_point():
+    if not inexact(input):
         beta, alpha = int(beta), int(alpha)
     product = product if alpha == 1 else product * alpha
     shape = broadcast_shapes(input.shape, product.shape)
@@ -649,7 +698,7 @@ def addr(input, vec1, vec2, *, beta=1, alpha=1):
 
 @both
 def vdot(input, other):
-    return FUNCTIONS["dot"](input, other)
+    return FUNCTIONS["dot"](conj(input), other)
 
 
 @only_function
@@ -786,7 +835,7 @@ def aminmax(input, *, dim=None, keepdim=False):
 
 
 def without_nan(input):
-    return input.masked_fill(input != input, 0) if input.is_floating_point() else input
+    return input.masked_fill(input != input, 0) if inexact(input) else input
 
 
 @both
@@ -833,7 +882,7 @@ cumulative_extremum("cummin")
 @both
 @in_single
 def logcumsumexp(input, dim):
-    if not input.is_floating_point():
+    if not inexact(input):
         raise RuntimeError("logcumsumexp only supports floating point numbers")
     return cumulative(input, dim, FUNCTIONS["logaddexp"], -math.inf, None)
 
@@ -961,7 +1010,7 @@ def cov(input, *, correction=1, fweights=None, aweights=None):
     if bool(divisor <= 0):
         divisor = divisor * 0
     x = x - mean.unsqueeze(1)
-    result = x @ (x if weights is None else x * weights).t() / divisor
+    result = x @ conj((x if weights is None else x * weights).t()) / divisor
     return result.squeeze() if input.ndim < 2 else result.squeeze() if result.numel() == 1 else result
 
 
@@ -973,8 +1022,9 @@ def corrcoef(input):
     result = cov(input)
     if not result.ndim:
         return result / result
-    lengths = result.diagonal().sqrt()
-    return (result / lengths.unsqueeze(1) / lengths.unsqueeze(0)).clamp(-1, 1)
+    lengths = result.diagonal().real.sqrt()
+    result = result / lengths.unsqueeze(1) / lengths.unsqueeze(0)
+    return from_parts(result.real.clamp(-1, 1), result.imag.clamp(-1, 1)) if result.is_complex() else result.clamp(-1, 1)
 
 
 # Sorted sequences and counting
@@ -1108,7 +1158,7 @@ def reduce_at(input, positions, values, reduce, include_self=True):
         if reduce == "sum":
             return total
         counts = (counts + include_self).masked_fill(~touched, 1)
-        return total / counts.to(total.dtype) if total.is_floating_point() else floor_divide(total, counts.to(total.dtype))
+        return total / counts.to(total.dtype) if inexact(total) else floor_divide(total, counts.to(total.dtype))
     if not include_self:
         # Each element that is written takes one of the values as its start.
         flat = x.reshape(-1).clone()
@@ -1324,6 +1374,13 @@ def empty_strided(size, stride, **options):
 METHODS["new_empty_strided"] = lambda self, size, stride, **options: empty_strided(size, stride, **{"dtype": self.dtype, **options})
 
 
+def window_of(formula, length, periodic, dtype):
+    if length < 2:
+        return rt.ones(length, dtype=dtype)
+    count = length + bool(periodic)
+    return formula(rt.arange(count, dtype="float64") / (count - 1))[:length].to(dtype)
+
+
 def window(name, formula):
     """A window for signals. `periodic` leaves out the last number, which would repeat the first one."""
 
@@ -1333,11 +1390,7 @@ def window(name, formula):
             raise RuntimeError(f"{name} expects floating point dtypes, got: {dtype!r}")
         if window_length < 0:
             raise RuntimeError(f"{name} requires non-negative window_length, got window_length={window_length}")
-        if window_length < 2:
-            return finish(rt.ones(window_length, dtype=dtype), device, requires_grad)
-        count = window_length + bool(periodic)
-        places = rt.arange(count, dtype="float64") / (count - 1)
-        return finish(formula(places, *settings, **named)[:window_length].to(dtype), device, requires_grad)
+        return finish(window_of(lambda places: formula(places, *settings, **named), window_length, periodic, dtype), device, requires_grad)
 
     compute.__name__ = name
     return only_function(compute)
@@ -1450,6 +1503,7 @@ def log_normal_(self, mean=1, std=2, *, generator=None):
 @only_method
 def random_(self, *limits, generator=None, **named):
     """Whole numbers from `from` to `to` - 1, or below the largest one that the dtype can count to."""
+    real_only("random_", self)
     low, high = named.get("from", limits[0] if len(limits) > 1 else 0), named.get("to", limits[-1] if limits else None)
     if high is None and self.dtype in ("int32", "int64"):
         return self.copy_(drawn(generator, rt._random_bits, self.dtype == "int64", list(self.shape)))
@@ -1467,8 +1521,9 @@ def random_(self, *limits, generator=None, **named):
 
 @only_method
 def float_power_(self, exponent):
-    if self.dtype != "float64":
-        raise RuntimeError(f"the base given to float_power_ has dtype {self.dtype} but the operation's result requires dtype float64")
+    needed = "complex128" if self.is_complex() or (exponent.is_complex() if isinstance(exponent, Tensor) else isinstance(exponent, complex)) else "float64"
+    if self.dtype != needed:
+        raise RuntimeError(f"the base given to float_power_ has dtype {self.dtype} but the operation's result requires dtype {needed}")
     return written("float_power")(self, exponent)
 
 
@@ -1701,13 +1756,13 @@ def install():
         "__rlshift__": lambda self, other: number(other, self) << self, "__rrshift__": lambda self, other: number(other, self) >> self,
         "__rdiv__": Tensor.__rtruediv__, "__idiv__": Tensor.div_, "__div__": Tensor.div, "__ifloordiv__": at_once("floor_divide_"), "__imod__": at_once("remainder_"),
         "__ipow__": at_once("pow_"), "__ilshift__": at_once("bitwise_left_shift_"), "__irshift__": at_once("bitwise_right_shift_"),
-        "__array_priority__": 1000, "imag": property(FUNCTIONS["imag"]), "get_device": rt.get_device, "to_dense": lambda self, dtype=None: self.to(dtype) if dtype else self,
+        "__array_priority__": 1000, "get_device": rt.get_device, "to_dense": lambda self, dtype=None: self.to(dtype) if dtype else self,
         "is_cpu": True, "is_quantized": False, "is_meta": False, "is_nested": False, "is_mkldnn": False, "is_xpu": False, "is_mps": False, "is_sparse_csr": False,
         "is_shared": lambda self: False, "share_memory_": lambda self: self, "is_distributed": lambda self: False, "volatile": False,
         "hardshrink": lambda self, lambd=0.5: F.hardshrink(self, lambd), "prelu": lambda self, weight: F.prelu(self, weight),
         "new": lambda self, *data: rt.tensor(*data, dtype=self.dtype) if data and not isinstance(data[0], int) else rt.zeros(*data or (0,), dtype=self.dtype),
         "dim_order": lambda self: tuple(range(self.ndim)), "is_set_to": lambda self, other: self is other,
-        "mH": property(adjoint),
+        "mH": property(adjoint), "real": part(real), "imag": part(imag),
     }
     for name, value in operators.items():
         setattr(Tensor, name, value)

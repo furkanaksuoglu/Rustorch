@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — Complex numbers and Fourier transforms
+
+- Tensors can be `complex64` and `complex128`, with PyTorch's rules for mixed types, and gradients. Nearly all functions that have a meaning for complex numbers take them; the others, such as `max` and `sort`, raise an error. `complex32` works, too, but is rounded much more.
+- New functions: `complex`, `polar`, `real`, `imag`, `angle`, `sgn`, `conj`, `view_as_real`, `view_as_complex`, `isreal` and others. `x.real`, `x.imag` and `view_as_real` share the memory of `x`, and so does `view` with a dtype between complex numbers and floats.
+- `rustorch.fft` with all functions of PyTorch, for any length, also for prime numbers; `stft` and `istft`; `signal.windows`.
+- `linalg.eig` and `linalg.eigvals`, also for real matrices. All other functions of `linalg` take complex matrices.
+- Layers such as `Linear` and `Conv2d`, the optimizers, NumPy arrays, `.pt` files and safetensors files work with complex numbers.
+- **Changed:** `rustorch.complex64`, `rustorch.fft` and `from_numpy` with complex numbers no longer raise an error.
+- Fixed: the second derivative of `det` was wrong for matrices that are singular or almost singular, and `slogdet` of several matrices raised an error in `backward` after `sum()`.
+- Different from PyTorch: `conj()`, `mH` and `adjoint()` of complex numbers make a copy, and `is_conj()` is always false. `eig` can return the eigenvalues in another order, and the vectors of `eig`, `eigh` and `svd` can have another phase. As in PyTorch, a loss that depends on this phase is an error.
+- Also different: `polar` has the right gradient for sizes that are 0 or negative. The gradient of `cholesky` for a complex matrix has real numbers on its diagonal. The imaginary part of `logcumsumexp` can differ by a multiple of 2π. `view` with another dtype only works between complex numbers and their parts.
+
 ## Unreleased — Your own gradients and gradients of gradients
 
 - `create_graph=True` for `backward` and `autograd.grad`: gradients of gradients, as often as you like. Only a few functions raise an error there, such as `ctc_loss`, which PyTorch cannot differentiate twice either, and samples of `Gamma` and `Dirichlet`.

@@ -127,7 +127,7 @@ BAD = {
     "overlap": file("{" + entry() + "," + entry("y") + "}", DATA),
     "data_missing": file("{" + entry() + "}", bytes(3)),
     "data_left": file("{" + entry() + "}", bytes(5)),
-    "unsupported": file("{" + entry(dtype="C64", offsets="[0,8]") + "}", bytes(8)),
+    "unsupported": file("{" + entry(dtype="C32", offsets="[0,8]") + "}", bytes(8)),
     "escape": file('{"\\x":1}'),
     "half_pair": file('{"\\ud83d":1}'),
     "wrong_pair": file('{"\\ud83d\\u0061":1}'),
@@ -139,7 +139,7 @@ BAD = {
 @pytest.mark.parametrize("name", BAD)
 def test_wrong_files(tmp_path, name):
     (tmp_path / "x").write_bytes(BAD[name])
-    with pytest.raises(ValueError, match="safetensors file|unsupported dtype C64"):
+    with pytest.raises(ValueError, match="safetensors file|unsupported dtype C32"):
         load_file(tmp_path / "x")
 
 

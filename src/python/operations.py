@@ -7,7 +7,7 @@ import os
 from collections import namedtuple
 
 import rustorch._native as rt
-from rustorch._tensors import DTYPES, Tensor, as_dtype, drawn, floating, full, in_single, is_grad_enabled, set_grad_enabled, tensor
+from rustorch._tensors import DTYPES, PARTS, Tensor, as_dtype, drawn, floating, full, in_single, inexact, is_grad_enabled, real_only, set_grad_enabled, tensor
 
 METHODS = {}
 FUNCTIONS = {}
@@ -75,13 +75,22 @@ def node_name(name):
     return "".join(part[:1].upper() + part[1:] for part in name.split("_")) + "Backward0"
 
 
-def derived(name, function, result, inputs, backward):
+def derived(name, function, result, inputs, backward, numbers="real"):
     """`result`, which was computed from `inputs` without a graph, with a gradient.
 
     `backward(gradient, result, *inputs)` returns a gradient or None for each input. For gradients of gradients, these
-    tensors have a graph, and `function(*inputs)` gives the result again, so both may only use operations with a gradient."""
+    tensors have a graph, and `function(*inputs)` gives the result again, so both may only use operations with a gradient.
+
+    `numbers` says for which ones the formula is right: "real", or "holomorphic" if it multiplies by a derivative in the
+    sense of complex analysis, or "any" if it is the gradient for complex numbers too."""
     if not tracked(*inputs):
         return result
+    if any(value.is_complex() for value in (result, *inputs)):
+        if numbers == "real":
+            return result._without_derivative(inputs, f"{name} of complex numbers")
+        if numbers == "holomorphic":
+            formula_of, mirrored = backward, lambda value: None if value is None else value.conj()  # noqa: E731
+            backward = lambda gradient, *values: list(map(mirrored, formula_of(gradient.conj(), *values)))  # noqa: E731
     kept, known = [rt._keep(input) for input in inputs], rt._keep(result)
 
     def formula(gradient):
@@ -121,7 +130,10 @@ def true_divide(input, other):
 
 
 def check_alpha(alpha, *values):
-    if isinstance(alpha, float) and not any(isinstance(value, float) or isinstance(value, Tensor) and value.is_floating_point() for value in values):
+    highest = builtins.max(kind(value.dtype) if isinstance(value, Tensor) else 3 if isinstance(value, complex) else 2 * isinstance(value, float) for value in values)
+    if isinstance(alpha, complex) and highest < 3:
+        raise RuntimeError("For non-complex input tensors, argument alpha must not be a complex number.")
+    if isinstance(alpha, float) and highest < 2:
         raise RuntimeError("For integral input tensors, argument alpha must not be a floating point number.")
 
 
@@ -168,6 +180,7 @@ def round(self, *, decimals=0):
 
 @both
 def trunc(input):
+    real_only("trunc", input)
     if not input.is_floating_point() and input.dtype != "bool":
         return input.clone()
     return rt.where(input < 0, input.ceil(), input.floor())
@@ -245,6 +258,8 @@ def clamp_max(input, max):
 
 @both
 def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
+    if input.is_complex():
+        return rt.complex(*(nan_to_num(part, nan, posinf, neginf) for part in (input.real, input.imag)))
     if not input.is_floating_point():
         return input.clone()
     limit = finfo(input.dtype).max
@@ -258,6 +273,7 @@ def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
 
 @both
 def dot(input, other):
+    """The sum of the products. `vdot` takes the conjugate of the first tensor, this function does not."""
     if input.ndim != 1 or other.ndim != 1:
         raise RuntimeError(f"1D tensors expected, but got {input.ndim}D and {other.ndim}D tensors")
     return input @ other
@@ -809,7 +825,7 @@ def shifted(input, dim, step, value):
 
 
 def cumulative(input, dim, join, start, dtype):
-    input = input.to(dtype) if dtype else input if input.is_floating_point() else input.to("int64")
+    input = input.to(dtype) if dtype else input if inexact(input) else input.to("int64")
     if not input.ndim or not input.numel():
         return input.clone()
     dim, step = position(dim, input.ndim), 1
@@ -822,7 +838,7 @@ def cumulative(input, dim, join, start, dtype):
 
 @both
 def cumsum(input, dim, *, dtype=None):
-    input = input.to(dtype) if dtype else input if input.is_floating_point() else input.to("int64")
+    input = input.to(dtype) if dtype else input if inexact(input) else input.to("int64")
     return input._cumsum(dim).to(input.dtype)
 
 
@@ -837,7 +853,7 @@ def logsumexp(input, dim, keepdim=False):
     input = floating(input)
     if not input.numel():
         return input.exp().sum(dim, keepdim).log()
-    highest = input.detach().amax(dim, True)
+    highest = input.detach().real.amax(dim, True)
     highest = highest.masked_fill(highest.isfinite().logical_not(), 0)
     result = (input - highest).exp().sum(dim, True).log() + highest
     return result if keepdim else squeezed(result, dim)
@@ -889,7 +905,7 @@ def middle(name, input, dim, keepdim, skip_nan=False):
     if dim is None:
         flat = input.reshape(-1)
         if not flat.numel():
-            return flat.sum() * math.nan if input.is_floating_point() else tensor(0)
+            return flat.sum() * math.nan if inexact(input) else tensor(0)
         value = middle(name, flat.detach(), 0, False, skip_nan).values
         if not tracked(input):
             return value
@@ -1037,6 +1053,7 @@ def bincount(input, weights=None, minlength=0):
 @only_function
 @in_single
 def cdist(x1, x2, p=2.0, compute_mode=None):
+    real_only("cdist", x1, x2)
     if p < 0:
         raise RuntimeError("cdist only supports non-negative p values")
     if x1.shape[-1] != x2.shape[-1]:
@@ -1113,11 +1130,13 @@ def bernoulli(input, p=None, *, generator=None):
 def logspace(start, end, steps, base=10.0, *, dtype=None, device=None, requires_grad=False):
     if steps < 0:
         raise RuntimeError("number of steps must be non-negative")
-    dtype = as_dtype(dtype) or rt.get_default_dtype()
-    whole = not DTYPES[dtype].is_floating_point
+    values = rt.linspace(start, end, steps, dtype="float64" if kind(as_dtype(dtype) or "bool") == 1 else None)
+    dtype = as_dtype(dtype) or values.dtype
+    whole = kind(dtype) < 2
     if whole:
         start, end = int(start), int(end)
-    powers = [base**value for value in rt.linspace(start, end, steps, dtype="float64").tolist()]
+    numbers = "complex128" if DTYPES[dtype].is_complex or values.is_complex() else "float64"
+    powers = [base**value for value in rt.linspace(start, end, steps, dtype=numbers).tolist()]
     return tensor([int(power) for power in powers] if whole else powers, dtype=dtype, device=device, requires_grad=requires_grad)
 
 
@@ -1133,13 +1152,21 @@ def update(self, result):
     return self
 
 
+def kind(dtype):
+    """Which dtypes hold the numbers of others: bool, whole numbers, floats, complex numbers."""
+    dtype = DTYPES[as_dtype(dtype)]
+    return 0 if dtype == "bool" else 3 if dtype.is_complex else 2 if dtype.is_floating_point else 1
+
+
 def written(name):
     """`x.name_()`: the operation `name` in place."""
 
     def run(self, *args, **options):
         result = getattr(self, name)(*args, **options)
         if result.dtype != self.dtype:
-            if result.is_floating_point() and not self.is_floating_point() or self.dtype == "bool":
+            if self.is_complex() and result.is_floating_point():
+                raise RuntimeError(f"In-place {name} is not supported for complex tensors.")
+            if kind(result.dtype) > kind(self.dtype) or self.dtype == "bool":
                 raise RuntimeError(f"result type {result.dtype} can't be cast to the desired output type {self.dtype}")
             result = result.to(self.dtype)
         if result.shape != self.shape:
@@ -1212,6 +1239,7 @@ FLOATS = {"float16": (10, 15, 3), "bfloat16": (7, 127, 2), "float32": (23, 127, 
 def finfo(type=None):
     """The limits of a float dtype."""
     name = str(type or rt.get_default_dtype())
+    name = PARTS.get(name, name)
     if name not in FLOATS:
         raise TypeError(f"torch.finfo() requires a floating point input type. Use torch.iinfo to handle '{name}'")
     fraction, exponent, digits = FLOATS[name]
@@ -1240,7 +1268,8 @@ def is_tensor(obj):
 TYPES = {
     "bool": "BoolTensor", "uint8": "ByteTensor", "int8": "CharTensor", "int16": "ShortTensor", "int32": "IntTensor", "int64": "LongTensor",
     "uint16": "UInt16Tensor", "uint32": "UInt32Tensor", "uint64": "UInt64Tensor", "float16": "HalfTensor", "bfloat16": "BFloat16Tensor",
-    "float32": "FloatTensor", "float64": "DoubleTensor",
+    "float32": "FloatTensor", "float64": "DoubleTensor", "complex32": "ComplexHalfTensor", "complex64": "ComplexFloatTensor",
+    "complex128": "ComplexDoubleTensor",
 }
 
 
@@ -1286,8 +1315,8 @@ def install():
         "new_empty": lambda self, *size, **options: self.new_zeros(*size, **options), "is_nonzero": lambda self: bool(self),
         "element_size": lambda self: self.dtype.itemsize, "itemsize": property(lambda self: self.dtype.itemsize),
         "nbytes": property(lambda self: self.dtype.itemsize * self.numel()), "mT": property(lambda self: self.transpose(-2, -1)),
-        "H": property(lambda self: self.t()), "stride": lambda self, dim=None: tuple(self.strides) if dim is None else self.strides[dim],
-        "equal": rt.equal, "allclose": rt.allclose, "isclose": rt.isclose, "is_complex": lambda self: False, "pin_memory": lambda self, device=None: self,
+        "H": property(lambda self: self.t().conj()), "stride": lambda self, dim=None: tuple(self.strides) if dim is None else self.strides[dim],
+        "equal": rt.equal, "allclose": rt.allclose, "isclose": rt.isclose, "pin_memory": lambda self, device=None: self,
         "is_pinned": lambda self: False, "is_sparse": False, "layout": property(lambda self: "torch.strided"),
     }
     for name, value in extra.items():

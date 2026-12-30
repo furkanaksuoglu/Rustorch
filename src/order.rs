@@ -1,6 +1,6 @@
 //! Sorting rows, and finding only their first elements.
 
-use crate::backend::{COSTLY, Element, for_dtype, reserve};
+use crate::backend::{COSTLY, Element, reserve};
 use crate::half::{Bf16, F16};
 use crate::threads::{collect_rows, no_output};
 use crate::{DType, TensorError};
@@ -113,11 +113,27 @@ pub(crate) fn first_positions(
             }
         })
     }
+    if storage.dtype().is_complex() {
+        return Err(TensorError(
+            "Sort currently does not support complex dtypes on CPU".into(),
+        ));
+    }
     // Four bytes for a position are enough for the short dtypes, except in rows of 16 GB.
     if u32::try_from(len).is_err() && storage.dtype().size() < 8 {
         return first_positions(&storage.cast(DType::Float64)?, len, count, descending);
     }
-    for_dtype!(storage.dtype(), T => run::<T>(storage.cpu_values(), len, count, descending))
+    macro_rules! run_as {
+        ($($dtype:ident $type:ty),*) => {
+            match storage.dtype() {
+                $(DType::$dtype => run::<$type>(storage.cpu_values(), len, count, descending),)*
+                dtype => Err(TensorError(format!("{} has no order", dtype.torch_name()))),
+            }
+        };
+    }
+    run_as!(
+        Bool bool, UInt8 u8, Int8 i8, Int16 i16, Int32 i32, Int64 i64, UInt16 u16, UInt32 u32,
+        UInt64 u64, Float16 F16, BFloat16 Bf16, Float32 f32, Float64 f64
+    )
 }
 
 /// Fill `list` with the first `count` elements of `row`, in order. Most elements of a long row are

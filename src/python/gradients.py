@@ -11,7 +11,7 @@ import weakref
 from collections import namedtuple
 
 import rustorch._native as rt
-from rustorch._tensors import Tensor, enable_grad, inference_mode, is_grad_enabled, no_grad, set_grad_enabled, strict_no_grad, submodule
+from rustorch._tensors import Tensor, enable_grad, inexact, inference_mode, is_grad_enabled, no_grad, set_grad_enabled, strict_no_grad, submodule
 
 # backward and grad
 
@@ -709,10 +709,10 @@ def finish(ctx, args, outputs, records):
     for place, value in enumerate(ctx.to_save):
         if value is not None and not isinstance(value, Tensor):
             raise TypeError(f"save_for_backward can only save variables, but argument {place} is of type {type(value).__name__}")
-    joined = {place: value for place, value in enumerate(outputs) if isinstance(value, Tensor) and value.is_floating_point() and id(value) not in constant}
+    joined = {place: value for place, value in enumerate(outputs) if isinstance(value, Tensor) and inexact(value) and id(value) not in constant}
     saved, for_forward = ctx.to_save or ctx.saved_for_forward, ctx.saved_for_forward if ctx.to_save else ()
     ctx.to_save = ctx.saved_for_forward = ()
-    ctx._inputs = [(value.shape, value.dtype) if isinstance(value, Tensor) and value.is_floating_point() else None for value in args]
+    ctx._inputs = [(value.shape, value.dtype) if isinstance(value, Tensor) and inexact(value) else None for value in args]
     inputs = [value for value in args if isinstance(value, Tensor)]
     shapes = [value.shape if isinstance(value, Tensor) else None for value in args]
     results = [(value.shape, value.dtype) if isinstance(value, Tensor) else None for value in outputs]

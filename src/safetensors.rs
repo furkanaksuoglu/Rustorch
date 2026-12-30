@@ -109,10 +109,11 @@ fn failed(error: TensorError) -> io::Error {
 }
 
 /// The dtypes and their names in files, in the order of the official implementation.
-const NAMES: [(DType, &str); 13] = [
+const NAMES: [(DType, &str); 14] = [
     (DType::UInt64, "U64"),
     (DType::Int64, "I64"),
     (DType::Float64, "F64"),
+    (DType::Complex64, "C64"),
     (DType::Float32, "F32"),
     (DType::UInt32, "U32"),
     (DType::Int32, "I32"),
@@ -126,9 +127,12 @@ const NAMES: [(DType, &str); 13] = [
 ];
 
 /// Files are little-endian. The same function converts in both directions.
-fn little_endian<const N: usize>(mut bytes: [u8; N]) -> [u8; N] {
+/// Each part of a complex number has its own order.
+fn little_endian<const N: usize>(dtype: DType, mut bytes: [u8; N]) -> [u8; N] {
     if cfg!(target_endian = "big") {
-        bytes.reverse();
+        bytes
+            .chunks_mut(dtype.real().size())
+            .for_each(<[u8]>::reverse);
     }
     bytes
 }
@@ -148,6 +152,11 @@ fn plan<'a>(tensors: &[(&'a str, &'a Tensor)]) -> io::Result<(String, Vec<&'a Te
             ))));
         }
         let dtype = tensor.dtype();
+        let Some(rank) = rank(dtype) else {
+            return Err(failed(TensorError(format!(
+                "safetensors files have no dtype {dtype}, which the tensor \"{name}\" has"
+            ))));
+        };
         let stop = start + tensor.numel() * dtype.size();
         let shape: Vec<_> = tensor.shape.iter().map(usize::to_string).collect();
         if start > 0 || names.len() > 1 {
@@ -156,7 +165,7 @@ fn plan<'a>(tensors: &[(&'a str, &'a Tensor)]) -> io::Result<(String, Vec<&'a Te
         quote(name, &mut header);
         header.push_str(&format!(
             ":{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{start},{stop}]}}",
-            rank(dtype).map_or("", |rank| NAMES[rank].1),
+            NAMES[rank].1,
             shape.join(",")
         ));
         start = stop;
@@ -217,7 +226,7 @@ fn write_values<T: Bytes<N>, const N: usize>(
         buffer.extend(
             chunk
                 .iter()
-                .flat_map(|&value| little_endian(value.to_bytes())),
+                .flat_map(|&value| little_endian(T::DTYPE, value.to_bytes())),
         );
         file.write_all(&buffer)?;
     }
@@ -239,7 +248,7 @@ fn read<T: Bytes<N>, const N: usize>(
                 .as_chunks::<N>()
                 .0
                 .iter()
-                .map(|&bytes| T::from_bytes(little_endian(bytes))),
+                .map(|&bytes| T::from_bytes(little_endian(T::DTYPE, bytes))),
         );
     }
     Tensor::from_vec(values, shape).map_err(failed)

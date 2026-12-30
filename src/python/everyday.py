@@ -6,7 +6,7 @@ import types
 import warnings
 
 import rustorch._native as rt
-from rustorch import _blocks, _checkpoint, _data, _derivatives, _distributions, _functional, _functions, _gradients, _helpers, _layers, _linalg, _special, _modules, _operations, _optim, _sequences, _tensors
+from rustorch import _blocks, _checkpoint, _data, _derivatives, _distributions, _functional, _functions, _gradients, _helpers, _layers, _linalg, _special, _modules, _operations, _optim, _sequences, _spectral, _tensors
 from rustorch._files import load, save
 from rustorch._tensors import no_grad, submodule
 
@@ -29,8 +29,6 @@ def name_functions():
 
 def missing(module):
     def find(name):
-        if name in ("complex32", "complex64", "complex128", "chalf", "cfloat", "cdouble"):
-            raise AttributeError(f"Rustorch has no complex numbers, and so no dtype {name}")
         raise AttributeError(f"{module} has no '{name}' yet. The README lists what works and what is missing")
 
     return find
@@ -185,12 +183,14 @@ def install():
     for name in ("cat", "stack", "where"):
         getattr(rt, name).__name__ = name
     for dtype, name in _operations.TYPES.items():
-        setattr(rt, name, tensor_type(name, dtype))
+        if "Complex" not in name:
+            setattr(rt, name, tensor_type(name, dtype))
     rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
     _derivatives.install()
     _functions.install()
     _linalg.install()
     _special.install()
+    _spectral.install()
     _distributions.install()
     _modules.refuse_uninitialized()
     name_functions()

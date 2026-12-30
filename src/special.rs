@@ -5,6 +5,7 @@ use crate::backend::{
     Arith, BroadcastLayout, CHEAP, COSTLY, Element, Storage, broadcast_map, convert, erf,
     for_dtype, zip_map,
 };
+use crate::complex::{self, Complex64, Complex128};
 use crate::half::{Bf16, F16, next_up};
 use crate::threads::{Slots, collect_rows, no_output};
 use crate::{DType, Device, Tensor, TensorError, autograd, layout, torch_type_name, wrap_dim};
@@ -790,6 +791,14 @@ fn search<T: Element + PartialOrd>(
     collect_rows((values.len(), width), no_output(), COSTLY, rows)
 }
 
+/// An error for complex numbers, of which none is the largest.
+fn ordered(name: &str, dtype: DType) -> Result<(), TensorError> {
+    match dtype.is_complex() {
+        true => Err(crate::no_order(name, dtype)),
+        false => Ok(()),
+    }
+}
+
 impl Tensor {
     fn like(&self, storage: Storage) -> Result<Self, TensorError> {
         Ok(Self {
@@ -805,6 +814,16 @@ impl Tensor {
     pub fn special(&self, function: Special) -> Result<Self, TensorError> {
         self.validate()?;
         autograd::reject("a special function", &[self])?;
+        if self.dtype().is_complex() {
+            let Some(function) = complex::special(function) else {
+                return Err(TensorError(format!(
+                    "\"{}_cpu\" not implemented for '{}'",
+                    format!("{function:?}").to_lowercase(),
+                    torch_type_name(self.dtype())
+                )));
+            };
+            return self.like(self.dense()?.map_complex(function)?);
+        }
         let function = function.function();
         let dtype = match self.dtype() {
             dtype if dtype.is_float() => dtype,
@@ -841,14 +860,16 @@ impl Tensor {
         );
         let is_float = dtype.is_float();
         let is_whole = crate::category(dtype) == 1 && !dtype.is_barebones();
-        if whole && !is_whole || only_floats && !is_float {
+        let is_complex = dtype.is_complex();
+        let refused = whole && !is_whole || only_floats && !is_float || is_complex;
+        if refused && !(is_complex && matches!(function, Logaddexp)) {
             let name = format!("{function:?}").to_lowercase();
             return Err(TensorError(format!(
                 "\"{name}_cpu\" not implemented for '{}'",
                 torch_type_name(dtype)
             )));
         }
-        if !whole && !is_float {
+        if !whole && !is_float && !is_complex {
             dtype = crate::default_dtype();
         }
         fn run<T: Element>(
@@ -866,6 +887,15 @@ impl Tensor {
         let bits = 8 * dtype.size() as i64;
         self.elementwise(other, dtype, |left, right, layout| {
             let layout = layout.as_ref();
+            match dtype.wide() {
+                DType::Complex128 => return run(left, right, layout, complex::logaddexp),
+                DType::Complex64 => {
+                    return run(left, right, layout, |x: Complex64, y: Complex64| {
+                        complex::logaddexp(x.wide(), y.wide()).narrow()
+                    });
+                }
+                _ => {}
+            }
             let floats = |function: fn(f64, f64) -> f64| match dtype.wide() {
                 DType::Float64 => run(left, right, layout, function),
                 _ => run(left, right, layout, |x: f32, y: f32| {
@@ -1013,6 +1043,12 @@ impl Tensor {
             autograd::reject("this kind of accumulation", &[self, values])?;
         }
         let dtype = self.dtype();
+        if dtype.is_complex() && matches!(join, Accumulation::Amax | Accumulation::Amin) {
+            return Err(TensorError(format!(
+                "the largest or smallest of complex numbers is not implemented for '{}'",
+                torch_type_name(dtype)
+            )));
+        }
         if dtype.wide() != dtype {
             let wide = self.to(dtype.wide())?;
             let result = wide.accumulate(positions, &values.to(dtype.wide())?, join)?;
@@ -1056,6 +1092,8 @@ impl Tensor {
             DType::Bool => result!(bool),
             DType::Float32 => result!(f32),
             DType::Float64 => result!(f64),
+            DType::Complex64 => result!(Complex64),
+            DType::Complex128 => result!(Complex128),
             _ => result!(i64),
         };
         self.like(result)?.recorded(&[self, values], |_| {
@@ -1081,6 +1119,7 @@ impl Tensor {
                 self.shape, values.shape
             )));
         }
+        ordered("searchsorted", self.dtype())?;
         if self.dtype() != values.dtype() {
             return Err(TensorError(
                 "searchsorted(): the sorted sequence and the values must share a dtype".into(),
@@ -1101,6 +1140,7 @@ impl Tensor {
     pub fn cumulative_extremum(&self, dim: isize, largest: bool) -> Result<Self, TensorError> {
         self.validate()?;
         wrap_dim(dim, self.ndim().max(1))?;
+        ordered("cummax", self.dtype())?;
         if self.numel() == 0 || self.ndim() == 0 {
             return Self::zeros_dtype(self.shape.clone(), DType::Int64);
         }
@@ -1189,6 +1229,7 @@ impl Tensor {
         windows: &[Vec<(usize, usize, usize)>],
     ) -> Result<Self, TensorError> {
         self.validate()?;
+        ordered("max_pool", self.dtype())?;
         let error = || TensorError("the windows do not fit the tensor".into());
         let outer = self.ndim().checked_sub(windows.len()).ok_or_else(error)?;
         let (sizes, outer_sizes) = (&self.shape[outer..], &self.shape[..outer]);

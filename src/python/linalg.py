@@ -11,7 +11,7 @@ import rustorch._native as rt
 from rustorch._functions import adjoint, chain_matmul, diag_embed, matrix_power, with_out
 from rustorch._gradients import FREED
 from rustorch._operations import TYPES, broadcast_shapes, cross as any_cross, derived, movedim, node_name, position, tracked
-from rustorch._tensors import Tensor, full, is_grad_enabled, norm as any_norm, submodule, tensor
+from rustorch._tensors import Tensor, full, inexact, kind_of_norm, is_grad_enabled, norm as any_norm, submodule, tensor
 
 native = rt._matrix_operation
 
@@ -21,13 +21,16 @@ class LinAlgError(RuntimeError):
 
 
 FIELDS = {
-    "cholesky_ex": "L info", "eigh": "eigenvalues eigenvectors", "inv_ex": "inverse info", "ldl_factor": "LD pivots", "ldl_factor_ex": "LD pivots info",
+    "cholesky_ex": "L info", "eig": "eigenvalues eigenvectors", "eigh": "eigenvalues eigenvectors", "inv_ex": "inverse info", "ldl_factor": "LD pivots", "ldl_factor_ex": "LD pivots info",
     "lstsq": "solution residuals rank singular_values", "lu": "P L U", "lu_factor": "LU pivots", "lu_factor_ex": "LU pivots info", "qr": "Q R",
     "slogdet": "sign logabsdet", "solve_ex": "result info", "svd": "U S Vh",
 }
 Results = {name: namedtuple(f"linalg_{name}", fields) for name, fields in FIELDS.items()}
 OLD_FIELDS = {"geqrf": "a tau", "qr": "Q R", "svd": "U S V", "triangular_solve": "solution cloned_coefficient", "lu_unpack": "P L U", "slogdet": "sign logabsdet"}
 OldResults = {name: namedtuple(name, fields) for name, fields in OLD_FIELDS.items()}
+
+
+SUPPORTED = ("float32", "float64", "complex64", "complex128")
 
 
 # Checks
@@ -45,9 +48,9 @@ def check(name, *matrices, square=True, letters="AB"):
     first = matrices[0]
     if square and first.shape[-1] != first.shape[-2]:
         raise RuntimeError(f"{name}: A must be batches of square matrices, but they are {by(first.shape[-2:])} matrices")
-    if first.dtype not in ("float32", "float64"):
+    if first.dtype not in SUPPORTED:
         kind = TYPES[first.dtype][:-6]
-        problem = f"Low precision dtypes not supported. Got {kind}" if first.is_floating_point() else f"Expected a floating point or complex tensor as input. Got {kind}"
+        problem = f"Low precision dtypes not supported. Got {kind}" if inexact(first) else f"Expected a floating point or complex tensor as input. Got {kind}"
         raise RuntimeError(f"{name}: {problem}")
     for matrix in matrices[1:]:
         if matrix.dtype != first.dtype:
@@ -89,6 +92,11 @@ def cut(record, shapes):
     return parts
 
 
+def real(result):
+    """A result that is real for every matrix, without the imaginary part that Rust stores with it for a complex one."""
+    return result.real.contiguous() if result.is_complex() else result
+
+
 def with_formula(name, function, results, inputs, backward):
     """The results of a computation without gradients, with one node for all of them.
 
@@ -124,7 +132,7 @@ def or_zeros(results, gradients):
 def constant(result, *inputs):
     """A result that does not depend on the numbers of the inputs. As in PyTorch, it still has a gradient: 0."""
     zeros = lambda gradient, _, *inputs: [rt.zeros_like(input) for input in inputs]  # noqa: E731
-    return derived("linalg_constant", lambda *_: result, result, inputs, zeros)
+    return derived("linalg_constant", lambda *_: result, result, inputs, zeros, numbers="any")
 
 
 def share_batch(*matrices):
@@ -158,19 +166,20 @@ def triangular(T, B, upper, unit=False):
 def swapped(pivots, B, back=False):
     """The rows of `B` in the order of the pivots of an LU decomposition, or back again."""
     result = native("swap", [pivots.detach().to(B.dtype).unsqueeze(-2), B.detach()], back).reshape(tuple(B.shape))
-    return derived("lu_unpack", lambda B: swapped(pivots, B, back), result, [B], lambda gradient, *_: [swapped(pivots, gradient, not back)])
+    return derived("lu_unpack", lambda B: swapped(pivots, B, back), result, [B], lambda gradient, *_: [swapped(pivots, gradient, not back)], numbers="any")
 
 
 def factorized(A):
     """LU decompositions with pivots and error codes, without gradients. The pivots are floats."""
     m, n = A.shape[-2:]
-    return cut(native("lu", [A.detach()]), [(m, n), (min(m, n),), ()])
+    LU, pivots, info = cut(native("lu", [A.detach()]), [(m, n), (min(m, n),), ()])
+    return LU, real(pivots), real(info)
 
 
 def solved(LU, pivots, B, transpose=False):
-    """Solves `A X = B`, without gradients."""
+    """Solves `A X = B`, or with `transpose` the same for the adjoint of `A`, without gradients."""
     LU, B = share_batch(LU, B)
-    return native("lu_solve", [LU, pivots.expand(*LU.shape[:-1]).unsqueeze(-2), B.detach()], transpose).reshape(tuple(B.shape))
+    return native("lu_solve", [LU, pivots.expand(*LU.shape[:-1]).to(LU.dtype).unsqueeze(-2), B.detach()], transpose).reshape(tuple(B.shape))
 
 
 def solved_with(A, factors, B, transpose=False):
@@ -324,12 +333,32 @@ def sign_and_diagonal(LU, pivots):
 
 
 def cofactors(A):
-    """The derivative of the determinant, also of a singular matrix: products of all singular values but one."""
-    U, S, Vh = svd(A, False)
-    count = S.shape[-1]
-    others = rt.where(rt.eye(count, dtype="bool"), tensor(1.0, dtype=S.dtype), S.unsqueeze(-2).expand(*S.shape, count)).prod(-1)
-    sign = det(U.detach()) * det(Vh.detach())  # Always 1 or -1.
-    return scaled(U, others) @ Vh * sign[..., None, None]
+    """The derivative of the determinant, also for a singular matrix: the adjoint of `det(A) * inv(A)`.
+
+    `B` is `A` with larger numbers in place of its smallest singular values. The formulas of Sherman, Morrison and Woodbury
+    lead from it back to `A`, with polynomials of the small matrix `C`, so that nothing is divided by a small number."""
+    n, (U, S, Vh, _) = A.shape[-1], singular_parts(A, False)
+    size = S[..., :1].masked_fill(S[..., :1] == 0, 1)
+    count = max(1, int((S < size * near_zero(S)).sum(-1).max()))
+    U, Vh, size = U[..., n - count :], Vh[..., n - count :, :], size.unsqueeze(-1)
+    B = A + size * (U @ Vh)
+    inverse = inv_ex(B).inverse
+    left, right = inverse @ U, Vh @ inverse
+    one = identity(A, count)
+    C = one - size * (Vh @ left)
+    # The method of Faddeev and LeVerrier: `rest` becomes `det(C) * inv(C)`, and `last` the determinant, both up to a sign.
+    rest = one
+    for step in range(1, count + 1):
+        product = C @ rest
+        last = -diagonal_of(product).sum(-1)[..., None, None] / step
+        rest = product + last * one if step < count else rest
+    sign = (-1) ** (count - 1)
+    return adjoint(det(B)[..., None, None] * sign * (size * (left @ rest @ right) - last * inverse))
+
+
+def near_zero(numbers):
+    """Which part of the largest number is so small that a gradient of a gradient should not divide by it."""
+    return rt.finfo(numbers.dtype).eps ** 0.25
 
 
 def det(A):
@@ -338,9 +367,10 @@ def det(A):
     sign, diagonal = sign_and_diagonal(LU, pivots)
 
     def backward(known, gradients, A):
-        if (known[0] == 0).any():
+        sizes = diagonal.abs()
+        if (known[0] == 0).any() or sizes.numel() and is_grad_enabled() and (sizes.amin(-1) < sizes.amax(-1) * near_zero(sizes)).any():
             return (gradients[0][..., None, None] * cofactors(A),)
-        factors = (gradients[0] * known[0])[..., None, None]
+        factors = (gradients[0] * known[0].conj())[..., None, None]
         return (solved_with(A, (LU, pivots), factors * identity(LU, LU.shape[-1]), True),)
 
     return with_formula("det", lambda A: [det(A)], [sign * diagonal.prod(-1)], [A], backward)[0]
@@ -350,17 +380,23 @@ def slogdet(A, *, results=Results["slogdet"]):
     check("linalg.slogdet", A)
     LU, pivots, _ = factorized(A)
     sign, diagonal = sign_and_diagonal(LU, pivots)
-    sign, size = sign * diagonal.sign().prod(-1), diagonal.abs().log().sum(-1)
+    sign, size = sign * diagonal.sgn().prod(-1), diagonal.abs().log().sum(-1)
 
     def backward(known, gradients, A):
-        return (solved_with(A, (LU, pivots), gradients[0][..., None, None] * identity(LU, LU.shape[-1]), True),)
+        factors = gradients[-1]
+        if A.is_complex():
+            for_sign, for_size = or_zeros(known, gradients)
+            factors = rt.complex(for_size, -(for_sign.conj() * known[0]).imag)
+        return (solved_with(A, (LU, pivots), factors[..., None, None] * identity(LU, LU.shape[-1]), True),)
 
+    if A.is_complex():
+        return results(*with_formula("slogdet", slogdet, [sign, size], [A], backward))
     return results(constant(sign, A), with_formula("slogdet", lambda A: slogdet(A)[1:], [size], [A], backward)[0])
 
 
 def logdet(input):
     sign, size = slogdet(input)
-    return size.masked_fill(sign == -1, math.nan)
+    return sign.log() + size if input.is_complex() else size.masked_fill(sign == -1, math.nan)
 
 
 # Triangles and Cholesky
@@ -402,7 +438,7 @@ def triangular_solve(b, A, upper=True, transpose=False, unitriangular=False):
             raise RuntimeError(f"torch.triangular_solve: Expected {letter} to have at least 2 dimensions, but it has {matrix.ndim} dimensions instead")
     check_old_equation("triangular_solve", b, A)
     A, b = share_batch(A, b)
-    solution = solve_triangular(turned(A) if transpose else A, b, upper=upper != transpose, unitriangular=unitriangular)
+    solution = solve_triangular(A.transpose(-2, -1).contiguous() if transpose else A, b, upper=upper != transpose, unitriangular=unitriangular)
     return OldResults["triangular_solve"](solution, A.clone())
 
 
@@ -421,6 +457,7 @@ def cholesky_ex(A, *, upper=False, check_errors=False, name="linalg.cholesky_ex"
         return Results["cholesky_ex"](turned(L), info)
     n = A.shape[-1]
     L, info = cut(native("cholesky", [A.detach()]), [(n, n), ()])
+    info = real(info)
     if check_errors:
         fail(info, lambda batch, code: (
             f"{name}: {batch}The factorization could not be completed because the input is not positive-definite "
@@ -456,14 +493,15 @@ def cholesky_inverse(L, upper=False):
 def ldl_factor_ex(A, *, hermitian=False, check_errors=False):
     check("torch.linalg.ldl_factor_ex", A)
     n = A.shape[-1]
-    LD, pivots, info = cut(native("ldl", [A.detach()]), [(n, n), (n,), ()])
+    LD, pivots, info = cut(native("ldl", [A.detach()], hermitian), [(n, n), (n,), ()])
+    pivots, info = real(pivots), real(info)
     if check_errors:
         fail(info, lambda batch, code: f"torch.linalg.ldl_factor_ex: {batch}The diagonal element {code} of D is zero.")
     return Results["ldl_factor_ex"](LD._without_derivative([A], "linalg_ldl_factor_ex") if tracked(A) else LD, pivots.int(), info.int())
 
 
 def ldl_factor(A, *, hermitian=False):
-    LD, pivots, info = ldl_factor_ex(A)
+    LD, pivots, info = ldl_factor_ex(A, hermitian=hermitian)
     fail(info, lambda batch, code: f"torch.linalg.ldl_factor: {batch}The diagonal element {code} of D is zero.", RuntimeError)
     return Results["ldl_factor"](LD, pivots)
 
@@ -475,7 +513,7 @@ def ldl_solve(LD, pivots, B, *, hermitian=False):
     if pivots.is_floating_point() or pivots.dtype == "bool":
         raise RuntimeError(f"torch.linalg.ldl_solve: Expected pivots to be integers. Got {TYPES[pivots.dtype][:-6]}")
     LD, B = share_batch(LD, B)
-    result = native("ldl_solve", [LD.detach(), pivots.expand(*LD.shape[:-1]).to(LD.dtype).unsqueeze(-2), B.detach()]).reshape(tuple(B.shape))
+    result = native("ldl_solve", [LD.detach(), pivots.expand(*LD.shape[:-1]).to(LD.dtype).unsqueeze(-2), B.detach()], hermitian).reshape(tuple(B.shape))
     return result._without_derivative([LD, B], "linalg_ldl_solve") if tracked(LD, B) else result
 
 
@@ -494,8 +532,9 @@ def reflect(vectors, factors, matrix, transpose=False):
 
 
 def with_mirror(M):
-    """The lower triangle, and the same numbers in the upper one."""
-    return M.tril() + adjoint(M.tril(-1))
+    """The lower triangle, and the same numbers in the upper one, so that the adjoint of the result is the same matrix."""
+    below = M.tril(-1)
+    return below + adjoint(below) + diag_embed(rt.real(diagonal_of(M))).to(M.dtype)
 
 
 def qr_backward(known, gradients, _):
@@ -544,7 +583,8 @@ def reflected(vectors, factors, matrix, transpose=False):
         return value
     for place in range(count) if transpose else reversed(range(count)):
         vector = unit_vector(vectors, place)
-        matrix = matrix - factors[..., place, None, None] * vector @ (adjoint(vector) @ matrix)
+        factor = factors[..., place, None, None]
+        matrix = matrix - (factor.conj() if transpose else factor) * vector @ (adjoint(vector) @ matrix)
     return value._with_gradient_of(matrix)
 
 
@@ -598,24 +638,90 @@ def differences(values):
     return values.unsqueeze(-2) - values.unsqueeze(-1) + rt.eye(values.shape[-1], dtype=values.dtype)
 
 
-def eigh_backward(known, gradients, _):
+class Phase:
+    """An error if a loss depends on the phase of complex vectors, which is not defined.
+
+    A gradient of a gradient reaches the vectors in several parts, first those that `backward`
+    computed `again`, and only their sum does not depend on the phase.
+    """
+
+    def __init__(self, name, what, first=None):
+        self.name, self.what, self.first, self.others = name, what, first or self, 0
+        self.again = self if first else Phase(name, what, self)
+
+    def check(self, products):
+        """`products` has the change of the phase of each vector on its diagonal."""
+        if not products.is_complex():
+            return
+        first, change = self.first, diagonal_of(products).detach().imag
+        if self is not first:
+            first.others = first.others + change
+            return
+        others, self.others = self.others, 0
+        if not any(rt.allclose(change, rt.zeros_like(change) - rest, 1e-2, 1e-2) for rest in (0, others)):
+            raise RuntimeError(f"{self.name}: The {self.what} in the complex case are specified up to multiplication by e^{{i phi}}. The specified loss function depends on this quantity, so it is ill-defined.")
+
+
+def without_diagonal(matrix):
+    return matrix - diag_embed(diagonal_of(matrix))
+
+
+def eig_backward(phase, known, gradients, A):
+    (values, vectors), (for_values, for_vectors) = known, or_zeros(known, gradients)
+    turned_vectors = adjoint(vectors)
+    inner = diag_embed(for_values)
+    if not unused(gradients[1]):
+        products = turned_vectors @ for_vectors
+        phase.check(products)
+        products = products - turned_vectors @ scaled(vectors, diagonal_of(products).real)
+        inner = inner + without_diagonal(products / differences(values).conj())
+    result = solve(turned_vectors, inner @ turned_vectors)
+    return (result if A.is_complex() else result.real,)
+
+
+def eig(A, *, vectors=True, name="linalg.eig", phase=None):
+    """The order of the eigenvalues can differ from PyTorch's, and so can the phase of the vectors."""
+    check(name, A)
+    if not A.isfinite().all():
+        raise RuntimeError(f"torch.{name}: input tensor should not contain infs or NaNs.")
+    n, vectors = A.shape[-1], vectors or tracked(A)
+    values, *rest, info = cut(native("eig", [A.detach().to(A.dtype.to_complex())], vectors), [(n,), (n, n), ()] if vectors else [(n,), ()])
+    fail(real(info), unconverged(name, "eigenvalues"))
+    if not vectors:
+        return (values,)
+    phase = phase or Phase("linalg_eig_backward", "eigenvectors")
+    backward = functools.partial(eig_backward, phase)
+    return Results["eig"](*with_formula("eig", lambda A: eig(A, phase=phase.again), [values, *rest], [A], backward))
+
+
+def eigvals(A):
+    return eig(A, vectors=False, name="linalg.eigvals")[0]
+
+
+def eigh_backward(phase, known, gradients, _):
     (values, vectors), (for_values, for_vectors) = known, or_zeros(known, gradients)
     if unused(gradients[1]):  # Then equal eigenvalues are no problem.
         return (scaled(vectors, for_values) @ adjoint(vectors),)
     inner = adjoint(vectors) @ for_vectors
-    inner = (inner - adjoint(inner)) / 2 / differences(values) + diag_embed(for_values)
+    phase.check(inner)
+    inner = without_diagonal((inner - adjoint(inner)) / 2 / differences(values)) + diag_embed(for_values).to(vectors.dtype)
     return (vectors @ inner @ adjoint(vectors),)
 
 
-def eigh(A, UPLO="L", *, vectors=True, name="linalg.eigh"):
+def eigh(A, UPLO="L", *, vectors=True, name="linalg.eigh", phase=None):
     check(name, A)
     if str(UPLO).upper() not in ("L", "U"):
         raise RuntimeError(f"Expected UPLO argument to be 'L' or 'U', but got {UPLO}")
     n, vectors = A.shape[-1], vectors or tracked(A)
     source = A.detach() if UPLO in ("L", "l") else adjoint(A.detach())
     values, *rest, info = cut(native("eigh", [source], vectors), [(n,), (n, n), ()] if vectors else [(n,), ()])
+    values, info = real(values), real(info)
     fail(info, unconverged(name, "eigenvalues"))
-    return Results["eigh"](*with_formula("eigh", lambda A: eigh(A, UPLO), [values, *rest], [A], eigh_backward)) if vectors else (values,)
+    if not vectors:
+        return (values,)
+    phase = phase or Phase("linalg_eigh_backward", "eigenvectors")
+    backward = functools.partial(eigh_backward, phase)
+    return Results["eigh"](*with_formula("eigh", lambda A: eigh(A, UPLO, phase=phase.again), [values, *rest], [A], backward))
 
 
 def eigvalsh(A, UPLO="L"):
@@ -627,19 +733,23 @@ def singular_parts(A, full, vectors=True):
     k = min(m, n)
     shapes = [(k,), (m, m if full else k), (n if full else k, n), ()] if vectors else [(k,), ()]
     parts = cut(native("svd", [A.detach()], vectors, full), shapes)
+    parts[0], parts[-1] = real(parts[0]), real(parts[-1])
     return (parts[1], parts[0], *parts[2:]) if vectors else parts
 
 
-def svd_backward(known, gradients, _):
+def svd_backward(phase, known, gradients, _):
     (U, S, Vh), (for_u, for_s, for_vh) = known, or_zeros(known, gradients)
     k = S.shape[-1]
     U, Vh, for_u, for_vh = U[..., :k], Vh[..., :k, :], for_u[..., :k], for_vh[..., :k, :]
-    inner = diag_embed(for_s)
+    inner = diag_embed(for_s).to(U.dtype)
     if unused(gradients[0]) and unused(gradients[2]):  # Then equal singular values are no problem.
         return (U @ inner @ Vh,)
     from_u, from_v = adjoint(U) @ for_u, Vh @ adjoint(for_vh)
     gaps = differences(S * S)
-    inner = inner + scaled((from_u - adjoint(from_u)) / gaps, S) + S.unsqueeze(-1) * ((from_v - adjoint(from_v)) / gaps)
+    phase.check(from_u + from_v)
+    inner = inner + without_diagonal(scaled((from_u - adjoint(from_u)) / gaps, S) + S.unsqueeze(-1) * ((from_v - adjoint(from_v)) / gaps))
+    if U.is_complex():
+        inner = inner + diag_embed(rt.complex(rt.zeros_like(S), diagonal_of(from_u).imag / S))
     result = U @ inner
     if U.shape[-2] > k:
         result = result + scaled(for_u - U @ from_u, 1 / S)
@@ -649,13 +759,15 @@ def svd_backward(known, gradients, _):
     return (result,)
 
 
-def svd(A, full_matrices=True, *, driver=None, name="linalg.svd"):
+def svd(A, full_matrices=True, *, driver=None, name="linalg.svd", phase=None):
     check(name, A, square=False)
     if driver is not None:
         raise RuntimeError(f"torch.{name}: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.")
     *parts, info = singular_parts(A, full_matrices)
     fail(info, unconverged(name, "singular values"))
-    return Results["svd"](*with_formula("svd", lambda A: svd(A, full_matrices), parts, [A], svd_backward))
+    phase = phase or Phase("svd_backward", "singular vectors")
+    backward = functools.partial(svd_backward, phase)
+    return Results["svd"](*with_formula("svd", lambda A: svd(A, full_matrices, phase=phase.again), parts, [A], backward))
 
 
 def svdvals(A, *, driver=None):
@@ -716,7 +828,7 @@ def pinv_backward(A, X, gradient):
 
 def pinv(A, rcond=None, hermitian=False, *, atol=None, rtol=None):
     name = "linalg.pinv"
-    if A.ndim < 2 or A.dtype not in ("float32", "float64"):
+    if A.ndim < 2 or A.dtype not in SUPPORTED:
         raise RuntimeError(f"{name}({TYPES[A.dtype][:-6]}{{{list(A.shape)}}}): expected a tensor with 2 or more dimensions of float, double, cfloat or cdouble types")
     if isinstance(rcond, bool):
         rcond, hermitian = None, rcond
@@ -769,7 +881,7 @@ def lstsq(A, B, rcond=None, *, driver=None):
     check(name, A, square=False)
     A, B = share_batch(A, B)
     matrix, right = A.detach(), B.detach()
-    rank, values = rt.zeros(0, dtype="int64"), A.new_zeros(0)
+    rank, values = rt.zeros(0, dtype="int64"), real(A.new_zeros(0))
     rcond = rt.finfo(A.dtype).eps * max(m, n) if rcond is None else rcond
     sure = driver == "gels"  # This driver is only for matrices of full rank.
     if driver in ("gels", "gelsy"):
@@ -795,9 +907,9 @@ def lstsq(A, B, rcond=None, *, driver=None):
         return pinv_backward(A, pseudo, gradients[0] @ adjoint(B)), adjoint(pseudo) @ gradients[0]
 
     solution = with_formula("lstsq", lambda A, B: lstsq(A, B, rcond, driver=driver)[:1], [solution], [A, B], backward)[0]
-    residuals = constant(A.new_zeros(0), A, B)
+    residuals = constant(real(A.new_zeros(0)), A, B)
     if m > n and driver != "gelsy" and (driver == "gels" or bool((rank == n).all())):
-        residuals = (A @ solution - B).square().sum(-2)
+        residuals = (A @ solution - B).abs().square().sum(-2)
         residuals = residuals.squeeze(-1) if vector else residuals
     return Results["lstsq"](solution.squeeze(-1) if vector else solution, residuals, rank, values)
 
@@ -810,9 +922,9 @@ def matrix_norm(A, ord="fro", dim=(-2, -1), keepdim=False, *, dtype=None, name="
         raise RuntimeError(f"{name}: The input tensor A must have at least 2 dimensions.")
     if len(dim) != 2:
         raise RuntimeError(f"{name}: dim must be a 2-tuple. Got {' '.join(map(str, dim))}")
-    if not A.is_floating_point():
+    if not inexact(A):
         raise RuntimeError(f"{name}: Expected a floating point or complex tensor as input. Got {TYPES[A.dtype][:-6]}")
-    A = A if dtype is None else A.to(dtype)
+    A = A if dtype is None else A.to(kind_of_norm(name, A, dtype))
     rows, columns = (position(place, A.ndim) for place in dim)
     if rows == columns:
         raise RuntimeError(f"{name}: dims must be different. Got ({dim[0]}, {dim[1]})")
@@ -832,7 +944,7 @@ def matrix_norm(A, ord="fro", dim=(-2, -1), keepdim=False, *, dtype=None, name="
 
 
 def vector_norm(x, ord=2, dim=None, keepdim=False, *, dtype=None):
-    if not x.is_floating_point():
+    if not inexact(x):
         raise RuntimeError(f"linalg.vector_norm: Expected a floating point or complex tensor as input. Got {TYPES[x.dtype][:-6]}")
     return any_norm(x, ord, dim, keepdim, dtype=dtype)
 
@@ -866,14 +978,14 @@ def cond(A, p=None):
     if p in (None, 2, -2):
         values = svdvals(A)
         if not values.shape[-1]:
-            return rt.zeros(tuple(A.shape[:-2]), dtype=A.dtype)
+            return rt.zeros(tuple(A.shape[:-2]), dtype=A.dtype.to_real())
         return values[..., 0] / values[..., -1] if p != -2 else values[..., -1] / values[..., 0]
     if p not in ("fro", "nuc", 1, -1, math.inf, -math.inf):
         raise RuntimeError(f"{name} got an invalid norm type: {p}")
     if A.numel() or p in ("fro", "nuc"):
         check(f"{name}(ord={p})", A)
     if not A.numel():
-        return rt.zeros(tuple(A.shape[:-2]), dtype=A.dtype)
+        return rt.zeros(tuple(A.shape[:-2]), dtype=A.dtype.to_real())
     inverse, info = inv_ex(A)
     wrong = info != 0
     if p == "nuc" and wrong.any():  # Its norm needs finite numbers.
@@ -891,7 +1003,7 @@ def matrix_exp(A):
     if n < 2:
         return A.exp()
     size = A.detach().abs().sum(-2).amax(-1).double().nan_to_num(0.0, 0.0)
-    limit = 1 if A.dtype == "float64" else 3  # Up to there, the rest of the series is too small to matter.
+    limit = 1 if A.dtype in ("float64", "complex128") else 3  # Up to there, the rest of the series is too small to matter.
     halvings = (size / limit).clamp(min=1).log2().ceil().long()
     A = A * (2.0 ** -halvings.double()).to(A.dtype)[..., None, None]
     one, square = identity(A, n), A @ A
@@ -956,13 +1068,13 @@ def vander(x, N=None):
     count = x.shape[-1] if N is None and x.ndim else 0 if N is None else N
     if count <= 1:
         raise RuntimeError("N must be greater than 1.")
-    x = (x if x.ndim else x.unsqueeze(0)) if x.is_floating_point() else x.reshape(tuple(x.shape) or (1,)).long()
+    x = (x if x.ndim else x.unsqueeze(0)) if inexact(x) else x.reshape(tuple(x.shape) or (1,)).long()
     powers = x.unsqueeze(-1).expand(*x.shape, count - 1)
     return rt.cumprod(rt.cat([rt.ones_like(powers[..., :1]), powers], -1), -1)
 
 
 def vecdot(x, y, *, dim=-1):
-    return (x * y).sum(dim, dtype=rt.promote_types(x.dtype, y.dtype))
+    return (x.conj() * y).sum(dim, dtype=rt.promote_types(x.dtype, y.dtype))
 
 
 def cross(input, other, *, dim=-1):
@@ -1044,7 +1156,7 @@ def given(function, names):
 
 
 # How PyTorch names arguments, and how they are called here.
-NAMES = {name: [("input", "A")] for name in """cholesky cholesky_ex cond eigh eigvalsh householder_product ldl_factor ldl_factor_ex matrix_exp matrix_norm
+NAMES = {name: [("input", "A")] for name in """cholesky cholesky_ex cond eig eigh eigvals eigvalsh householder_product ldl_factor ldl_factor_ex matrix_exp matrix_norm
 matrix_rank norm pinv solve_triangular tensorinv""".split()}
 NAMES |= {"lstsq": [("input", "A"), ("b", "B")], "tensorsolve": [("input", "A"), ("other", "B")], "vector_norm": [("input", "x")]}
 OLD_NAMES = {name: [("input", "A")] for name in ("det", "inverse", "matrix_exp", "slogdet")}
@@ -1055,7 +1167,7 @@ OLD_NAMES |= {
 
 
 def install():
-    names = """cholesky cholesky_ex cond cross det diagonal eigh eigvalsh householder_product inv inv_ex ldl_factor ldl_factor_ex ldl_solve lstsq lu
+    names = """cholesky cholesky_ex cond cross det diagonal eig eigh eigvals eigvalsh householder_product inv inv_ex ldl_factor ldl_factor_ex ldl_solve lstsq lu
     lu_factor lu_factor_ex lu_solve matrix_exp matrix_norm matrix_power matrix_rank multi_dot norm pinv qr slogdet solve solve_ex solve_triangular svd
     svdvals tensorinv tensorsolve vander vecdot vector_norm"""
     submodule("linalg", LinAlgError=LinAlgError, matmul=rt.matmul, **{name: with_out(given(globals()[name], NAMES[name]) if name in NAMES else globals()[name]) for name in names.split()})

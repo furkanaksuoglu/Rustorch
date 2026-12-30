@@ -535,3 +535,12 @@ def test_a_small_file_cannot_ask_for_much_memory():
         file.seek(0)
         with pytest.raises((RuntimeError, pickle.UnpicklingError), match="too much|int64"):
             rustorch.load(file)
+
+
+def test_a_list_that_contains_itself_is_an_error():
+    """From the first sparse tensor on, all functions look for others in their arguments."""
+    rustorch.eye(2).to_sparse()
+    nested = []
+    nested.append(nested)
+    with pytest.raises(ValueError):
+        rustorch.zeros(2, 2)[0, nested]

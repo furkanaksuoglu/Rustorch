@@ -13,6 +13,8 @@ the [README](README.md) says what works today.
 - `gather` reads and adds up without a list of all places.
 - The product of two sparse matrices without gradients works row by row, and `to_sparse`,
   `to_dense` and `sparse_coo_tensor` have fewer steps.
+- Fixed: a list that contains itself, as an argument, is an error also after the first sparse tensor, and
+  no longer reaches the recursion limit of Python.
 
 ### The same training as in PyTorch for the same seed
 

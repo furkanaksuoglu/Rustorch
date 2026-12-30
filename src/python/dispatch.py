@@ -121,12 +121,12 @@ def converted(value, dtype):
     return value
 
 
-def tensors_in(values):
+def tensors_in(values, around=()):
     for value in values:
         if isinstance(value, Tensor):
             yield value
-        elif type(value) in (list, tuple):
-            yield from tensors_in(value)
+        elif type(value) in (list, tuple) and id(value) not in around:  # A list can contain itself.
+            yield from tensors_in(value, (*around, id(value)))
 
 
 def choose(name, function, args, options):

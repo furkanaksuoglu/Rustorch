@@ -1,5 +1,7 @@
 # Engineering roadmap
 
+> This file is about the first stages, up to 21 December 2026. The [changelog](CHANGELOG.md) has everything after them, and the [README](README.md) says what works today.
+
 Stage 1 establishes the auditable local baseline, native tensor and backend boundary, pinned PyTorch oracle, and initial parity tests. The reference is PyTorch 2.9.1 (documentation release 2.9).
 
 - [x] Audit and compile the repository; preserve existing Rust tests.

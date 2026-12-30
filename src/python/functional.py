@@ -15,7 +15,7 @@ from rustorch._layers import hardtanh as usual_hardtanh
 from rustorch._layers import pad as constant_pad
 from rustorch._layers import reduced, several
 from rustorch._operations import derived, tracked, update
-from rustorch._tensors import Tensor, full, in_single, inexact, real_only, tensor
+from rustorch._tensors import Tensor, full, in_memory_order, in_single, inexact, real_only, tensor
 
 nn = rt.nn
 F = nn.functional
@@ -570,7 +570,7 @@ def rms_norm(input, normalized_shape, weight=None, eps=None):
     return (result if weight is None else result * weight).to(input.dtype)
 
 
-# Random functions, not with the same numbers as in PyTorch
+# Random functions
 
 
 def alpha_dropout(input, p=0.5, training=False, inplace=False, shape=None):
@@ -582,7 +582,8 @@ def alpha_dropout(input, p=0.5, training=False, inplace=False, shape=None):
     if p == 1:
         return input * 0
     dropped = -1.7580993408473766
-    kept = rt.rand(tuple(input.shape) if shape is None else shape, dtype="float32") >= p
+    draw = lambda shape: rt.rand(shape, dtype="float64") < 1 - p  # noqa: E731
+    kept = in_memory_order(input, draw) if shape is None else draw(shape)
     scale = ((1 - p) * (1 + p * dropped * dropped)) ** -0.5
     return rt.where(kept, input, tensor(dropped, dtype=input.dtype)) * scale - scale * p * dropped
 
@@ -594,9 +595,12 @@ def feature_alpha_dropout(input, p=0.5, training=False, inplace=False):
 
 def rrelu(input, lower=1.0 / 8, upper=1.0 / 3, training=False, inplace=False):
     if training:
-        slopes = rt.rand(tuple(input.shape), dtype=input.dtype if input.is_floating_point() else "float32") * (upper - lower) + lower
+        # As in PyTorch, only these numbers use a random one.
+        low = input.detach() <= 0
+        slopes = rt.ones(tuple(input.shape), dtype="float64")
+        slopes[low] = rt.rand(int(low.sum()), dtype="float64") * (upper - lower) + lower
         input = input._bent()
-        return rt.where(input < 0, input * slopes, input)
+        return rt.where(low, input * slopes.to(input.dtype if input.is_floating_point() else "float32"), input)
     return F.leaky_relu(input, (lower + upper) / 2)
 
 

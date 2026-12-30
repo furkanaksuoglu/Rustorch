@@ -1,8 +1,8 @@
 # Rustorch multi-backend architecture
 
-Rustorch is a device-independent, Rust-native deep learning framework under development. The first implemented backend is dense contiguous CPU float32. Python bindings adapt the native API; official PyTorch is a development oracle.
+Rustorch is a device-independent, Rust-native deep learning framework under development. It has one backend, the CPU, for the 16 dtypes of the Python package, with strided and sparse tensors. Python bindings adapt the native API; official PyTorch is a development oracle.
 
-## Stage 1 implementation
+## Implementation
 
 | Layer | Responsibility |
 | --- | --- |
@@ -27,7 +27,7 @@ Metadata is logically device-independent. Stage 1 retains public shape/stride fi
 
 | Backend | Initial target | PyTorch reference device | Current state |
 | --- | --- | --- | --- |
-| Native CPU | macOS, Linux, Windows on supported Rust/Python architectures | `cpu` | PARTIAL, CPU float32 contiguous cases verified locally on macOS |
+| Native CPU | macOS, Linux, Windows on supported Rust/Python architectures | `cpu` | Works; the CI compares it with PyTorch on all three systems |
 | Apple Metal/MPS | Supported Apple Silicon macOS systems | `mps` | NOT_STARTED |
 | NVIDIA CUDA | Supported NVIDIA GPUs and Linux CUDA runtime | `cuda:N` | NOT_STARTED |
 | AMD ROCm/HIP | Supported AMD GPUs and Linux ROCm runtime | `cuda:N` in a ROCm PyTorch build | NOT_STARTED |
@@ -61,5 +61,4 @@ The explicit verification target is macOS, Linux and Windows for CPU builds,
 Python bindings and controller infrastructure. Other Rust-supported operating
 systems are candidates where dependency and reference builds exist. Host-specific
 service adapters and process-locking primitives belong in the controller layer.
-The current local evidence is macOS arm64; the three-host CI matrix is defined
-and awaits remote execution.
+The CI runs all tests on the three systems for each pull request.

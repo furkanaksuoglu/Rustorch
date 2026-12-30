@@ -69,8 +69,8 @@ def install():
     add(rt, names, {**vars(_tensors), "no_grad": _tensors.strict_no_grad})
     add(rt, "save load", {"save": save, "load": load})
     rt.empty, rt.concat = rt.zeros, rt.cat
-    for name in ("zeros", "ones", "rand", "randn", "full", "empty"):
-        setattr(rt, f"{name}_like", _tensors.like(getattr(rt, name)))
+    for name, fill in (("zeros", None), ("ones", None), ("rand", "uniform_"), ("randn", "normal_"), ("full", None), ("empty", None)):
+        setattr(rt, f"{name}_like", _tensors.like(getattr(rt, name), fill))
     for name in _tensors.FUNCTIONS:
         if not hasattr(rt, name):
             setattr(rt, name, _tensors.function(name))
@@ -147,6 +147,7 @@ def install():
     _distributions.install()
     _sparse.install()
     _testing.install()
+    _functions.take_numbers_of_numpy()
     _modules.refuse_uninitialized()
     name_functions()
     _dispatch.replace_functions()

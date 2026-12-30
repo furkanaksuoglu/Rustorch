@@ -1,5 +1,7 @@
 # Progress
 
+> This file is about the first stages, up to 21 December 2026. The [changelog](CHANGELOG.md) has everything after them, and the [README](README.md) says what works today.
+
 ## 2026-12-19 — Stage 1 local validation
 
 - Baseline 3 Rust tests passed; strict Clippy and formatting failed. Initial independent comparison found 53 passes and 45 failures.

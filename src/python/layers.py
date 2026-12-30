@@ -1219,12 +1219,13 @@ def init_kaiming_normal_(tensor, a=0, mode="fan_in", nonlinearity="leaky_relu"):
 
 @in_place
 def init_trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
-    """Normal numbers between `a` and `b`, but not the same ones as in PyTorch."""
-    if not a < b or b < mean - 4 * std or a > mean + 4 * std:
-        raise ValueError(f"trunc_normal_ needs a < b close to the mean, but got a={a}, b={b}, mean={mean}, std={std}")
-    tensor.normal_(mean, std)
-    while bool((outside := (tensor < a) | (tensor > b)).any()):
-        tensor.copy_(rt.where(outside, rt.randn_like(tensor) * std + mean, tensor))
+    """Normal numbers between `a` and `b`."""
+    if mean < a - 2 * std or mean > b + 2 * std:
+        text = "mean is more than 2 std from [a, b] in nn.init.trunc_normal_. The distribution of values may be incorrect."
+        warnings.warn(text, stacklevel=2)
+    low, high = ((1 + math.erf((end - mean) / std / math.sqrt(2))) / 2 for end in (a, b))
+    tensor.uniform_(2 * low - 1, 2 * high - 1, generator=generator)
+    tensor.copy_((tensor.erfinv() * (std * math.sqrt(2)) + mean).clamp(a, b))
 
 
 @in_place

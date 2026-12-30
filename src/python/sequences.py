@@ -494,7 +494,9 @@ def multi_head_attention_forward(
     shares = (shares.mean(1) if average_attn_weights else shares) if need_weights else None
     if single:
         return output.squeeze(0), None if shares is None else shares.squeeze(0)
-    return output.transpose(0, 1), shares
+    output = output.transpose(0, 1)
+    # A dropout after this drops the same numbers as in PyTorch only for the same order in memory.
+    return output.contiguous() if training else output, shares
 
 
 class NonDynamicallyQuantizableLinear(Linear):

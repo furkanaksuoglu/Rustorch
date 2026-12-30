@@ -112,7 +112,9 @@ class LazyModuleMixin:
     cls_to_become = None
 
     def __init__(self, *args, **options):
+        random = rt.get_rng_state()
         super().__init__(*args, **options)
+        rt.set_rng_state(random)  # The real weights come later.
         self._first = self.register_forward_pre_hook(LazyModuleMixin.prepare, with_kwargs=True)
 
     @staticmethod

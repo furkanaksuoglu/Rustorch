@@ -7,7 +7,7 @@ import os
 from collections import namedtuple
 
 import rustorch._native as rt
-from rustorch._tensors import DTYPES, PARTS, Tensor, as_dtype, drawn, floating, full, in_single, inexact, is_grad_enabled, real_only, set_grad_enabled, tensor
+from rustorch._tensors import DTYPES, PARTS, Tensor, as_dtype, drawn, floating, full, in_memory_order, in_single, inexact, is_grad_enabled, real_only, set_grad_enabled, tensor
 
 METHODS = {}
 FUNCTIONS = {}
@@ -1113,12 +1113,16 @@ def normal(mean=0.0, std=1.0, size=None, *, generator=None, dtype=None, layout=N
 
 @both
 def bernoulli(input, p=None, *, generator=None):
-    """Random zeros and ones, but not the same ones as in PyTorch."""
+    """Random zeros and ones."""
+    if p is not None and not isinstance(p, Tensor):
+        if not 0 <= p <= 1:
+            raise RuntimeError(f"bernoulli_ expects p to be in [0, 1], but got p={p}")
+        real_only("bernoulli", input)
+        return (rt.rand(tuple(input.shape), dtype="float64", generator=generator) < p).to(input.dtype)
     if isinstance(p, Tensor):
         input = p.detach().expand(tuple(input.shape)).to(input.dtype if input.is_floating_point() else p.dtype)
-        p = None
     dtype = input.dtype
-    chance = input.detach() if p is None else full(tuple(input.shape), float(p), dtype=dtype if input.is_floating_point() else rt.get_default_dtype())
+    chance = input.detach()
     if not bool(((chance >= 0) & (chance <= 1)).all()):
         raise RuntimeError("Expected p_in >= 0 && p_in <= 1 to be true")
     # Random numbers of 16 bits are too coarse for small probabilities.
@@ -1197,7 +1201,12 @@ scatter_add scatter_reduce index_add index_reduce index_put put masked_scatter""
 
 @only_method
 def bernoulli_(self, p=0.5, *, generator=None):
-    return self.copy_(bernoulli(self, p, generator=generator).to(self.dtype))
+    if isinstance(p, Tensor):
+        return self.copy_(bernoulli(self, p, generator=generator).to(self.dtype))
+    if not 0 <= p <= 1:
+        raise RuntimeError(f"bernoulli_ expects p to be in [0, 1], but got p={p}")
+    real_only("bernoulli_", self)
+    return self.copy_(in_memory_order(self, lambda shape: rt.rand(shape, dtype="float64", generator=generator) < p).to(self.dtype))
 
 
 @only_method

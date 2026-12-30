@@ -1,5 +1,7 @@
 # PyTorch compatibility matrix — reference 2.9.1
 
+> This file is about the first stages, up to 21 December 2026. The [changelog](CHANGELOG.md) has everything after them, and the [README](README.md) says what works today.
+
 ## Stage 3 — historical compatibility measurement
 
 The immutable Stage 2 reference is reconciled by unique qualified API identity. Identical repeated records collapse and conflicting duplicates block the measurement. The full discovered symbol, Python variant and dispatcher denominators remain 508,021, 513,943 and 4,439 respectively. Documented/explicit public symbols remain 9,276 and public/candidate symbols remain 307,321. Distinct qualified aliases and unresolved discovery candidates remain visible in their respective scopes.

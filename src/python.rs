@@ -63,9 +63,32 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
         .map_or_else(|_| "?".into(), |name| name.to_string())
 }
 
-/// One reduction dim: a Python int, but not a bool (as in PyTorch).
+/// A number of NumPy, such as `numpy.int64(3)`, as one of Python. None for anything else, also arrays.
+fn numpy_number<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let module = value.get_type().getattr("__module__")?;
+    if !module.eq("numpy")? || !value.hasattr("dtype")? || value.hasattr("__len__")? {
+        return Ok(None);
+    }
+    match value.getattr("dtype")?.getattr("kind")?.extract()? {
+        'b' | 'i' | 'u' => value.call_method0("item").map(Some),
+        // `numpy.longdouble` has an `item` of its own type.
+        'f' => value.call_method0("__float__").map(Some),
+        'c' => value.call_method0("__complex__").map(Some),
+        // Dates and times are not numbers.
+        _ => Ok(None),
+    }
+}
+
+fn is_int(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let exact = |value: &Bound<'_, PyAny>| {
+        value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>()
+    };
+    Ok(exact(value) || numpy_number(value)?.is_some_and(|value| exact(&value)))
+}
+
+/// One reduction dim: an int, but not a bool (as in PyTorch).
 fn int_dim(value: &Bound<'_, PyAny>) -> PyResult<isize> {
-    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+    if !is_int(value)? {
         return Err(PyTypeError::new_err(format!(
             "dim must be an int or a sequence of ints, not {}",
             type_name(value)
@@ -90,7 +113,7 @@ fn two_settings(values: &Bound<'_, PyAny>) -> PyResult<[f64; 2]> {
 
 /// The argument `name` as an int, but not a bool.
 fn only_int(value: &Bound<'_, PyAny>, name: &str) -> PyResult<isize> {
-    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+    if !is_int(value)? {
         return Err(PyTypeError::new_err(format!(
             "argument '{name}': must be int, not {}",
             type_name(value)
@@ -343,8 +366,19 @@ enum Operand<'py> {
     Scalar(Scalar),
 }
 
-/// Parse an operand; `None` for any other Python type.
+/// Parse an operand, which can be a number of NumPy; `None` for any other type.
 fn operand<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Operand<'py>>> {
+    Ok(match python_operand(value)? {
+        None => match numpy_number(value)? {
+            Some(number) => python_operand(&number)?,
+            None => None,
+        },
+        found => found,
+    })
+}
+
+/// Parse a Tensor or a number of Python; `None` for any other type.
+fn python_operand<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Operand<'py>>> {
     if let Ok(tensor) = value.extract::<PyRef<'py, Tensor>>() {
         return Ok(Some(Operand::Tensor(tensor)));
     }
@@ -1165,6 +1199,11 @@ impl Tensor {
         autograd::take_over(slf, result)
     }
 
+    /// The order of the dimensions in memory, and the way back, if it is another one.
+    fn _memory_order(&self) -> Option<(Vec<isize>, Vec<isize>)> {
+        self.memory_order()
+    }
+
     /// Fails if another tensor shares the memory of this one, which an operation has changed.
     fn _check_alone(&self) -> PyResult<()> {
         Ok(crate::autograd::check_replaceable(self, None)?)
@@ -1864,7 +1903,8 @@ impl Tensor {
             let tensor = crate::checked_scalar_tensor(scalar, dtype)?;
             Ok(Bound::new(slf.py(), tensor)?.borrow())
         };
-        let source = match operand(value)? {
+        // PyTorch refuses to assign most numbers of NumPy.
+        let source = match python_operand(value)? {
             Some(Operand::Tensor(source)) => source,
             Some(Operand::Scalar(scalar)) => number(scalar)?,
             // A NumPy integer; arrays also have `__index__`, but are not numbers.

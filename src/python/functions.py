@@ -4,7 +4,9 @@ import contextlib
 import functools
 import itertools
 import math
+import numbers
 import operator
+import types
 from collections import namedtuple
 
 import rustorch._native as rt
@@ -13,7 +15,7 @@ from rustorch._operations import (
     nonzero, only_function, only_method, position, ranked, rows_along, tracked, written,
 )
 from rustorch._tensors import FUNCTIONS as PLAIN_FUNCTIONS, check_range
-from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, floating, full, in_single, inexact, is_grad_enabled, real_only, submodule, tensor
+from rustorch._tensors import DTYPES, Tensor, as_dtype, as_tensor, drawn, finish, floating, full, in_memory_order, in_single, inexact, is_grad_enabled, real_only, submodule, tensor
 
 # Functions with a formula for their derivative
 
@@ -1408,7 +1410,7 @@ window("bartlett_window", lambda places: 1 - (2 * places - 1).abs())
 window("kaiser_window", lambda places, beta=12.0: FUNCTIONS["i0"](beta * (1 - (2 * places - 1).square()).clamp(min=0).sqrt()) / FUNCTIONS["i0"](tensor(beta, dtype="float64")))
 
 
-# Random numbers. Except for `random_`, they are not the same ones as in PyTorch.
+# Random numbers.
 
 
 def in_range(accepted, message):
@@ -1467,7 +1469,7 @@ def random_method(name, check, create):
         check(*settings, **named)
         if name != "geometric_" and not self.is_floating_point():
             raise RuntimeError(f"\"{name}\" not implemented for '{self.dtype}'")
-        uniform = drawn(generator, rt.rand, tuple(self.shape), dtype="float64")
+        uniform = in_memory_order(self, lambda shape: drawn(generator, rt.rand, shape, dtype="float64"))
         return self.copy_(create(uniform, *settings, **named).to(self.dtype))
 
     METHODS[name] = compute
@@ -1496,8 +1498,12 @@ random_method("cauchy_", check_positive("sigma", "cauchy_ expects sigma > 0.0, b
 def log_normal_(self, mean=1, std=2, *, generator=None):
     if not std > 0:
         raise RuntimeError(f"log_normal_ expects std > 0.0, but found std={std}")
-    zeros = rt.zeros(tuple(self.shape), dtype="float64")
-    return self.copy_(drawn(generator, rt._draw, "normal", zeros + mean, zeros + std).exp())
+
+    def numbers(shape):
+        zeros = rt.zeros(shape, dtype="float64")
+        return drawn(generator, rt._draw, "normal", zeros + mean, zeros + std).exp()
+
+    return self.copy_(in_memory_order(self, numbers))
 
 
 @only_method
@@ -1506,14 +1512,14 @@ def random_(self, *limits, generator=None, **named):
     real_only("random_", self)
     low, high = named.get("from", limits[0] if len(limits) > 1 else 0), named.get("to", limits[-1] if limits else None)
     if high is None and self.dtype in ("int32", "int64"):
-        return self.copy_(drawn(generator, rt._random_bits, self.dtype == "int64", list(self.shape)))
+        return self.copy_(in_memory_order(self, lambda shape: drawn(generator, rt._random_bits, self.dtype == "int64", list(shape))))
     if high is None:
         high = 2 if self.dtype == "bool" else 2 ** (FLOATS[self.dtype][0] + 1) + 1 if self.is_floating_point() else iinfo(self.dtype).max
         high += self.dtype != "bool" and not self.is_floating_point()
     if low >= high:
         raise RuntimeError(f"random_ expects 'from' to be less than 'to', but got from={low} >= to={high}")
     check_range(low, high, self.dtype)
-    return self.copy_(drawn(generator, rt.randint, low, high, tuple(self.shape)).to(self.dtype))
+    return self.copy_(in_memory_order(self, lambda shape: drawn(generator, rt.randint, low, high, shape)).to(self.dtype))
 
 
 # Operations in place
@@ -1666,6 +1672,46 @@ def numpy_names(function):
         return function(*args, **options)
 
     return call
+
+
+# These calculate with their settings, or look at their types. `numpy.float32` would round each step.
+WITH_PLAIN_NUMBERS = """cdist chunk cross dsplit hsplit vsplit logit logspace nanquantile quantile norm repeat_interleave roll tensor_split unfold unfold_copy
+    unique unique_consecutive unsafe_chunk unsafe_split split pdist pairwise_distance uniform_ normal_ exponential_ cauchy_ log_normal_ geometric_ bernoulli_
+    full full_like new_full fill fill_ fill_diagonal_ scatter scatter_ index_fill index_fill_
+    gradient constant_pad_nd"""
+
+
+def plain_number(value):
+    """A number of NumPy as one of Python, also in lists."""
+    if type(value) in (list, tuple):
+        return type(value)(map(plain_number, value))
+    return value.item() if type(value).__module__ == "numpy" and isinstance(value, numbers.Number) else value
+
+
+def with_plain_numbers(function):
+    @functools.wraps(function)
+    def call(*args, **options):
+        return function(*map(plain_number, args), **{name: plain_number(value) for name, value in options.items()})
+
+    return call
+
+
+def take_numbers_of_numpy():
+    F, L = rt.nn.functional, rt.linalg
+    several = "adaptive_avg_pool1d max_pool1d conv1d conv_transpose1d interpolate normalize pairwise_distance pdist unfold pad alpha_dropout feature_alpha_dropout rrelu cross_entropy"
+    names = [(F, name) for name in several.split()] + [(L, name) for name in ("cross", "norm", "vector_norm")]
+    names += [(place, name) for place in (rt, Tensor) for name in WITH_PLAIN_NUMBERS.split()]
+    names += [(place, name) for place in (rt.fft, rt.signal.windows, rt.nn.init) for name in vars(place)]
+    for place, name in names:
+        function = getattr(place, name, None)
+        if isinstance(function, types.FunctionType):
+            function = with_plain_numbers(function)
+            # Functions are pickled by name.
+            if place is Tensor:
+                function.__module__, function.__qualname__ = "rustorch", f"Tensor.{name}"
+            elif place is L:
+                function.__module__, function.__qualname__ = "rustorch.linalg", name
+            setattr(place, name, function)
 
 
 def grid_sampler(input, grid, interpolation_mode, padding_mode, align_corners, *, ndim=None):

@@ -715,6 +715,45 @@ impl Tensor {
         Self::from_vec(mask, self.shape.clone())
     }
 
+    /// The dimensions from the slowest to the fastest one in memory, and how to turn them back, if
+    /// that is another order. PyTorch draws random numbers for a tensor in this order.
+    pub(crate) fn memory_order(&self) -> Option<(Vec<isize>, Vec<isize>)> {
+        let mut order: Vec<usize> = (0..self.ndim()).rev().collect();
+        let slower = |one: usize, other: usize| {
+            let (a, b) = (self.strides[one], self.strides[other]);
+            let sizes = self.shape[one].cmp(&self.shape[other]);
+            // A repeated dimension has no place of its own.
+            if a == 0 || b == 0 {
+                std::cmp::Ordering::Equal
+            } else if a == b {
+                sizes.max(std::cmp::Ordering::Equal)
+            } else {
+                a.cmp(&b)
+            }
+        };
+        // The same steps as in PyTorch, because repeated dimensions make the result depend on them.
+        for start in 1..order.len() {
+            let mut place = start;
+            for other in (0..start).rev() {
+                match slower(order[other], order[place]) {
+                    std::cmp::Ordering::Greater => {
+                        order.swap(other, place);
+                        place = other;
+                    }
+                    std::cmp::Ordering::Less => break,
+                    std::cmp::Ordering::Equal => {}
+                }
+            }
+        }
+        order.reverse();
+        let mut back = vec![0; order.len()];
+        for (place, &dim) in order.iter().enumerate() {
+            back[dim] = place as isize;
+        }
+        let same = order.is_sorted();
+        (!same).then(|| (order.iter().map(|&dim| dim as isize).collect(), back))
+    }
+
     /// While `training`, replace each element by 0 with probability `p` and divide the others by
     /// `1 - p`, like `torch.nn.functional.dropout`. Otherwise, or if `p` is 0, this is the same
     /// tensor again.
@@ -727,6 +766,9 @@ impl Tensor {
         self.require_float("dropout")?;
         if p == 1.0 {
             return self.mul_scalar(0.0);
+        }
+        if let Some((order, back)) = self.memory_order() {
+            return self.permute(&order)?.dropout(p, training)?.permute(&back);
         }
         let factor = 1.0 / (1.0 - p);
         let mask = match self.dtype() {

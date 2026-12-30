@@ -1,7 +1,7 @@
 # Rustorch
 
 A deep learning library written in Rust, used from Python like PyTorch. It is an early version: it runs on the CPU
-only and covers a part of PyTorch, and that part is tested against PyTorch 2.9.1.
+only. It has most of the functions and layers that PyTorch has for the CPU, tested against PyTorch 2.9.1.
 
 ## Getting started
 
@@ -174,7 +174,7 @@ For binding-enabled Rust verification, use `--features python` and set `PYO3_PYT
 The [controller manual](https://github.com/furkanaksuoglu/Rustorch/blob/main/scripts/autonomous/README.md) describes the scheduler for local engineering tasks, which is
 not active.
 
-[Architecture](https://github.com/furkanaksuoglu/Rustorch/blob/main/ARCHITECTURE.md) · [Roadmap](https://github.com/furkanaksuoglu/Rustorch/blob/main/PLAN.md) · [Parity matrix](https://github.com/furkanaksuoglu/Rustorch/blob/main/PARITY_MATRIX.md) · [Stage 2 inventory](https://github.com/furkanaksuoglu/Rustorch/blob/main/parity/torch-2.9.1-stage2/README.md) · [Progress](https://github.com/furkanaksuoglu/Rustorch/blob/main/PROGRESS.md) · [Changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) · [Evidence index](https://github.com/furkanaksuoglu/Rustorch/blob/main/logs/README.md)
+[Architecture](https://github.com/furkanaksuoglu/Rustorch/blob/main/ARCHITECTURE.md) · [First roadmap](https://github.com/furkanaksuoglu/Rustorch/blob/main/PLAN.md) · [First parity matrix](https://github.com/furkanaksuoglu/Rustorch/blob/main/PARITY_MATRIX.md) · [Stage 2 inventory](https://github.com/furkanaksuoglu/Rustorch/blob/main/parity/torch-2.9.1-stage2/README.md) · [Progress of the first stages](https://github.com/furkanaksuoglu/Rustorch/blob/main/PROGRESS.md) · [Changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) · [Evidence index](https://github.com/furkanaksuoglu/Rustorch/blob/main/logs/README.md)
 
 ## License
 

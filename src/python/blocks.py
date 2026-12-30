@@ -526,14 +526,14 @@ def soft_margin_loss(input, target, size_average=None, reduce=None, reduction="m
 
 
 def drop_channels(unbatched):
-    """`forward` of a dropout for whole channels, also of one sample with `unbatched` dimensions."""
+    """A dropout for whole channels, also of one sample with `unbatched` dimensions."""
 
-    def forward(self, input):
+    def drop(input, p=0.5, training=True, inplace=False):
         if input.ndim != unbatched:
-            return F.dropout2d(input, self.p, self.training)
-        return F.dropout2d(input.unsqueeze(0), self.p, self.training).squeeze(0)
+            return F.dropout2d(input, p, training)
+        return F.dropout2d(input.unsqueeze(0), p, training).squeeze(0)
 
-    return forward
+    return drop
 
 
 def binary_losses(name, function, *settings, **defaults):
@@ -658,7 +658,7 @@ def install():
     ]
     for function in functions:
         setattr(F, function.__name__, function)
-    F.dropout1d = F.dropout3d = F.dropout2d
+    F.dropout1d, F.dropout3d = drop_channels(2), drop_channels(4)
     for name in ("relu", "elu", "leaky_relu", "hardtanh", "selu", "celu", "threshold"):
         setattr(F, f"{name}_", functools.partial(lambda name, input, *args, **options: update(input, getattr(F, name)(input, *args, **options)), name))
 
@@ -673,7 +673,8 @@ def install():
         layer("PixelShuffle", pixel_shuffle, "upscale_factor={upscale_factor}", upscale_factor=REQUIRED),
         layer("PixelUnshuffle", pixel_unshuffle, "downscale_factor={downscale_factor}", downscale_factor=REQUIRED),
         layer("Unfold", unfold, "kernel_size={kernel_size}, dilation={dilation}, padding={padding}, stride={stride}", kernel_size=REQUIRED, dilation=1, padding=0, stride=1),
-        type("Dropout1d", (nn.Dropout2d,), {"forward": drop_channels(2)}), type("Dropout3d", (nn.Dropout2d,), {"forward": drop_channels(4)}),
+        type("Dropout1d", (nn.Dropout2d,), {"forward": lambda self, input: F.dropout1d(input, self.p, self.training)}),
+        type("Dropout3d", (nn.Dropout2d,), {"forward": lambda self, input: F.dropout3d(input, self.p, self.training)}),
         binary_losses("TripletMarginLoss", triplet_margin_loss, margin=1.0, p=2.0, eps=1e-6, swap=False),
         binary_losses("MarginRankingLoss", margin_ranking_loss, margin=0.0), binary_losses("CosineEmbeddingLoss", cosine_embedding_loss, margin=0.0),
         binary_losses("HingeEmbeddingLoss", hinge_embedding_loss, margin=1.0), binary_losses("SoftMarginLoss", soft_margin_loss),

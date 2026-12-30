@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — The same training as in PyTorch for the same seed
+
+- **Changed:** random numbers follow the order in memory, as in PyTorch. This changes `dropout`, `rand_like`, `randn_like`, `randint_like`, `nn.init` and functions such as `normal_` for transposed tensors, and so the training of `Transformer` layers with `batch_first=True` and dropout.
+- **Changed:** `trunc_normal_`, `alpha_dropout`, `rrelu`, and `bernoulli` with a number give the same random numbers as in PyTorch.
+- Fixed: lazy layers such as `LazyLinear` used random numbers when they were made, so everything after them was different from PyTorch for the same `manual_seed`.
+- Fixed: `F.dropout1d` and `F.dropout3d` drop whole channels also for one sample without a batch.
+- Fixed: `normal_` and `randn_like` for whole numbers, and `bernoulli_` with a number for complex tensors, are errors as in PyTorch.
+- Added: numbers of NumPy, such as `numpy.int64(3)` and `numpy.float32(0.5)`, work as sizes, dimensions and values.
+- Different from PyTorch: results of functions such as `relu`, `clone` or `expand` are in the usual order in memory. For the same seed, random numbers can so be others for the result of a transposed tensor, or for an expanded tensor that is transposed.
+
 ## Unreleased — Sparse tensors and mixed precision
 
 - Sparse tensors in all layouts of PyTorch: `sparse_coo_tensor`, `sparse_csr_tensor`, `sparse_csc_tensor`, `sparse_bsr_tensor`, `sparse_bsc_tensor`, `to_sparse`, `to_dense`, `coalesce` and `sparse_mask`; arithmetic, products with dense and sparse matrices, sums, `cat`, `stack`, indexing and other functions; `rustorch.sparse` with `mm`, `sum`, `softmax`, `addmm`, `sampled_addmm` and `spdiags`. They have gradients, and can be saved in `.pt` files. A function that cannot work with them raises an error.

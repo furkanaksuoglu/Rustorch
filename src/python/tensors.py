@@ -318,8 +318,21 @@ def full(size, fill_value, *, dtype=None, device=None, requires_grad=False):
     return finish(result, device, requires_grad)
 
 
-def like(create):
+def in_memory_order(input, create):
+    """`create(shape)` for the shape of `input`. As in PyTorch, random numbers follow the order in memory."""
+    order = input._memory_order()
+    if order is None:
+        return create(tuple(input.shape))
+    return create(tuple(input.shape[dim] for dim in order[0])).permute(order[1])
+
+
+def like(create, fill=None):
+    """`fill` is the method that writes random numbers into a tensor."""
+
     def create_like(input, *args, dtype=None, device=None, requires_grad=False, memory_format=None):
+        if fill and input._memory_order():
+            result = in_memory_order(input, lambda shape: rt.zeros(shape, dtype=dtype or input.dtype))
+            return finish(getattr(result, fill)(), device, requires_grad)
         return create(tuple(input.shape), *args, dtype=dtype or input.dtype, device=device, requires_grad=requires_grad)
 
     return create_like
@@ -327,7 +340,7 @@ def like(create):
 
 def randint_like(input, low, high=None, *, dtype=None, device=None, requires_grad=False, memory_format=None):
     low, high = (0, low) if high is None else (low, high)
-    return finish(rt.randint(low, high, tuple(input.shape)).to(dtype or input.dtype), device, requires_grad)
+    return finish(in_memory_order(input, lambda shape: rt.randint(low, high, shape)).to(dtype or input.dtype), device, requires_grad)
 
 
 def eye(n, m=None, *, dtype=None, device=None, requires_grad=False):
@@ -576,9 +589,14 @@ def random_fill(create, normal):
         if self.is_complex():
             fill(self.view_as_real(), first, second / math.sqrt(2) if normal else second, generator)
             return self
-        # PyTorch computes a few normal numbers in float64, whatever the dtype.
-        few = normal and self.numel() < 16
-        numbers = create(tuple(self.shape), dtype="float64" if few else self.dtype, generator=generator)
+        if not self.is_floating_point():
+            raise NotImplementedError(f"random numbers of this kind need a float dtype, but got {self.dtype}")
+        # PyTorch computes a few normal numbers in float64, whatever the dtype, and also those for a view.
+        few = normal and (self.numel() < 16 or not self.is_contiguous())
+        if few:
+            numbers = in_memory_order(self, lambda shape: drawn(generator, rt._draw, "normal", rt.zeros(shape, dtype="float64"), rt.ones(shape, dtype="float64")))
+        else:
+            numbers = in_memory_order(self, lambda shape: create(shape, dtype=self.dtype, generator=generator))
         if self.dtype in ("float16", "bfloat16") and not few:
             # The settings and the width round before the calculation.
             first, second = tensor([first, second], dtype=self.dtype).tolist()

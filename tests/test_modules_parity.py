@@ -543,3 +543,15 @@ def test_lazy_linear_with_loaded_weights():
         layer.load_state_dict(lib.nn.Linear(4, 2).state_dict())
         layer(lib.ones(1, 4))
         assert repr(layer) == "Linear(in_features=4, out_features=2, bias=True)"
+
+
+@pytest.mark.parametrize("name", ["Conv3d", "ConvTranspose3d"])
+def test_random_weights_for_a_seed(name):
+    """Also the numbers after them."""
+    results = []
+    for lib in (torch, rustorch):
+        lib.manual_seed(0)
+        layer = getattr(lib.nn, name)(2, 4, 2)
+        results.append([value.detach().numpy() for value in (layer.weight, layer.bias, lib.rand(3))])
+    for want, found in zip(*results):
+        np.testing.assert_allclose(found, want, rtol=1e-5)

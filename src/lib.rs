@@ -37,6 +37,7 @@ mod order;
 mod products;
 mod random;
 mod safetensors;
+mod sparse;
 mod special;
 mod threads;
 mod vecmath;
@@ -63,6 +64,7 @@ pub use nn::{
 pub use optim::{Adam, AdamOptions, Optimizer, Sgd, SgdOptions};
 pub use random::{Draw, manual_seed};
 pub use safetensors::{load_safetensors, save_safetensors};
+pub use sparse::Layout;
 pub use special::{Accumulation, Special, SpecialPair};
 use threads::{collect_rows, for_matrices, for_rows, no_output};
 pub use threads::{get_num_threads, set_num_threads};
@@ -602,6 +604,9 @@ pub struct Tensor {
 /// Copies the data: changing the clone never changes the original.
 impl Clone for Tensor {
     fn clone(&self) -> Self {
+        if let Some(Ok(copy)) = self.with_values(|values| Ok(values.clone())) {
+            return copy;
+        }
         let copy = || -> Result<Self, TensorError> {
             Self {
                 storage: Storage::take(self.dense()?)?.into(),
@@ -790,6 +795,14 @@ impl Tensor {
     /// undefined in PyTorch; here it saturates and NaN becomes 0. Complex numbers do not become
     /// real ones, except for bool: take their `real` part instead.
     pub fn to(&self, dtype: DType) -> Result<Self, TensorError> {
+        if self.dtype() != dtype
+            && let Some(result) = self.with_values(|values| values.to(dtype))
+        {
+            return result;
+        }
+        if self.is_sparse() {
+            return Ok(self.alias());
+        }
         self.validate()?;
         if self.dtype() == dtype {
             return Ok(self.alias());
@@ -851,13 +864,16 @@ impl Tensor {
     fn alias(&self) -> Self {
         Self {
             node: self.node.clone(),
-            ..self.detach()
+            ..self.view_of(self.offset, self.shape.clone(), self.strides.clone())
         }
     }
 
     /// The current values as a contiguous tensor that later writes do not change. The data
     /// is copied only when it has to be, or when either tensor is written to.
     fn snapshot(&self) -> Result<Self, TensorError> {
+        if let Some(copy) = self.with_values(Self::snapshot) {
+            return copy;
+        }
         Ok(Self {
             storage: self.dense()?.into(),
             offset: 0,
@@ -895,6 +911,11 @@ impl Tensor {
     // The original Rust API exposes shape and strides publicly. Validate them before
     // indexing storage: every element must be inside it, and no two may share a position.
     fn validate(&self) -> Result<(), TensorError> {
+        if self.is_sparse() {
+            return Err(TensorError(
+                "this function does not support sparse tensors. Use to_dense() first".into(),
+            ));
+        }
         let (len, dense) = layout(&self.shape)?;
         let fits = |extent: usize| {
             self.offset
@@ -1005,6 +1026,7 @@ impl Tensor {
             let [this, first, second] = [self, first, second].map(|x| x.alias().view_as_real());
             return this?.change(&first?, &second?, change);
         }
+        self.validate()?;
         let (first, second) = (first.dense()?, second.dense()?);
         if self.owns_all(self.dtype()) {
             return self
@@ -1021,6 +1043,7 @@ impl Tensor {
     /// Overwrite every element, visibly to all tensors that share the storage.
     /// `result` must be a new tensor of the same shape and dtype.
     fn overwrite(&self, result: Self) -> Result<(), TensorError> {
+        self.validate()?;
         if self.owns_all(self.dtype()) {
             let data = result.dense()?;
             drop(result);

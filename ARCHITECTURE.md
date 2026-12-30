@@ -19,6 +19,8 @@ With `create_graph`, the gradients come from recorded operations, so they have a
 
 Complex numbers (`src/complex.rs`) are pairs of floats, so a view can read the same memory as complex numbers or as their parts. The gradient of a complex number holds the derivatives for its real and its imaginary part, as in PyTorch. Rules that multiply by a derivative in the sense of complex analysis conjugate it. `src/fft.rs` has the Fourier transforms, `src/linalg.rs` the decompositions of matrices for floats and complex numbers, and `src/eig.rs` the eigenvalues of matrices without symmetry.
 
+A sparse tensor (`src/sparse.rs`) holds its positions and its values, which are tensors, in the place of elements. The values are recorded for `backward` like any other tensor, so sparse tensors need no rules of their own. Functions that do not know them fail in `validate`. `src/python/sparse.py` puts the results together from new positions and values. `src/python/dispatch.py` chooses these functions for sparse arguments, and changes the dtypes for `amp.autocast`; it replaces the methods of `Tensor` only when a program uses one of the two.
+
 Metadata is logically device-independent. Stage 1 retains public shape/stride fields for native callers and validates them before execution. Storage is private so future device allocations cannot be mistaken for mutable host memory. Device allocation and transfer APIs will be fallible; a future storage variant must own the corresponding backend buffer and resource lifetime.
 
 ## Backend plan

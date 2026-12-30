@@ -1,5 +1,6 @@
 //! Optimizers, which update parameters from the gradients that `backward` collected.
 
+use crate::sparse::Layout;
 use crate::{Change, Scalar, Tensor, TensorError, no_grad};
 
 /// What all optimizers can do.
@@ -172,6 +173,9 @@ fn sgd_update(
     let Some(mut change) = gradient(parameter, momentum.as_ref())? else {
         return Ok(());
     };
+    if change.is_sparse() {
+        return sparse_sgd_update(options, parameter, change, momentum);
+    }
     if options.maximize {
         change = change.neg()?;
     }
@@ -196,6 +200,52 @@ fn sgd_update(
         } else {
             momentum.alias()
         };
+    }
+    let step = Change::Scaled {
+        keep: 1.0,
+        rate: -options.lr,
+    };
+    parameter.change(&change, &change, step)
+}
+
+/// `sgd_update` for a sparse gradient, as embeddings have. The momentum is sparse too.
+fn sparse_sgd_update(
+    options: &SgdOptions,
+    parameter: &Tensor,
+    mut change: Tensor,
+    momentum: &mut Option<Tensor>,
+) -> Result<(), TensorError> {
+    if options.weight_decay != 0.0 {
+        return Err(TensorError(
+            "weight_decay is not supported for sparse gradients".into(),
+        ));
+    }
+    let others = |tensor: &Tensor| !matches!(tensor.layout(), Layout::Strided | Layout::Coo);
+    if others(parameter) || others(&change) {
+        return Err(TensorError(
+            "SGD only supports sparse tensors in the coo layout".into(),
+        ));
+    }
+    if options.maximize {
+        change = change.scaled(-1.0)?;
+    }
+    if options.momentum != 0.0 {
+        let next = match momentum {
+            Some(momentum) => {
+                let change = change.scaled(1.0 - options.dampening)?;
+                momentum.scaled(options.momentum)?.joined(&change)?
+            }
+            None => change.snapshot()?,
+        };
+        let next = momentum.insert(next);
+        change = if options.nesterov {
+            next.scaled(options.momentum)?.joined(&change)?
+        } else {
+            next.alias()
+        };
+    }
+    if change.is_sparse() {
+        return parameter.add_sparse(&change.scaled(-options.lr)?);
     }
     let step = Change::Scaled {
         keep: 1.0,
@@ -360,6 +410,11 @@ fn adam_update(
     let Some(mut gradient) = gradient(parameter, average)? else {
         return Ok(());
     };
+    if gradient.is_sparse() {
+        return Err(TensorError(
+            "Adam does not support sparse gradients, please consider SparseAdam instead".into(),
+        ));
+    }
     let mut keep = 1.0;
     if options.maximize {
         gradient = gradient.neg()?;

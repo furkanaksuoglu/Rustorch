@@ -221,7 +221,9 @@ class Conv3d(Conv2d):
         settings = {name: value if isinstance(value, str) else several(name, value, 3) for name, value in settings.items()}
         # The checks of `Conv2d`, for a filter of one pixel.
         step = 2 if padding == "same" and settings["stride"] != (1, 1, 1) else 1
+        random = rt.get_rng_state()
         super().__init__(in_channels, out_channels, 1, step, padding if isinstance(padding, str) else 0, 1, groups, bias, padding_mode, device, dtype)
+        rt.set_rng_state(random)  # The weights of that filter do not count.
         self.kernel_size = several("kernel_size", kernel_size, 3)
         self.stride, self.padding, self.dilation = settings.values()
         random_weights(self, [out_channels, in_channels // groups, *self.kernel_size], bias, dtype)

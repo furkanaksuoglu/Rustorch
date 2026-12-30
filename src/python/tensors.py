@@ -673,11 +673,10 @@ def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
         raise RuntimeError(f"{input.dtype} did not match {other.dtype}")
     if rtol < 0 or atol < 0:
         raise RuntimeError("rtol and atol must be greater than or equal to zero")
-    if input.dtype == "bool":
-        return input == other
     if not inexact(input):
         input, other = input.long(), other.long()  # The difference may not fit in the dtype.
-    close = (input == other) | (((input - other).abs() <= atol + (rtol * other).abs()) & other.isfinite())
+    difference = (input - other).abs()
+    close = (input == other) | ((difference <= atol + (rtol * other).abs()) & difference.isfinite())
     return close | (input.isnan() & other.isnan()) if equal_nan else close
 
 

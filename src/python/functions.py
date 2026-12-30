@@ -1736,7 +1736,7 @@ def install():
         input, kernel_size, stride, padding, dilation, ceil_mode, True
     )
     rt.ModuleDict, rt.ParameterDict = nn.ModuleDict, nn.ParameterDict
-    rt.GradScaler, rt.OutOfMemoryError = rt.amp.GradScaler, type("OutOfMemoryError", (RuntimeError,), {"__module__": "rustorch"})
+    rt.OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {"__module__": "rustorch"})
     rt._standard_gamma, rt._sample_dirichlet = standard_gamma, sample_dirichlet
     rt.newaxis, rt.constant_pad_nd = None, lambda input, pad, value=0: F.pad(input, pad, "constant", value)
     rt.get_device = lambda input: -1

@@ -4,6 +4,7 @@ import functools
 import inspect
 import itertools
 import math
+import warnings
 from collections import namedtuple
 from types import MappingProxyType
 
@@ -332,19 +333,48 @@ def install_module():
 
 
 HOOKS = ("before", "after", "save", "saved", "load", "loaded", "backward", "before_backward", "old_backward")
+# The hooks for all modules by their kind. The last three run when a module gets a new member.
+FOR_ALL = {kind: {} for kind in (*HOOKS, "parameter", "buffer", "module")}
+
+
+def entries(module, kind):
+    """The hooks of a module, after those for all modules."""
+    # A module from an older file has fewer kinds.
+    own = {} if module._hooks is None or len(module._hooks) <= HOOKS.index(kind) else module._hooks[HOOKS.index(kind)]
+    return [*FOR_ALL[kind].items(), *own.items()]
 
 
 def hooks_of(module, kind):
-    # A module from an older file has fewer kinds.
-    return [] if module._hooks is None or len(module._hooks) <= HOOKS.index(kind) else [hook for hook, *_ in module._hooks[HOOKS.index(kind)].values()]
+    return [hook for _, (hook, *_) in entries(module, kind)]
+
+
+def registered(kind, module, name, value):
+    for hook, *_ in list(FOR_ALL[kind].values()) if kind != "parameter" or value is not None else ():
+        changed = hook(module, name, value)
+        value = value if changed is None else changed
+    return value
+
+
+def for_all(kind, other=None):
+    def register(hook, *, with_kwargs=False, always_call=False):
+        if other and FOR_ALL[other]:
+            raise RuntimeError("Cannot use both regular backward hooks and full backward hooks as a global Module hook. Please use only one of them.")
+        rt._use_hooks_for_all()
+        return add_hook(FOR_ALL[kind], (hook, with_kwargs, always_call))
+
+    return register
+
+
+def for_all_plain(kind, other=None):
+    register = for_all(kind, other)
+    return lambda hook: register(hook)
 
 
 def call_with_hooks(module, args, options):
     """Calls `forward` between the functions that `register_forward_pre_hook` and `register_forward_hook` added."""
-    before, after, *_ = module._hooks
     options, called = options or {}, set()
     try:
-        for hook, with_options, _ in list(before.values()):
+        for _, (hook, with_options, _) in entries(module, "before"):
             changed = hook(module, args, options) if with_options else hook(module, args)
             if changed is None:
                 continue
@@ -359,7 +389,7 @@ def call_with_hooks(module, args, options):
         if around is not None:
             args = around.setup_input_hook(args)
         result = module.forward(*args, **options)
-        for handle, (hook, with_options, _) in list(after.items()):
+        for handle, (hook, with_options, _) in entries(module, "after"):
             called.add(handle)
             changed = hook(module, args, options, result) if with_options else hook(module, args, result)
             result = result if changed is None else changed
@@ -370,9 +400,12 @@ def call_with_hooks(module, args, options):
             watch(module, result, old)
         return result
     except Exception:
-        for handle, (hook, with_options, always) in list(after.items()):
+        for handle, (hook, with_options, always) in entries(module, "after"):
             if always and handle not in called:
-                hook(module, args, options, None) if with_options else hook(module, args, None)
+                try:
+                    hook(module, args, options, None) if with_options else hook(module, args, None)
+                except Exception as other:
+                    warnings.warn(f"a forward hook with always_call=True raised an error, which is left out because forward raised another one: {other}", stacklevel=3)
         raise
 
 
@@ -400,7 +433,7 @@ def hook_adder(kind):
         if self._hooks is None or len(self._hooks) < len(HOOKS):
             self._hooks = (*(self._hooks or ()), *({} for _ in HOOKS[len(self._hooks or ()) :]))
         full, old = "backward", "old_backward"
-        if kind in (full, old) and hooks_of(self, old if kind == full else full):
+        if kind in (full, old) and self._hooks[HOOKS.index(old if kind == full else full)]:
             raise RuntimeError("Cannot use both regular backward hooks and full backward hooks on a single Module. Please use only one of them.")
         return add_hook(self._hooks[HOOKS.index(kind)], (hook, with_kwargs, always_call), prepend)
 

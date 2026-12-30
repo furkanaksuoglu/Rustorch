@@ -1317,7 +1317,7 @@ def install():
         "nbytes": property(lambda self: self.dtype.itemsize * self.numel()), "mT": property(lambda self: self.transpose(-2, -1)),
         "H": property(lambda self: self.t().conj()), "stride": lambda self, dim=None: tuple(self.strides) if dim is None else self.strides[dim],
         "equal": rt.equal, "allclose": rt.allclose, "isclose": rt.isclose, "pin_memory": lambda self, device=None: self,
-        "is_pinned": lambda self: False, "is_sparse": False, "layout": property(lambda self: "torch.strided"),
+        "is_pinned": lambda self: False,
     }
     for name, value in extra.items():
         setattr(Tensor, name, value)

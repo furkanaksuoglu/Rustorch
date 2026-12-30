@@ -5,6 +5,7 @@ import warnings
 import weakref
 
 import rustorch._native as rt
+from rustorch._dispatch import autocast, autocast_settings
 from rustorch._gradients import BackwardHook, Function, RemovableHandle, backward, saved_tensors_hooks, warn_if_has_hooks
 from rustorch._tensors import Tensor, enable_grad, no_grad, submodule
 
@@ -120,7 +121,7 @@ class Frame:
 
 def without_reentry(function, args, kwargs, contexts, check, early_stop, preserve):
     first, second = contexts()
-    state = rt.get_rng_state() if preserve else None
+    state, settings = rt.get_rng_state() if preserve else None, autocast_settings()
     # In another checkpoint, these are tensors that the outer one computes again.
     keep = lambda value: (rt._keep(value), value.requires_grad) if isinstance(value, Tensor) else (lambda: value, None)  # noqa: E731
     kept, named = [keep(value) for value in args], {name: keep(value) for name, value in kwargs.items()}
@@ -129,7 +130,7 @@ def without_reentry(function, args, kwargs, contexts, check, early_stop, preserv
         return value() if requires_grad is None else value().detach().requires_grad_(requires_grad)
 
     def again():
-        with enable_grad(), random_state(state), second:
+        with enable_grad(), random_state(state), autocast(**settings), second:
             function(*(value_of(*value) for value in kept), **{name: value_of(*value) for name, value in named.items()})
 
     frame = Frame(again, early_stop if early_stop_for_all is None else early_stop_for_all, check)
@@ -155,6 +156,7 @@ class CheckpointFunction(Function):
     def forward(ctx, run_function, preserve_rng_state, *args):
         check_backward_validity(args)
         ctx.run_function, ctx.state = run_function, rt.get_rng_state() if preserve_rng_state else None
+        ctx.settings = autocast_settings()
         ctx.others = [None if isinstance(value, Tensor) else value for value in args]
         ctx.save_for_backward(*(value if isinstance(value, Tensor) else None for value in args))
         with no_grad():
@@ -168,7 +170,7 @@ class CheckpointFunction(Function):
                 "error, you can either set use_reentrant=False, or call .backward() without passing the `inputs` argument."
             )
         inputs = detach_variable(tuple(other if value is None else value for value, other in zip(ctx.saved_tensors, ctx.others)))
-        with random_state(ctx.state), enable_grad():
+        with random_state(ctx.state), enable_grad(), autocast(**ctx.settings):
             outputs = ctx.run_function(*inputs)
         outputs = outputs if isinstance(outputs, tuple) else (outputs,)
         pairs = [(output, gradient) for output, gradient in zip(outputs, gradients) if isinstance(output, Tensor) and output.requires_grad]

@@ -1,5 +1,6 @@
 //! The graph of recorded operations for Python: hooks, functions of the user, and `backward`.
 
+use super::sparse::{node_of, refuse};
 use crate::autograd::{self, Edge, Hook, Joint, Kept, Moment, Node, Rule, lock};
 use crate::{Tensor, TensorError};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -258,9 +259,9 @@ pub(super) fn _leads_elsewhere(
     outputs: Vec<PyRef<'_, Tensor>>,
     known: Vec<PyRef<'_, Tensor>>,
 ) -> bool {
-    let order = |tensor: &PyRef<'_, Tensor>| tensor.node.as_ref().map(|node| node.order);
+    let order = |tensor: &PyRef<'_, Tensor>| node_of(tensor).map(|node| node.order);
     let known: Vec<u64> = known.iter().filter_map(order).collect();
-    let roots: Vec<Arc<Node>> = outputs.iter().filter_map(|x| x.node.clone()).collect();
+    let roots: Vec<Arc<Node>> = outputs.iter().filter_map(|x| node_of(x)).collect();
     let other = |node: &Node| {
         matches!(node.rule, Rule::Leaf(_)) && node.requires_grad() && !known.contains(&node.order)
     };
@@ -279,7 +280,7 @@ pub(super) fn _edge(tensor: PyRef<'_, Tensor>) -> PyResult<Tensor> {
 /// Whether `retain_grad` was called for this result.
 pub(super) fn retains(tensor: &Tensor) -> bool {
     let retains = |node: &Arc<Node>| lock(node.extra()).retained.is_some();
-    tensor.node.as_ref().is_some_and(retains)
+    node_of(tensor).as_ref().is_some_and(retains)
 }
 
 /// Puts `result` in the place of a tensor, which still retains its gradient if it did before.
@@ -302,17 +303,14 @@ pub(super) fn _node(
     tensor: PyRef<'_, Tensor>,
     shown: bool,
 ) -> PyResult<Option<(Py<PyAny>, usize)>> {
-    let Some(node) = tensor.node.as_ref().filter(|_| tensor.requires_grad()) else {
+    let Some(node) = node_of(&tensor).filter(|_| tensor.requires_grad()) else {
         return Ok(None);
     };
     if shown {
-        let (node, index) = GradNode::shown(node);
+        let (node, index) = GradNode::shown(&node);
         return Ok(Some((node.object(py)?, index)));
     }
-    Ok(Some((
-        Py::new(py, GradNode(Arc::clone(node)))?.into_any(),
-        0,
-    )))
+    Ok(Some((Py::new(py, GradNode(node))?.into_any(), 0)))
 }
 
 /// `backward`, or with `collect` false the gradients of the sum of all `outputs` for `inputs`.
@@ -358,12 +356,18 @@ pub(super) fn _join_results(
     backward: Py<PyAny>,
     name: String,
     object: Option<Py<PyAny>>,
-) -> (Vec<Tensor>, Option<GradNode>) {
+) -> PyResult<(Vec<Tensor>, Option<GradNode>)> {
     let alias = |tensor: &Bound<'_, Tensor>| tensor.borrow().alias();
     let inputs: Vec<Tensor> = inputs.iter().map(alias).collect();
+    refuse(&inputs.iter().collect::<Vec<_>>())?;
     let mut outputs: Vec<Tensor> = outputs.iter().map(|x| x.borrow().detach()).collect();
     if !autograd::tracks(&inputs.iter().collect::<Vec<_>>()) {
-        return (outputs, None);
+        return Ok((outputs, None));
+    }
+    if outputs.iter().any(Tensor::is_sparse) {
+        return Err(PyRuntimeError::new_err(
+            "a function with gradients cannot return a sparse tensor",
+        ));
     }
     let edge = |tensor: &Tensor, node: Option<Arc<Node>>| Edge {
         node,
@@ -387,7 +391,7 @@ pub(super) fn _join_results(
         let edges = vec![edge(output, Some(Arc::clone(&joint)))];
         output.node = Some(Node::new(Rule::Part(index), edges));
     }
-    (outputs, Some(GradNode(joint)))
+    Ok((outputs, Some(GradNode(joint))))
 }
 
 /// A tensor that a formula needs later: calling this gives its values now, with its graph.
@@ -428,6 +432,7 @@ impl KeptTensor {
 
 #[pyfunction]
 pub(super) fn _keep(tensor: PyRef<'_, Tensor>) -> PyResult<KeptTensor> {
+    refuse(&[&tensor])?;
     Ok(KeptTensor {
         kept: tensor.snapshot()?.kept().map_err(PyErr::from)?,
         from: Origin::Node(tensor.node.clone()),

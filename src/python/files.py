@@ -10,6 +10,7 @@ import zipfile
 from collections import Counter, OrderedDict
 
 import rustorch._native as rt
+from rustorch._sparse import KINDS, LAYOUTS, layout
 from rustorch._tensors import DTYPES, Size, Tensor, device, dtype
 
 nn = rt.nn
@@ -42,6 +43,7 @@ UNTYPED_STORAGE = Global("torch.storage", "UntypedStorage")
 REBUILD_TENSOR = Global("torch._utils", "_rebuild_tensor_v2")
 REBUILD_UNTYPED = Global("torch._utils", "_rebuild_tensor_v3")
 REBUILD_PARAMETER = Global("torch._utils", "_rebuild_parameter")
+REBUILD_SPARSE = Global("torch._utils", "_rebuild_sparse_tensor")
 
 
 class Writer(pickle._Pickler):
@@ -60,6 +62,14 @@ class Writer(pickle._Pickler):
         self.write(value.text)
 
     def save_tensor(self, value):
+        if value.layout != rt.strided:
+            if value.layout == rt.sparse_coo:
+                parts = value._indices(), value._values(), Size(value.shape), value.is_coalesced()
+            else:
+                rows = value.layout in (rt.sparse_csr, rt.sparse_bsr)
+                places = (value.crow_indices(), value.col_indices()) if rows else (value.ccol_indices(), value.row_indices())
+                parts = *places, value.values(), Size(value.shape)
+            return self.save_reduce(REBUILD_SPARSE, (value.layout, tuple(part.detach() if isinstance(part, Tensor) else part for part in parts)), obj=value)
         strides = [math.prod(value.shape[index + 1 :]) for index in range(value.ndim)]
         storage = Storage(value.dtype, str(len(self.contents)), value.numel())
         self.contents.append(value._bytes())
@@ -78,6 +88,9 @@ class Writer(pickle._Pickler):
     def save_device(self, value):
         self.save_reduce(Global("torch", "device"), (str(value),), obj=value)
 
+    def save_layout(self, value):
+        self.save_reduce(Global("torch.serialization", "_get_layout"), (str(value),), obj=value)
+
     def save_global(self, value, name=None):
         if not any(value is known for known in (Counter, OrderedDict, bytearray, bytes, codecs.encode, complex, set)):
             raise TypeError(f"cannot save {value!r}: only tensors, numbers, strings, lists, dicts and other plain values can be loaded again")
@@ -89,7 +102,7 @@ class Writer(pickle._Pickler):
     dispatch[Global] = save_name
     dispatch[Tensor] = save_tensor
     dispatch[nn.Parameter] = save_parameter
-    dispatch[dtype], dispatch[device] = save_dtype, save_device
+    dispatch[dtype], dispatch[device], dispatch[layout] = save_dtype, save_device, save_layout
     for kind in (types.FunctionType, type):
         dispatch[kind] = save_global
     dispatch[Size] = save_size
@@ -131,6 +144,12 @@ def size(numbers=()):
     if not all(isinstance(number, int) and abs(number) < 2**63 for number in numbers):
         raise pickle.UnpicklingError("a Size in a file can only have whole numbers of 64 bits")
     return Size(numbers)
+
+
+def get_layout(name):
+    if name not in KINDS:
+        raise pickle.UnpicklingError(f"unknown layout in a file: {name}")
+    return LAYOUTS[KINDS[name]]
 
 
 # The Python version of the unpickler: the numbers in a file cannot make it reserve much memory, and it can
@@ -279,6 +298,8 @@ class Reader(pickle._Unpickler):
             ("torch._utils", "_rebuild_tensor_v2"): self.rebuild,
             ("torch._utils", "_rebuild_tensor_v3"): self.rebuild_untyped,
             ("torch._utils", "_rebuild_parameter"): self.parameter,
+            ("torch._utils", "_rebuild_sparse_tensor"): self.rebuild_sparse,
+            ("torch.serialization", "_get_layout"): self.plain(get_layout, str),
             ("torch", "Size"): self.plain(size, (tuple, list)), ("torch", "device"): self.plain(device, str, int),
             ("_codecs", "encode"): self.plain(codecs.encode, str, "latin1"),
         }
@@ -304,6 +325,22 @@ class Reader(pickle._Unpickler):
     def parameter(self, data, requires_grad, hooks):
         self.count(TENSOR)
         return nn.Parameter(data, requires_grad)
+
+    def rebuild_sparse(self, kind, parts):
+        self.count(TENSOR)
+        count = 2 if kind == rt.sparse_coo else 3
+        if not isinstance(kind, layout) or not isinstance(parts, tuple) or len(parts) not in (count + 1, count + 1 + (count == 2)):
+            raise pickle.UnpicklingError("unexpected parts of a sparse tensor in the file")
+        tensors, shape, coalesced = parts[:count], parts[count], parts[count + 1 :]
+        if not all(isinstance(tensor, Tensor) for tensor in tensors) or type(shape) is not Size or len(shape) > MOST_DIMENSIONS:
+            raise pickle.UnpicklingError("unexpected parts of a sparse tensor in the file")
+        if count == 2 and tensors[0].dtype != "int64":
+            raise pickle.UnpicklingError("the positions of a sparse tensor in the file must be int64")
+        # Both check all positions.
+        self.count(sum(tensor.numel() * tensor.itemsize for tensor in tensors))
+        if count == 2:
+            return rt.sparse_coo_tensor(*tensors, shape, is_coalesced=True if coalesced == (True,) else None)
+        return rt.sparse_compressed_tensor(*tensors, shape, layout=kind)
 
     def rebuild_untyped(self, storage, offset, shape, strides, requires_grad, hooks, dtype, metadata=None):
         if not isinstance(storage, tuple) or list(map(type, storage)) != [str, int] or storage[1] < 0 or dtype not in DTYPES.values():

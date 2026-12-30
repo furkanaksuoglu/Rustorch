@@ -20,7 +20,10 @@ use std::sync::Arc;
 mod attention;
 mod autograd;
 mod backend;
+mod complex;
 mod conv;
+mod eig;
+mod fft;
 mod half;
 mod higher;
 mod linalg;
@@ -45,6 +48,7 @@ use backend::{
     reserve,
 };
 pub use backend::{Comparison, DType, Device, Element, default_dtype, set_default_dtype};
+pub use complex::{Complex, Complex32, Complex64, Complex128};
 pub use conv::{
     Conv2d, ConvOptions, ConvTransposeOptions, Interpolation, Padding, adaptive_avg_pool2d,
     avg_pool2d, conv_transpose2d, conv2d, conv2d_with, interpolate2d, max_pool2d,
@@ -194,11 +198,12 @@ fn torch_type_name(dtype: DType) -> &'static str {
     dtype.torch_name()
 }
 
-/// Kind used by PyTorch type promotion: bool < integer < floating point.
+/// Kind used by PyTorch type promotion: bool < integer < floating point < complex.
 fn category(dtype: DType) -> u8 {
     match dtype {
         DType::Bool => 0,
         dtype if dtype.is_float() => 2,
+        dtype if dtype.is_complex() => 3,
         _ => 1,
     }
 }
@@ -212,7 +217,7 @@ pub fn promote_types(a: DType, b: DType) -> Result<DType, TensorError> {
     // The dtypes are listed from the smallest to the largest one.
     let (low, high) = if (a as u8) < b as u8 { (a, b) } else { (b, a) };
     match (low, high) {
-        _ if !high.is_float() && (low.is_barebones() || high.is_barebones()) => {
+        _ if category(high) == 1 && (low.is_barebones() || high.is_barebones()) => {
             Err(TensorError(format!(
                 "Promotion for uint16, uint32, uint64 types is not supported, attempted to \
                  promote {} and {}",
@@ -220,9 +225,22 @@ pub fn promote_types(a: DType, b: DType) -> Result<DType, TensorError> {
                 b.torch_name()
             )))
         }
+        // The parts must hold the numbers of both.
+        _ if high.is_complex() && category(low) >= 2 => Ok(promote_types(low.real(), high.real())?
+            .complex()
+            .unwrap_or(high)),
         (UInt8, Int8) => Ok(Int16),
         (Float16, BFloat16) => Ok(Float32),
         _ => Ok(high),
+    }
+}
+
+/// The dtype of a calculation with `dtype` and an operand of a `higher` category that has no
+/// dimensions, so that it does not decide the size of floats.
+fn widened_by(dtype: DType, higher: DType) -> Result<DType, TensorError> {
+    match dtype.complex() {
+        Some(complex) if higher.is_complex() => Ok(complex),
+        _ => promote_types(dtype, higher),
     }
 }
 
@@ -233,6 +251,8 @@ fn result_type(left: &Tensor, right: &Tensor) -> Result<DType, TensorError> {
     match (left.ndim() == 0, right.ndim() == 0) {
         (false, true) if category(b) <= category(a) => Ok(a),
         (true, false) if category(a) <= category(b) => Ok(b),
+        (false, true) => widened_by(a, b),
+        (true, false) => widened_by(b, a),
         _ => promote_types(a, b),
     }
 }
@@ -251,7 +271,12 @@ fn result_type_many(tensors: &[&Tensor]) -> Result<DType, TensorError> {
             .transpose()
     };
     Ok(match (widest(false)?, widest(true)?) {
-        (Some(dimensioned), Some(zero)) if category(zero) > category(dimensioned) => zero,
+        (Some(dimensioned), Some(zero)) if category(zero) > category(dimensioned) => {
+            match dimensioned.complex() {
+                Some(complex) if zero.is_complex() => complex,
+                _ => zero,
+            }
+        }
         (Some(dimensioned), _) => dimensioned,
         (None, Some(zero)) => zero,
         (None, None) => default_dtype(),
@@ -264,12 +289,22 @@ fn scalar_promoted(dtype: DType, scalar: Scalar) -> DType {
         Scalar::Bool(_) => 0,
         Scalar::Int(_) => 1,
         Scalar::Float(_) => 2,
+        Scalar::Complex(_) => 3,
     };
     match scalar_category {
         c if c <= category(dtype) => dtype,
         1 => DType::Int64,
-        _ => default_dtype(),
+        2 => default_dtype(),
+        _ => dtype
+            .complex()
+            .or(default_dtype().complex())
+            .unwrap_or(dtype),
     }
+}
+
+/// For operations that compare complex numbers.
+fn no_order(operation: &str, dtype: DType) -> TensorError {
+    barebones(&format!("{operation}_cpu"), dtype)
 }
 
 fn barebones(operation: &str, dtype: DType) -> TensorError {
@@ -286,6 +321,7 @@ fn scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorError> {
         Scalar::Bool(value) => Tensor::from_vec(vec![value], Vec::new()),
         Scalar::Int(value) => Tensor::from_vec(vec![value], Vec::new()),
         Scalar::Float(value) => Tensor::from_vec(vec![value], Vec::new()),
+        Scalar::Complex(value) => Tensor::from_vec(vec![value], Vec::new()),
     }?
     .to(dtype)
 }
@@ -303,9 +339,23 @@ fn checked_scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorE
         Scalar::Bool(_) => return scalar_tensor(scalar, dtype),
         Scalar::Int(value) => value as f64,
         Scalar::Float(value) => value,
+        Scalar::Complex(value) if dtype.is_complex() => {
+            for part in [value.re, value.im] {
+                checked_scalar_tensor(Scalar::Float(part), dtype.real())?;
+            }
+            return scalar_tensor(scalar, dtype);
+        }
+        Scalar::Complex(value) if value.im == 0.0 => {
+            return checked_scalar_tensor(Scalar::Float(value.re), dtype);
+        }
+        Scalar::Complex(_) => return too_large(&dtype.name().replace("32", "")),
     };
     // The name in C++, the largest number and the smallest one.
     let (name, max, min): (_, i128, i128) = match dtype {
+        Complex32 | Complex64 | Complex128 => {
+            checked_scalar_tensor(scalar, dtype.real())?;
+            return scalar_tensor(scalar, dtype);
+        }
         Bool | Float64 => return scalar_tensor(scalar, dtype),
         Float16 | BFloat16 | Float32 => {
             let (name, max) = match dtype {
@@ -344,13 +394,29 @@ fn checked_scalar_tensor(scalar: Scalar, dtype: DType) -> Result<Tensor, TensorE
 /// A plain number operand, like a Python `bool`, `int` or `float` in PyTorch.
 ///
 /// As a PyTorch "wrapped number" it never widens a tensor of the same or a
-/// higher category (bool < integer < floating point); when it outranks the
-/// tensor, the result takes that category's default dtype (int64 or `default_dtype`).
+/// higher category (bool < integer < floating point < complex); when it outranks the
+/// tensor, the result takes that category's default dtype (int64 or `default_dtype`). A complex
+/// number keeps the size of the floats in a tensor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Complex(Complex128),
+}
+
+impl Scalar {
+    /// The real number, or an error for a complex one.
+    fn real(self) -> Result<f64, TensorError> {
+        match self {
+            Self::Bool(value) => Ok(f64::from(u8::from(value))),
+            Self::Int(value) => Ok(value as f64),
+            Self::Float(value) => Ok(value),
+            Self::Complex(_) => Err(TensorError(
+                "value cannot be converted to type double without overflow".into(),
+            )),
+        }
+    }
 }
 
 impl From<bool> for Scalar {
@@ -362,6 +428,12 @@ impl From<bool> for Scalar {
 impl From<i64> for Scalar {
     fn from(value: i64) -> Self {
         Self::Int(value)
+    }
+}
+
+impl From<Complex128> for Scalar {
+    fn from(value: Complex128) -> Self {
+        Self::Complex(value)
     }
 }
 
@@ -625,11 +697,8 @@ impl Tensor {
             DType::Int64
         });
         // PyTorch checks the range before it converts the numbers to the dtype.
-        let [start, end, step] = arguments.map(|argument| match argument {
-            Scalar::Bool(value) => f64::from(u8::from(value)),
-            Scalar::Int(value) => value as f64,
-            Scalar::Float(value) => value,
-        });
+        let [start, end, step] = arguments;
+        let [start, end, step] = [start.real()?, end.real()?, step.real()?];
         if step == 0.0 || step.is_nan() {
             return Err(TensorError("step must be nonzero".into()));
         }
@@ -653,9 +722,12 @@ impl Tensor {
         }
         let count = ((end - start) / step).ceil() as usize; // Saturates.
         match dtype {
-            DType::Bool => Err(TensorError(
-                "\"arange_cpu\" not implemented for 'Bool'".into(),
-            )),
+            DType::Bool | DType::Complex32 | DType::Complex64 | DType::Complex128 => {
+                Err(TensorError(format!(
+                    "\"arange_cpu\" not implemented for '{}'",
+                    dtype.torch_name()
+                )))
+            }
             DType::Float32 => collect(count, |index| (start + step * index as f64) as f32),
             DType::Float64 => collect(count, |index| start + step * index as f64),
             DType::Float16 | DType::BFloat16 => {
@@ -715,7 +787,8 @@ impl Tensor {
     ///
     /// Like `torch.Tensor.to`, converting to the same dtype shares the data instead of
     /// copying it. Float-to-int64 conversion of NaN, infinities and out-of-range values is
-    /// undefined in PyTorch; here it saturates and NaN becomes 0.
+    /// undefined in PyTorch; here it saturates and NaN becomes 0. Complex numbers do not become
+    /// real ones, except for bool: take their `real` part instead.
     pub fn to(&self, dtype: DType) -> Result<Self, TensorError> {
         self.validate()?;
         if self.dtype() == dtype {
@@ -832,7 +905,9 @@ impl Tensor {
             return Ok(());
         }
         // One number for all elements, which only `backward` uses, and only for reading.
-        if self.strides.len() == self.ndim() && self.strides.iter().all(|&s| s == 0) && fits(1) {
+        let mut steps = self.strides.iter().zip(&self.shape);
+        let still = steps.all(|(&stride, &size)| stride == 0 || size == 1);
+        if self.strides.len() == self.ndim() && still && fits(1) {
             return Ok(());
         }
         let mut axes: Vec<(usize, usize)> = self
@@ -907,7 +982,11 @@ impl Tensor {
                     expected *= size;
                     matches
                 })
-                .then(|| tensor.offset..tensor.offset + tensor.numel())
+                .then(|| {
+                    // In bytes, because one may be the real parts of the other.
+                    let size = tensor.dtype().size();
+                    size * tensor.offset..size * (tensor.offset + tensor.numel())
+                })
         };
         if !self.shares_storage(other) || self.numel() == 0 || other.numel() == 0 {
             return false;
@@ -921,6 +1000,11 @@ impl Tensor {
 
     /// Change every element for a step of an optimizer, in place if possible.
     fn change(&self, first: &Self, second: &Self, change: Change) -> Result<(), TensorError> {
+        if self.dtype().is_complex() {
+            // The parts of complex numbers are parameters of their own.
+            let [this, first, second] = [self, first, second].map(|x| x.alias().view_as_real());
+            return this?.change(&first?, &second?, change);
+        }
         let (first, second) = (first.dense()?, second.dense()?);
         if self.owns_all(self.dtype()) {
             return self
@@ -937,7 +1021,7 @@ impl Tensor {
     /// Overwrite every element, visibly to all tensors that share the storage.
     /// `result` must be a new tensor of the same shape and dtype.
     fn overwrite(&self, result: Self) -> Result<(), TensorError> {
-        if self.is_contiguous() && self.numel() == self.storage.len() {
+        if self.owns_all(self.dtype()) {
             let data = result.dense()?;
             drop(result);
             self.storage.replace(Storage::take(data)?);
@@ -957,7 +1041,7 @@ impl Tensor {
             (UnaryOp::Abs, DType::Bool) => {
                 return Err(TensorError("\"abs_cpu\" not implemented for 'Bool'".into()));
             }
-            (UnaryOp::BitNot, dtype) if dtype.is_float() => {
+            (UnaryOp::BitNot, dtype) if category(dtype) >= 2 => {
                 return Err(TensorError(format!(
                     "\"bitwise_not_cpu\" not implemented for '{}'",
                     torch_type_name(dtype)
@@ -985,7 +1069,7 @@ impl Tensor {
                 | UnaryOp::Log2
                 | UnaryOp::Log10,
                 dtype,
-            ) if !dtype.is_float() => self.storage_as(default_dtype())?,
+            ) if category(dtype) < 2 => self.storage_as(default_dtype())?,
             _ => self.storage_as(self.dtype())?,
         };
         Self {
@@ -998,6 +1082,9 @@ impl Tensor {
         .recorded(&[self], |result| {
             Ok(match operation {
                 UnaryOp::Neg => Rule::Neg,
+                UnaryOp::Conj => Rule::Conj,
+                UnaryOp::Sgn => Rule::Sgn(autograd::save(self)?),
+                UnaryOp::Abs if self.dtype().is_complex() => Rule::Size(autograd::save(self)?),
                 UnaryOp::Exp | UnaryOp::Sqrt | UnaryOp::Relu | UnaryOp::Sigmoid | UnaryOp::Tanh => {
                     Rule::Unary(operation, autograd::save(result)?)
                 }
@@ -1014,6 +1101,162 @@ impl Tensor {
     /// Return a new tensor with each absolute value; int64 wraps and bool is rejected.
     pub fn abs(&self) -> Result<Self, TensorError> {
         self.unary(UnaryOp::Abs)
+    }
+
+    /// The complex numbers mirrored at the real axis, as a copy; real ones stay.
+    pub fn conj(&self) -> Result<Self, TensorError> {
+        match self.dtype().is_complex() {
+            true => self.unary(UnaryOp::Conj),
+            false => Ok(self.alias()),
+        }
+    }
+
+    /// `z / |z|`, and 0 for 0. Only for complex numbers.
+    pub fn sgn(&self) -> Result<Self, TensorError> {
+        self.unary(UnaryOp::Sgn)
+    }
+
+    /// The angles of complex numbers, from -pi to pi.
+    pub fn angle(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        Self {
+            storage: self.dense()?.angles()?.into(),
+            offset: 0,
+            node: None,
+            shape: self.shape.clone(),
+            strides: layout(&self.shape)?.1,
+        }
+        .recorded(&[self], |_| Ok(Rule::Angle(autograd::save(self)?)))
+    }
+
+    /// The real parts, in the same memory. Real tensors stay as they are.
+    pub fn real(&self) -> Result<Self, TensorError> {
+        match self.dtype().is_complex() {
+            true => self.part(0),
+            false => Ok(self.alias()),
+        }
+    }
+
+    /// The imaginary parts, in the same memory. Only for complex numbers.
+    pub fn imag(&self) -> Result<Self, TensorError> {
+        if !self.dtype().is_complex() {
+            return Err(TensorError(
+                "imag is not implemented for tensors with non-complex dtypes.".into(),
+            ));
+        }
+        self.part(1)
+    }
+
+    fn part(&self, index: usize) -> Result<Self, TensorError> {
+        self.validate()?;
+        let shape = self.shape.clone();
+        self.parts_view(index, shape, |stride| 2 * stride)?
+            .recorded(&[self], |_| Ok(Rule::RealPart(index)))
+    }
+
+    /// A view of the parts, whose strides count parts.
+    fn parts_view(
+        &self,
+        index: usize,
+        shape: Vec<usize>,
+        stride: impl Fn(usize) -> usize,
+    ) -> Result<Self, TensorError> {
+        let parts = self.storage.read_as(self.dtype().real());
+        Ok(Self {
+            storage: parts.ok_or_else(|| TensorError("the parts do not fit".into()))?,
+            offset: 2 * self.offset + index,
+            node: None,
+            shape,
+            strides: self.strides.iter().map(|&step| stride(step)).collect(),
+        })
+    }
+
+    /// Complex numbers as pairs of real ones in a new last dimension, in the same memory.
+    pub fn view_as_real(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        if !self.dtype().is_complex() {
+            return Err(TensorError(
+                "view_as_real is only supported for complex tensors".into(),
+            ));
+        }
+        let shape = [&self.shape[..], &[2]].concat();
+        let mut result = self.parts_view(0, shape, |stride| 2 * stride)?;
+        result.strides.push(1);
+        result.recorded(&[self], |_| Ok(Rule::AsReal))
+    }
+
+    /// The reverse of `view_as_real`.
+    pub fn view_as_complex(&self) -> Result<Self, TensorError> {
+        self.validate()?;
+        let dtype = self.dtype();
+        let complex = dtype.complex().filter(|complex| complex.real() == dtype);
+        let Some(complex) = complex else {
+            return Err(TensorError(format!(
+                "view_as_complex is only supported for half, float and double tensors, but got a \
+                 tensor of scalar type: {}",
+                dtype.torch_name()
+            )));
+        };
+        let [ref shape @ .., 2] = self.shape[..] else {
+            return Err(TensorError(
+                "Tensor must have a last dimension of size 2".into(),
+            ));
+        };
+        let [ref strides @ .., last] = self.strides[..] else {
+            return Err(TensorError("Inconsistent tensor storage or strides".into()));
+        };
+        if last != 1 {
+            return Err(TensorError(
+                "Tensor must have a last dimension with stride 1".into(),
+            ));
+        }
+        // A dimension with a single position may have any stride.
+        let odd = |(&stride, &size): (&usize, &usize)| size > 1 && !stride.is_multiple_of(2);
+        if self.numel() > 0 && strides.iter().zip(shape).any(odd) {
+            return Err(TensorError(
+                "Tensor must have a stride divisible by 2 for all but last dimension".into(),
+            ));
+        }
+        let storage = self.storage.read_as(complex);
+        let Some(storage) = storage.filter(|_| self.offset.is_multiple_of(2)) else {
+            return Err(TensorError(
+                "Tensor must have a storage_offset divisible by 2".into(),
+            ));
+        };
+        Self {
+            storage,
+            offset: self.offset / 2,
+            node: None,
+            shape: shape.to_vec(),
+            strides: match self.numel() {
+                0 => layout(shape)?.1,
+                _ => strides.iter().map(|&stride| stride.div_ceil(2)).collect(),
+            },
+        }
+        .recorded(&[self], |_| Ok(Rule::AsComplex))
+    }
+
+    /// Complex numbers from their parts, which must have the same dtype and broadcast.
+    pub fn complex(re: &Self, im: &Self) -> Result<Self, TensorError> {
+        re.validate()?;
+        im.validate()?;
+        let dtype = re.dtype();
+        let complex = dtype.complex().filter(|complex| complex.real() == dtype);
+        let Some(complex) = complex.filter(|_| im.dtype() == dtype) else {
+            return Err(TensorError(format!(
+                "Expected both inputs to be Half, Float or Double tensors of the same dtype but \
+                 got {} and {}",
+                dtype.torch_name(),
+                im.dtype().torch_name()
+            )));
+        };
+        let result = Self::zeros_dtype(broadcast_shape(&re.shape, &im.shape)?, complex)?;
+        if result.numel() > 0 {
+            for (part, values) in [(result.real()?, re), (result.imag()?, im)] {
+                part.assign(&IndexTarget::View(part.alias()), &values.detach())?;
+            }
+        }
+        result.recorded(&[re, im], |_| Ok(Rule::Parts))
     }
 
     /// `e^x`; integer and bool input gives float32.
@@ -1483,6 +1726,11 @@ impl Tensor {
             .into_iter()
             .flatten()
             .fold(self.dtype(), scalar_promoted);
+        if dtype.is_complex() {
+            return Err(TensorError(
+                "clamp is not supported for complex types".into(),
+            ));
+        }
         if dtype == DType::Bool {
             return Err(TensorError(format!(
                 "\"{name}\" not implemented for 'Bool'"
@@ -1583,7 +1831,7 @@ impl Tensor {
             )));
         }
         let input = match (operation, self.dtype()) {
-            (ReduceOp::Mean, dtype) if !dtype.is_float() => {
+            (ReduceOp::Mean, dtype) if category(dtype) < 2 => {
                 return Err(TensorError(format!(
                     "mean(): could not infer output dtype. Input dtype must be either a \
                      floating point or complex dtype. Got: {}",
@@ -1591,7 +1839,10 @@ impl Tensor {
                 )));
             }
             // PyTorch accumulates sums and products of bools and integers in int64.
-            (ReduceOp::Sum | ReduceOp::Prod, dtype) if !dtype.is_float() => {
+            (ReduceOp::Amax | ReduceOp::Amin, dtype) if dtype.is_complex() => {
+                return Err(no_order(&format!("{operation:?}"), dtype));
+            }
+            (ReduceOp::Sum | ReduceOp::Prod, dtype) if category(dtype) < 2 => {
                 self.storage_as(DType::Int64)?
             }
             _ => self.storage_as(self.dtype())?,
@@ -2152,6 +2403,10 @@ impl Tensor {
             Some(Scalar::Float(value.into()))
         } else if let Some(&[value]) = storage.cpu_values::<f64>() {
             Some(Scalar::Float(value))
+        } else if let Some(&[value]) = storage.cpu_values::<Complex64>() {
+            Some(Scalar::Complex(value.wide()))
+        } else if let Some(&[value]) = storage.cpu_values::<Complex128>() {
+            Some(Scalar::Complex(value))
         } else {
             None
         }
@@ -2641,7 +2896,7 @@ impl Tensor {
 
     /// Whether this tensor is all of its storage, in order, and has the given dtype.
     fn owns_all(&self, dtype: DType) -> bool {
-        self.dtype() == dtype && self.is_contiguous() && self.numel() == self.storage.len()
+        self.dtype() == dtype && self.is_contiguous() && self.storage.is_whole(self.numel())
     }
 
     /// The rows that an int64 tensor selects from the first dimension, if `take_rows` can copy
@@ -2799,7 +3054,16 @@ impl Tensor {
             // True division promotes integer and bool inputs to the default dtype.
             dtype = default_dtype();
         }
-        if category(dtype) == 2 {
+        if dtype.is_complex() {
+            use BinaryOp::*;
+            if !matches!(
+                operation,
+                Add | Sub | Mul | Div | Pow | BitAnd | BitOr | BitXor
+            ) {
+                return Err(no_order(&format!("{operation:?}"), dtype));
+            }
+        }
+        if category(dtype) >= 2 {
             let name = match operation {
                 BinaryOp::BitAnd => Some("bitwise_and"),
                 BinaryOp::BitOr => Some("bitwise_or"),
@@ -2846,7 +3110,7 @@ impl Tensor {
     /// The values of an operand converted to `dtype`, in `DType::wide` of it.
     fn operand_as(&self, dtype: DType) -> Result<Arc<Storage>, TensorError> {
         // Floats are not rounded twice, and other whole numbers wrap before the calculation.
-        if dtype.wide() == dtype || dtype.is_float() || self.dtype() == dtype {
+        if dtype.wide() == dtype || category(dtype) >= 2 || self.dtype() == dtype {
             return self.storage_as(dtype.wide());
         }
         Ok(Arc::new(self.storage_as(dtype)?.cast(dtype.wide())?))
@@ -2918,6 +3182,9 @@ impl Tensor {
         if dtype.is_barebones() && !matches!(comparison, Comparison::Eq | Comparison::Ne) {
             return Err(barebones(&format!("{comparison:?}"), dtype));
         }
+        if dtype.is_complex() && !matches!(comparison, Comparison::Eq | Comparison::Ne) {
+            return Err(no_order(&format!("{comparison:?}"), dtype));
+        }
         self.elementwise(other, dtype, |left, right, layout| {
             left.compare(right, comparison, layout)
         })
@@ -2985,6 +3252,12 @@ impl Tensor {
                 .cpu_values::<f32>()
                 .map(|v| Scalar::Float(v[0].into())),
             DType::Float64 => dense.cpu_values::<f64>().map(|v| Scalar::Float(v[0])),
+            DType::Complex64 => dense
+                .cpu_values::<Complex64>()
+                .map(|v| Scalar::Complex(v[0].wide())),
+            DType::Complex128 => dense
+                .cpu_values::<Complex128>()
+                .map(|v| Scalar::Complex(v[0])),
             _ => None,
         };
         if dtype == DType::UInt64 && matches!(value, Some(Scalar::Int(..0))) {
@@ -3070,10 +3343,8 @@ impl Tensor {
     /// `self ** exponent`, faster for the usual exponents.
     pub fn pow_scalar(&self, exponent: impl Into<Scalar>) -> Result<Self, TensorError> {
         let exponent = exponent.into();
-        let value = match exponent {
-            Scalar::Bool(value) => f64::from(u8::from(value)),
-            Scalar::Int(value) => value as f64,
-            Scalar::Float(value) => value,
+        let Ok(value) = exponent.real() else {
+            return self.binary_scalar(exponent, BinaryOp::Pow, false);
         };
         if value < 0.0 && category(self.dtype()) < 2 && !matches!(exponent, Scalar::Float(_)) {
             return Err(TensorError(
@@ -3088,6 +3359,10 @@ impl Tensor {
             } else if value == 0.5 {
                 return self.sqrt();
             }
+        } else if self.dtype().is_complex() && value == 2.0 {
+            return self.square();
+        } else if self.dtype().is_complex() && value == 0.5 {
+            return self.sqrt();
         }
         self.binary_scalar(exponent, BinaryOp::Pow, false)
     }
@@ -3349,6 +3624,12 @@ impl Tensor {
                 "std and var only support floating point and complex dtypes".into(),
             ));
         }
+        if self.dtype().is_complex() {
+            // The squared distance from the mean, in both directions.
+            let [re, im] = [self.real()?, self.imag()?];
+            let re = re.var_dims(dims, correction, keepdim)?;
+            return re.add(&im.var_dims(dims, correction, keepdim)?);
+        }
         if self.dtype().is_half() {
             let single = self.to(DType::Float32)?;
             return single.var_dims(dims, correction, keepdim)?.to(self.dtype());
@@ -3368,7 +3649,7 @@ impl Tensor {
         correction: f64,
         keepdim: bool,
     ) -> Result<Self, TensorError> {
-        if self.dtype().is_half() {
+        if self.dtype().is_half() && !self.dtype().is_complex() {
             let single = self.to(DType::Float32)?;
             return single.std_dims(dims, correction, keepdim)?.to(self.dtype());
         }

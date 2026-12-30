@@ -9,7 +9,7 @@ from types import MappingProxyType
 
 import rustorch._native as rt
 from rustorch._gradients import BackwardHook, RemovableHandle
-from rustorch._tensors import DTYPES, Tensor, drawn, full, in_single, no_grad, not_available, submodule, target, tensor
+from rustorch._tensors import DTYPES, Tensor, drawn, full, in_single, inexact, no_grad, not_available, real_only, submodule, target, tensor
 
 nn = rt.nn
 F = nn.functional
@@ -23,12 +23,12 @@ class _IncompatibleKeys(namedtuple("IncompatibleKeys", ("missing_keys", "unexpec
         return super().__repr__() if self.missing_keys or self.unexpected_keys else "<All keys matched successfully>"
 
 
-def convert(module, dtype):
-    """Changes the dtype of all floats in the module, in place."""
-    if dtype is not None and not DTYPES[str(dtype)].is_floating_point:
-        raise TypeError(f"nn.Module.to only accepts floating point dtypes, but got desired dtype={dtype}")
+def convert(module, dtype, changes=inexact):
+    """Changes the dtype of all floats in the module, in place, and that of the complex numbers for `to`."""
+    if dtype is not None and not (DTYPES[str(dtype)].is_floating_point or DTYPES[str(dtype)].is_complex):
+        raise TypeError(f"nn.Module.to only accepts floating point or complex dtypes, but got desired dtype={dtype}")
     for value in itertools.chain(module.parameters(), module.buffers()):
-        if dtype is not None and value.is_floating_point() and value.dtype != dtype:
+        if dtype is not None and changes(value) and value.dtype != dtype:
             value._become(value.detach().to(dtype))
     return module
 
@@ -309,8 +309,8 @@ def install_module():
             setattr(container, name, method)
     methods = {
         "to": lambda self, *args, **options: convert(self, target(args, **options)), "cpu": lambda self: self, "cuda": not_available,
-        "float": lambda self: convert(self, "float32"), "double": lambda self: convert(self, "float64"), "apply": apply,
-        "state_dict": state_dict, "zero_grad": zero_grad, "half": lambda self: convert(self, "float16"), "bfloat16": lambda self: convert(self, "bfloat16"), "share_memory": lambda self: self,
+        "float": lambda self: convert(self, "float32", rt.is_floating_point), "double": lambda self: convert(self, "float64", rt.is_floating_point), "apply": apply,
+        "state_dict": state_dict, "zero_grad": zero_grad, "half": lambda self: convert(self, "float16", rt.is_floating_point), "bfloat16": lambda self: convert(self, "bfloat16", rt.is_floating_point), "share_memory": lambda self: self,
         "type": lambda self, dtype: convert(self, dtype), "compile": lambda self, *args, **options: None,
         "get_parameter": lambda self, target: dict(self.named_parameters())[target], "get_buffer": lambda self, target: dict(self.named_buffers())[target],
         "children": lambda self: (child for _, child in self.named_children()), "modules": lambda self: (module for _, module in self.named_modules()),
@@ -902,6 +902,7 @@ def cross_entropy(input, target, weight=None, size_average=None, ignore_index=-1
 
 @in_single
 def nll_loss(input, target, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean"):
+    real_only("nll_loss", input)
     return class_losses(input, target, weight, ignore_index, reduction)
 
 
@@ -931,6 +932,7 @@ def l1_loss(input, target, size_average=None, reduce=None, reduction="mean", wei
 
 @in_single
 def huber_loss(input, target, reduction="mean", delta=1.0, weight=None):
+    real_only("huber_loss", input, target)
     difference = input - target
     distance = difference.abs()
     losses = rt.where(distance < delta, 0.5 * difference.square(), delta * (distance - 0.5 * delta))

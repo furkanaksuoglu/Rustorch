@@ -7,7 +7,7 @@ import rustorch._native as rt
 from rustorch._layers import REQUIRED, BatchNorm, Conv2d, Module, layer, on_cpu, reduced, set_optional, several
 from rustorch._layers import pad as constant_pad
 from rustorch._operations import along, update
-from rustorch._tensors import Tensor, full, in_single
+from rustorch._tensors import Tensor, full, in_single, real_only
 
 nn = rt.nn
 F = nn.functional
@@ -40,6 +40,7 @@ def mish(input, inplace=False):
 
 
 def glu(input, dim=-1):
+    real_only("glu", input)
     if input.shape[dim] % 2:
         raise RuntimeError(f"Halving dimension must be even, but dimension {dim} is size {input.shape[dim]}")
     first, second = input.chunk(2, dim)
@@ -62,6 +63,7 @@ def tanhshrink(input):
 
 @in_single
 def hardshrink(input, lambd=0.5):
+    real_only("hardshrink", input)
     return input._bent().masked_fill(input.abs() <= lambd, 0)
 
 

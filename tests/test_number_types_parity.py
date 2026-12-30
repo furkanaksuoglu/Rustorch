@@ -368,3 +368,14 @@ def test_mixed_dtypes_are_errors():
         lambda lib: lib.nn.functional.conv2d(lib.ones(1, 1, 3, 3, dtype=lib.float16), lib.ones(1, 1, 2, 2)),
     ):
         assert agree(run)[0] == "error"
+
+
+@pytest.mark.parametrize("name", HALVES)
+def test_norms_of_many_numbers(name):
+    """The sum of the squares does not fit into `float16`, but the norm does."""
+    for value in (200.0, 1e-4):
+        norms = []
+        for lib in LIBRARIES:
+            x = lib.full((100, 100), value, dtype=getattr(lib, name))
+            norms.append([norm.item() for norm in (x.norm(), x.norm(3), lib.linalg.norm(x), lib.linalg.vector_norm(x), lib.linalg.matrix_norm(x), lib.dist(x, x * 0))])
+        assert norms[1] == pytest.approx(norms[0], rel=2 * STEP[name])

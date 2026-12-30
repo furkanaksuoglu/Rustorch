@@ -654,6 +654,11 @@ pub fn adaptive_avg_pool2d(
     input: &Tensor,
     output: [Option<usize>; 2],
 ) -> Result<Tensor, TensorError> {
+    if input.dtype().is_complex() {
+        let parts = [input.real()?, input.imag()?].map(|part| adaptive_avg_pool2d(&part, output));
+        let [re, im] = parts;
+        return Tensor::complex(&re?, &im?);
+    }
     let image = image_size("adaptive_avg_pool2d", input)?;
     let counts = [0, 1].map(|axis| output[axis].unwrap_or(image[axis]));
     // Fails for sizes that no memory can hold, before anything is written.

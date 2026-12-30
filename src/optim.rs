@@ -335,6 +335,7 @@ impl Optimizer for Adam {
                 Scalar::Float(steps) => steps as i32,
                 Scalar::Int(steps) => i32::try_from(steps).unwrap_or(i32::MAX),
                 Scalar::Bool(steps) => i32::from(steps),
+                Scalar::Complex(_) => return Err(TensorError("a step must be real".into())),
             };
             let square = find("exp_avg_sq")?.snapshot()?;
             let largest = amsgrad.then(|| find("max_exp_avg_sq").unwrap_or(&square).snapshot());
@@ -388,7 +389,15 @@ fn adam_update(
     let change = Change::AverageSquare(beta2);
     state.square.change(&gradient, &gradient, change)?;
     if let Some(largest) = &mut state.largest {
-        *largest = largest.maximum(&state.square)?;
+        *largest = if largest.dtype().is_complex() {
+            let square = state.square.view_as_real()?;
+            largest
+                .view_as_real()?
+                .maximum(&square)?
+                .view_as_complex()?
+        } else {
+            largest.maximum(&state.square)?
+        };
     }
 
     // The averages start at 0, so the first ones are too small by these factors.

@@ -105,7 +105,7 @@ cargo run --release --example edits
 | Layers | the layers, losses and functions of `torch.nn`: for example `Linear`, convolutions, pooling and padding in 1 to 3 dimensions, all normalizations, `Embedding`, `LSTM`, `GRU`, `RNN` with packed sequences, `MultiheadAttention`, `Transformer`, lazy layers, `CTCLoss`; `nn.init`; `nn.utils` with pruning and parametrizations; your own `Module` classes with hooks, also for gradients | hooks for all modules at once |
 | Training | gradients, also of gradients; your own `autograd.Function`; hooks of tensors; `func` with `grad`, `vmap`, `jacrev`, `hessian` and others; `gradcheck`; `utils.checkpoint`; all optimizers of `torch.optim` except one, such as `SGD`, `AdamW`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping | `amp.autocast`, `SparseAdam` |
 | Data | `Dataset`, `DataLoader`, samplers, `random_split`, NumPy arrays | `torchvision`; `num_workers` is accepted, but the samples are loaded in one process |
-| Tensors | all number types of PyTorch except the complex and quantized ones: `bool`, `int8` to `int64`, `uint8` to `uint64`, `float16`, `bfloat16`, `float32`, `float64`; more than 560 functions, most of them also as methods and in place; `linalg` with equations, `svd`, `eigh`, `qr`, `inv`, `det` and others; all of `special` and `distributions` | complex numbers; `linalg.eig`, `fft`, sparse tensors |
+| Tensors | all number types of PyTorch except the quantized ones: `bool`, `int8` to `int64`, `uint8` to `uint64`, `float16`, `bfloat16`, `float32`, `float64`, `complex32`, `complex64`, `complex128`; more than 560 functions, most of them also as methods and in place; all of `linalg`, `fft`, `special` and `distributions`; `stft` | sparse and quantized tensors |
 | Files | `rustorch.save` and `rustorch.load` in PyTorch's `.pt` format, for tensors and `state_dict`s; `safetensors` | whole pickled models, `jit`, `onnx` |
 | Devices | CPU, with several threads | GPU |
 
@@ -118,7 +118,8 @@ Something that is missing raises an error; it is not left out silently. These th
 - While gradients are recorded, `x += y` works, but changing a part of a tensor through a view, as in `x[0] += y`,
   is an error. `x[0] = x[0] + y` works.
 - `print` shows tensors in another form.
-- The vectors of `svd` and `eigh` can have the opposite sign, which is just as correct.
+- The vectors of `svd`, `eigh` and `eig` can have the opposite sign, or another phase if they are complex, and `eig` can return the eigenvalues in another order. This is just as correct.
+- `conj()` and `mH` of complex numbers make a copy. In PyTorch they are views, so a later change reaches both.
 - Among equal values, `topk` and `argsort` can choose other positions.
 - `SGD`, `Adam` and `AdamW` take the learning rate also as a tensor, but their other options only as numbers.
 - `as_strided` makes a copy if its elements overlap.

@@ -4,7 +4,7 @@ use crate::backend::reserve;
 use crate::half::{Bf16, F16};
 use crate::special::ln_gamma;
 use crate::{DType, Element, Tensor, TensorError, layout};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -291,6 +291,12 @@ fn normal_pair(u: f32, v: f32, round: fn(f32) -> f32) -> (f32, f32) {
     (part(angle.cos()), part(angle.sin()))
 }
 
+/// The shape of the parts of complex numbers with this shape.
+fn with_parts(mut shape: Vec<usize>) -> Vec<usize> {
+    shape.push(2);
+    shape
+}
+
 fn float_error(name: &str) -> TensorError {
     TensorError(format!("{name} needs a float dtype"))
 }
@@ -483,7 +489,11 @@ impl Tensor {
     }
 
     /// Uniform random numbers in [0, 1) of a float `dtype`.
+    /// The parts of complex numbers are such numbers.
     pub fn rand(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
+        if dtype.is_complex() {
+            return Self::rand(with_parts(shape), dtype.real())?.view_as_complex();
+        }
         let len = layout(&shape)?.0;
         with_generator(|generator| match (dtype, single_uniform(dtype)) {
             (DType::Float64, _) => {
@@ -503,6 +513,10 @@ impl Tensor {
         high: f64,
         dtype: DType,
     ) -> Result<Self, TensorError> {
+        if dtype.is_complex() {
+            let parts = [&shape[..], &[2]].concat();
+            return Self::uniform(parts, low, high, dtype.real())?.view_as_complex();
+        }
         let len = layout(&shape)?.0;
         // PyTorch's kernel also rounds the multiplication and addition only once.
         with_generator(|generator| match (dtype, single_uniform(dtype)) {
@@ -723,7 +737,12 @@ impl Tensor {
     }
 
     /// Normal random numbers with mean 0 and standard deviation 1, of a float `dtype`.
+    /// The parts of complex numbers have the variance 1/2.
     pub fn randn(shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
+        if dtype.is_complex() {
+            let parts = Self::randn(with_parts(shape), dtype.real())?;
+            return parts.mul_scalar(FRAC_1_SQRT_2)?.view_as_complex();
+        }
         let len = layout(&shape)?.0;
         let pair: fn(f32, f32) -> (f32, f32) = match dtype {
             DType::Float16 => |u, v| normal_pair(u, v, |x| F16::from_f32(x).to_f32()),

@@ -76,6 +76,7 @@ class Optimizer:
     native = None
     # Whether the tensors that it remembers have the shape of the parameter.
     same_shapes = True
+    complex = True
 
     register_step_pre_hook, register_step_post_hook = hook_adder("before"), hook_adder("after")
     register_state_dict_pre_hook, register_state_dict_post_hook = hook_adder("save"), hook_adder("saved")
@@ -222,9 +223,26 @@ class Optimizer:
                 for group in self.param_groups:
                     options = self.options(group)
                     for param in group["params"]:
-                        if param.grad is not None:
+                        if param.grad is None:
+                            continue
+                        if param.is_complex():
+                            self.update_parts(param, self.state[param], options)
+                        else:
                             self.update(param, param.grad, self.state[param], options)
         return loss
+
+    def update_parts(self, param, state, group):
+        """`update` for a complex parameter, whose real and imaginary parts are parameters of their own. The state stays complex."""
+        if not self.complex:
+            raise RuntimeError(f"{type(self).__name__} does not support complex parameters")
+        parts = rt.view_as_real(param)
+        for key, value in state.items():
+            if isinstance(value, Tensor) and value.is_complex():
+                state[key] = rt.view_as_real(value)
+        self.update(parts, rt.view_as_real(param.grad), state, group)
+        for key, value in state.items():
+            if isinstance(value, Tensor) and value.shape == parts.shape:
+                state[key] = rt.view_as_complex(value)
 
     def update(self, param, grad, state, group):
         raise NotImplementedError("a subclass of Optimizer needs its own step()")
@@ -406,9 +424,11 @@ class Adagrad(Optimizer):
         differentiable=False, fused=None,
     ):
         super().__init__(params, chosen(locals()))
+        value = initial_accumulator_value
         for group in self.param_groups:
             for param in group["params"]:
-                self.state[param] = {"step": scalar(0.0), "sum": rt.full_like(param.detach(), initial_accumulator_value)}
+                start = complex(value, value) if param.is_complex() else value
+                self.state[param] = {"step": scalar(0.0), "sum": rt.full_like(param.detach(), start)}
 
     def update(self, param, grad, state, group):
         step = count(state, param, "sum")
@@ -547,6 +567,7 @@ class Adafactor(Optimizer):
     """For a matrix, it only remembers one number for each row and each column."""
 
     same_shapes = False
+    complex = False
 
     def __init__(self, params, lr=1e-2, beta2_decay=-0.8, eps=(None, 1e-3), d=1.0, weight_decay=0.0, *, foreach=None, maximize=False):
         check_at_least((("Learning rate", lr, 0), ("epsilon1", eps[0] or 0, 0), ("epsilon2", eps[1], 0), ("Clipping threshold d", d, 1), ("weight_decay", weight_decay, 0)))
@@ -579,6 +600,8 @@ class Adafactor(Optimizer):
 
 class Muon(Optimizer):
     """Moves a matrix in nearly orthogonal directions. PyTorch computes them with 16 bits, here they are more exact."""
+
+    complex = False
 
     def __init__(
         self, params, lr=1e-3, weight_decay=0.1, momentum=0.95, nesterov=True, ns_coefficients=(3.4445, -4.7750, 2.0315), eps=1e-7, ns_steps=5,
@@ -715,10 +738,12 @@ class LBFGS(Optimizer):
         return self.param_groups[0]["params"]
 
     def all_gradients(self):
-        return rt.cat([rt.zeros(param.numel(), dtype=param.dtype) if param.grad is None else param.grad.detach().reshape(-1) for param in self._params])
+        grads = (rt.zeros_like(param) if param.grad is None else param.grad.detach() for param in self._params)
+        return rt.cat([(rt.view_as_real(grad) if grad.is_complex() else grad).reshape(-1) for grad in grads])
 
     def move(self, size, direction):
-        for param, part in zip(self._params, direction.split([param.numel() for param in self._params])):
+        params = [rt.view_as_real(param) if param.is_complex() else param for param in self._params]
+        for param, part in zip(params, direction.split([param.numel() for param in params])):
             param.add_(part.reshape(tuple(param.shape)), alpha=size)
 
     @no_grad()

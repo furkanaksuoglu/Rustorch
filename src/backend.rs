@@ -1,6 +1,7 @@
 //! Backend-owned storage and kernel dispatch.
 
 use crate::TensorError;
+use crate::complex::{self, Complex, Complex32, Complex64, Complex128};
 use crate::half::{Bf16, F16};
 use crate::products;
 use crate::threads::{
@@ -47,10 +48,13 @@ pub enum DType {
     BFloat16,
     Float32,
     Float64,
+    Complex32,
+    Complex64,
+    Complex128,
 }
 
 impl DType {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::Bool,
         Self::UInt8,
         Self::Int8,
@@ -64,6 +68,9 @@ impl DType {
         Self::BFloat16,
         Self::Float32,
         Self::Float64,
+        Self::Complex32,
+        Self::Complex64,
+        Self::Complex128,
     ];
 
     pub fn name(self) -> &'static str {
@@ -81,6 +88,9 @@ impl DType {
             Self::BFloat16 => "bfloat16",
             Self::Float32 => "float32",
             Self::Float64 => "float64",
+            Self::Complex32 => "complex32",
+            Self::Complex64 => "complex64",
+            Self::Complex128 => "complex128",
         }
     }
 
@@ -100,6 +110,9 @@ impl DType {
             Self::BFloat16 => "BFloat16",
             Self::Float32 => "Float",
             Self::Float64 => "Double",
+            Self::Complex32 => "ComplexHalf",
+            Self::Complex64 => "ComplexFloat",
+            Self::Complex128 => "ComplexDouble",
         }
     }
 
@@ -108,13 +121,39 @@ impl DType {
         matches!(self, Float16 | BFloat16 | Float32 | Float64)
     }
 
+    pub fn is_complex(self) -> bool {
+        use DType::*;
+        matches!(self, Complex32 | Complex64 | Complex128)
+    }
+
+    /// The dtype of the real and the imaginary part, or the dtype itself if it is not complex.
+    pub fn real(self) -> Self {
+        match self {
+            Self::Complex32 => Self::Float16,
+            Self::Complex64 => Self::Float32,
+            Self::Complex128 => Self::Float64,
+            _ => self,
+        }
+    }
+
+    /// The complex dtype for calculations with this one and complex numbers. None if any does.
+    pub fn complex(self) -> Option<Self> {
+        match self {
+            Self::Float16 | Self::Complex32 => Some(Self::Complex32),
+            Self::BFloat16 | Self::Float32 | Self::Complex64 => Some(Self::Complex64),
+            Self::Float64 | Self::Complex128 => Some(Self::Complex128),
+            _ => None,
+        }
+    }
+
     /// The number of bytes of an element.
     pub fn size(self) -> usize {
         match self {
             Self::Bool | Self::UInt8 | Self::Int8 => 1,
             Self::Int16 | Self::UInt16 | Self::Float16 | Self::BFloat16 => 2,
-            Self::Int32 | Self::UInt32 | Self::Float32 => 4,
-            Self::Int64 | Self::UInt64 | Self::Float64 => 8,
+            Self::Int32 | Self::UInt32 | Self::Float32 | Self::Complex32 => 4,
+            Self::Int64 | Self::UInt64 | Self::Float64 | Self::Complex64 => 8,
+            Self::Complex128 => 16,
         }
     }
 
@@ -123,15 +162,16 @@ impl DType {
     pub(crate) fn wide(self) -> Self {
         use DType::*;
         match self {
-            Bool | Int64 | Float32 | Float64 => self,
+            Bool | Int64 | Float32 | Float64 | Complex64 | Complex128 => self,
             Float16 | BFloat16 => Float32,
+            Complex32 => Complex64,
             _ => Int64,
         }
     }
 
-    /// Whether this is a float of 16 bits.
+    /// Whether this is a float of 16 bits, or a complex number made of them.
     pub(crate) fn is_half(self) -> bool {
-        matches!(self, Self::Float16 | Self::BFloat16)
+        matches!(self, Self::Float16 | Self::BFloat16 | Self::Complex32)
     }
 
     /// PyTorch only stores, converts, sorts and compares these for equality.
@@ -198,12 +238,15 @@ pub enum CpuData {
     BFloat16(Vec<Bf16>),
     Float32(Vec<f32>),
     Float64(Vec<f64>),
+    Complex32(Vec<Complex32>),
+    Complex64(Vec<Complex64>),
+    Complex128(Vec<Complex128>),
 }
 
 /// Call the macro `$then` with the names of all dtypes after its own arguments.
 macro_rules! with_dtypes {
     ($then:ident!($($arguments:tt)*)) => {
-        $then!(@ $($arguments)*; Bool UInt8 Int8 Int16 Int32 Int64 UInt16 UInt32 UInt64 Float16 BFloat16 Float32 Float64)
+        $then!(@ $($arguments)*; Bool UInt8 Int8 Int16 Int32 Int64 UInt16 UInt32 UInt64 Float16 BFloat16 Float32 Float64 Complex32 Complex64 Complex128)
     };
 }
 
@@ -224,7 +267,9 @@ macro_rules! for_dtype {
     ($dtype:expr, $type:ident => $body:expr) => {
         for_dtype!(@ $dtype, $type => $body;
             Bool bool, UInt8 u8, Int8 i8, Int16 i16, Int32 i32, Int64 i64, UInt16 u16, UInt32 u32,
-            UInt64 u64, Float16 $crate::half::F16, BFloat16 $crate::half::Bf16, Float32 f32, Float64 f64)
+            UInt64 u64, Float16 $crate::half::F16, BFloat16 $crate::half::Bf16, Float32 f32, Float64 f64,
+            Complex32 $crate::complex::Complex32, Complex64 $crate::complex::Complex64,
+            Complex128 $crate::complex::Complex128)
     };
     (@ $dtype:expr, $type:ident => $body:expr; $($variant:ident $element:ty),*) => {
         match $dtype {
@@ -282,6 +327,26 @@ macro_rules! bytes_of_bits {
 
 bytes_of_bits!(F16, Bf16);
 
+macro_rules! bytes_of_parts {
+    ($($type:ty, $size:literal);*) => {$(
+        impl Bytes<$size> for $type {
+            fn to_bytes(self) -> [u8; $size] {
+                let mut bytes = [0; $size];
+                let (re, im) = bytes.split_at_mut($size / 2);
+                re.copy_from_slice(&self.re.to_bytes());
+                im.copy_from_slice(&self.im.to_bytes());
+                bytes
+            }
+            fn from_bytes(bytes: [u8; $size]) -> Self {
+                let part = |start: usize| Bytes::from_bytes(std::array::from_fn(|i| bytes[start + i]));
+                Self::new(part(0), part($size / 2))
+            }
+        }
+    )*};
+}
+
+bytes_of_parts!(Complex32, 4; Complex64, 8; Complex128, 16);
+
 impl Bytes<1> for bool {
     fn to_bytes(self) -> [u8; 1] {
         [self.into()]
@@ -301,6 +366,10 @@ pub(super) trait Cast: Copy {
     fn to_u64(self) -> u64;
     fn to_f32(self) -> f32;
     fn to_f64(self) -> f64;
+    /// Real numbers have none.
+    fn imaginary(self) -> f64 {
+        0.0
+    }
 }
 
 impl Cast for bool {
@@ -347,7 +416,8 @@ macro_rules! element {
 element!(
     bool => Bool, u8 => UInt8, i8 => Int8, i16 => Int16, i32 => Int32, i64 => Int64,
     u16 => UInt16, u32 => UInt32, u64 => UInt64,
-    F16 => Float16, Bf16 => BFloat16, f32 => Float32, f64 => Float64
+    F16 => Float16, Bf16 => BFloat16, f32 => Float32, f64 => Float64,
+    Complex32 => Complex32, Complex64 => Complex64, Complex128 => Complex128
 );
 
 macro_rules! numeric_cast {
@@ -414,6 +484,40 @@ macro_rules! half_cast {
 }
 
 half_cast!(F16, Bf16);
+
+/// Only `imaginary` reads the second part: `Storage::cast` refuses to lose it.
+macro_rules! complex_cast {
+    ($($type:ty),*) => {$(
+        impl Cast for $type {
+            fn to_bool(self) -> bool {
+                self.re.to_bool() | self.im.to_bool()
+            }
+            fn to_i64(self) -> i64 {
+                Cast::to_i64(self.re)
+            }
+            fn to_i32(self) -> i32 {
+                Cast::to_i32(self.re)
+            }
+            fn to_u32(self) -> u32 {
+                Cast::to_u32(self.re)
+            }
+            fn to_u64(self) -> u64 {
+                Cast::to_u64(self.re)
+            }
+            fn to_f32(self) -> f32 {
+                Cast::to_f32(self.re)
+            }
+            fn to_f64(self) -> f64 {
+                Cast::to_f64(self.re)
+            }
+            fn imaginary(self) -> f64 {
+                Cast::to_f64(self.im)
+            }
+        }
+    )*};
+}
+
+complex_cast!(Complex32, Complex64, Complex128);
 
 /// How many elements are worth another thread: for operations as cheap as an addition, and for
 /// those like `exp` that take several times longer.
@@ -502,6 +606,18 @@ fn cast_values<S: Element + Cast>(input: &[S], dtype: DType) -> Result<CpuData, 
         DType::Int64 => CpuData::Int64(convert(input, CHEAP, S::to_i64)?),
         DType::Float32 => CpuData::Float32(convert(input, CHEAP, S::to_f32)?),
         DType::Float64 => CpuData::Float64(convert(input, CHEAP, S::to_f64)?),
+        DType::Complex32 => CpuData::Complex32(convert(input, CHEAP, |x| {
+            Complex::new(
+                F16::from_f32(x.to_f32()),
+                F16::from_f32(x.imaginary() as f32),
+            )
+        })?),
+        DType::Complex64 => CpuData::Complex64(convert(input, CHEAP, |x| {
+            Complex::new(x.to_f32(), x.imaginary() as f32)
+        })?),
+        DType::Complex128 => CpuData::Complex128(convert(input, CHEAP, |x| {
+            Complex::new(x.to_f64(), x.imaginary())
+        })?),
     })
 }
 
@@ -538,6 +654,9 @@ pub(super) enum Storage {
 /// Readers take a snapshot and release the lock at once, so no operation ever holds two
 /// locks and none can deadlock. A writer changes the data in place, or first copies it if a
 /// snapshot is still in use, so a snapshot never changes under its reader.
+///
+/// The same memory can be read as complex numbers or as their parts. It has the type that was
+/// used last, and changing that copies nothing, except if a snapshot is still in use.
 #[derive(Clone)]
 pub(super) struct SharedStorage {
     data: Arc<RwLock<Arc<Storage>>>,
@@ -559,6 +678,37 @@ impl SharedStorage {
     pub fn replace(&self, storage: Storage) {
         debug_assert!(storage.dtype() == self.dtype && storage.len() == self.len);
         *self.data.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(storage);
+    }
+
+    /// The same memory as complex numbers, or as their parts. None if it cannot be read like that.
+    pub fn read_as(&self, dtype: DType) -> Option<Self> {
+        let len = match dtype {
+            _ if dtype == self.dtype => self.len,
+            _ if dtype == self.dtype.real() => self.len * 2,
+            // The last one of an odd count of parts belongs to no complex number.
+            _ if dtype.real() == self.dtype => self.len / 2,
+            _ => return None,
+        };
+        Some(Self {
+            data: Arc::clone(&self.data),
+            dtype,
+            len,
+        })
+    }
+
+    /// Whether these are all numbers of the memory, and not only those that it has as this type.
+    pub fn is_whole(&self, count: usize) -> bool {
+        let parts = |dtype: DType, len: usize| if dtype.is_complex() { 2 * len } else { len };
+        let data = self.data.read().unwrap_or_else(PoisonError::into_inner);
+        count == self.len && parts(self.dtype, count) == parts(data.dtype(), data.len())
+    }
+
+    /// Gives the memory the type of this tensor.
+    fn retype(&self, data: &mut Arc<Storage>) {
+        if data.dtype() != self.dtype {
+            let storage = std::mem::replace(data, Arc::new(Storage::Cpu(CpuData::Bool(vec![]))));
+            *data = Arc::new(Arc::unwrap_or_clone(storage).retyped());
+        }
     }
 
     /// Whether a write can change the data in place, because no snapshot uses it.
@@ -591,13 +741,20 @@ impl SharedStorage {
 
     pub fn read(&self) -> Arc<Storage> {
         // A panicking writer cannot leave the snapshot pointer invalid, so poison is ignored.
-        Arc::clone(&self.data.read().unwrap_or_else(PoisonError::into_inner))
+        let data = Arc::clone(&self.data.read().unwrap_or_else(PoisonError::into_inner));
+        if data.dtype() == self.dtype {
+            return data;
+        }
+        drop(data);
+        let mut data = self.data.write().unwrap_or_else(PoisonError::into_inner);
+        self.retype(&mut data);
+        Arc::clone(&data)
     }
 
     pub fn write<R>(&self, change: impl FnOnce(&mut Storage) -> R) -> R {
-        change(Arc::make_mut(
-            &mut self.data.write().unwrap_or_else(PoisonError::into_inner),
-        ))
+        let mut data = self.data.write().unwrap_or_else(PoisonError::into_inner);
+        self.retype(&mut data);
+        change(Arc::make_mut(&mut data))
     }
 }
 
@@ -689,8 +846,13 @@ pub enum Comparison {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum UnaryOp {
     Neg,
+    /// Real for complex numbers.
     Abs,
     Square,
+    /// Only for complex numbers, like `Sgn`.
+    Conj,
+    /// The direction of a complex number: with size 1, or 0.
+    Sgn,
     BitNot,
     Exp,
     Log,
@@ -729,6 +891,10 @@ pub(super) trait Arith: Element + PartialOrd {
     fn div(self, other: Self) -> Self;
     fn maximum(self, other: Self) -> Self;
     fn minimum(self, other: Self) -> Self;
+    /// The number itself, and the same NaN for every NaN.
+    fn with_one_nan(self) -> Self {
+        self.maximum(self)
+    }
     fn neg(self) -> Self;
     fn abs(self) -> Self;
     fn bitand(self, other: Self) -> Self;
@@ -1157,6 +1323,174 @@ float_arith!(
     |x| 0.5 * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2)), |_, _| None, |_, _, _| 0
 );
 
+/// `Tensor` rejects everything that needs an order, and `Storage::unary` computes the functions
+/// of one number.
+macro_rules! complex_arith {
+    ($($type:ty, $float:ty, $pow:expr);*) => {$(
+        impl Arith for $type {
+            const ZERO: Self = Complex::new(0.0, 0.0);
+            const ONE: Self = Complex::new(1.0, 0.0);
+            fn div_len(self, len: usize) -> Self {
+                Self::new(self.re / len as $float, self.im / len as $float)
+            }
+            #[inline(always)]
+            fn add(self, other: Self) -> Self {
+                self.plus(other)
+            }
+            #[inline(always)]
+            fn sub(self, other: Self) -> Self {
+                self.minus(other)
+            }
+            #[inline(always)]
+            fn mul(self, other: Self) -> Self {
+                self.times(other)
+            }
+            fn div(self, other: Self) -> Self {
+                self.over(other)
+            }
+            fn maximum(self, _: Self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            fn minimum(self, _: Self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            fn with_one_nan(self) -> Self {
+                self
+            }
+            fn neg(self) -> Self {
+                Self::new(-self.re, -self.im)
+            }
+            fn abs(self) -> Self {
+                unreachable!("the size of a complex number is real")
+            }
+            fn bitand(self, _: Self) -> Self {
+                unreachable!("complex numbers have no bitwise operations")
+            }
+            fn bitor(self, _: Self) -> Self {
+                unreachable!("complex numbers have no bitwise operations")
+            }
+            fn bitxor(self, _: Self) -> Self {
+                unreachable!("complex numbers have no bitwise operations")
+            }
+            fn bitnot(self) -> Self {
+                unreachable!("complex numbers have no bitwise operations")
+            }
+            fn pow(self, exponent: Self) -> Self {
+                $pow(self, exponent)
+            }
+            fn floor_divide(self, _: Self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            fn remainder(self, _: Self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            fn fmod(self, _: Self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            /// Only for `rounded`: a number of the kernel in this type.
+            fn precisely(self, function: impl Fn(f64) -> f64) -> Self {
+                Self::new(function(self.re.into()) as $float, 0.0)
+            }
+            fn exp(self) -> Self {
+                unreachable!("Storage::unary computes this")
+            }
+            fn ln(self) -> Self {
+                unreachable!("Storage::unary computes this")
+            }
+            fn sqrt(self) -> Self {
+                unreachable!("Storage::unary computes this")
+            }
+            fn tanh(self) -> Self {
+                unreachable!("Storage::unary computes this")
+            }
+            fn erf(self) -> Self {
+                unreachable!("erf rejects complex numbers")
+            }
+            fn floor(self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            fn ceil(self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            fn round(self) -> Self {
+                unreachable!("complex numbers have no order")
+            }
+            fn sin(self) -> Self {
+                unreachable!("Storage::unary computes this")
+            }
+            fn cos(self) -> Self {
+                unreachable!("Storage::unary computes this")
+            }
+            /// With four products of real matrices, which is much faster than products of
+            /// complex numbers, and the same as PyTorch's libraries do.
+            fn library_product(
+                output: &mut [Self],
+                left: &[Self],
+                right: &[Self],
+                sizes: (usize, usize, usize),
+                flipped: [bool; 2],
+            ) -> Result<bool, TensorError> {
+                if !reads_flipped(Self::DTYPE, sizes) {
+                    return Ok(false);
+                }
+                let parts = |values: &[Self]| -> Result<[Vec<$float>; 2], TensorError> {
+                    let (mut re, mut im) = (reserve(values.len())?, reserve(values.len())?);
+                    re.extend(values.iter().map(|z| z.re));
+                    im.extend(values.iter().map(|z| z.im));
+                    Ok([re, im])
+                };
+                let ([a, b], [c, d]) = (parts(left)?, parts(right)?);
+                let mut sum = reserve_zeroed::<$float>(output.len())?;
+                let mut multiply = |x: &[$float], y: &[$float], add: fn(&mut Self, $float)| {
+                    sum.fill(0.0);
+                    <$float>::library_product(&mut sum, x, y, sizes, flipped)?;
+                    output.iter_mut().zip(&sum).for_each(|(z, &part)| add(z, part));
+                    Ok::<_, TensorError>(())
+                };
+                multiply(&a, &c, |z, part| z.re += part)?;
+                multiply(&b, &d, |z, part| z.re -= part)?;
+                multiply(&a, &d, |z, part| z.im += part)?;
+                multiply(&b, &c, |z, part| z.im += part)?;
+                Ok(true)
+            }
+        }
+    )*};
+}
+
+complex_arith!(
+    Complex64, f32, |x: Complex64, y: Complex64| {
+        complex::pow(x.wide(), y.wide()).narrow()
+    };
+    Complex128, f64, complex::pow
+);
+
+/// Real numbers in pairs as complex ones, in the same memory if its size is even. The last one of
+/// an odd count gets a partner that no tensor uses, so that it is not lost.
+fn joined<T: Copy>(mut values: Vec<T>) -> Vec<Complex<T>> {
+    if !values.capacity().is_multiple_of(2) || !values.len().is_multiple_of(2) {
+        let (pairs, last) = values.as_chunks::<2>();
+        let pairs = pairs.iter().map(|&[re, im]| Complex::new(re, im));
+        return pairs
+            .chain(last.iter().map(|&x| Complex::new(x, x)))
+            .collect();
+    }
+    let (pointer, len, capacity) = (values.as_mut_ptr(), values.len(), values.capacity());
+    std::mem::forget(values);
+    // SAFETY: `Complex<T>` is `repr(C)` with two fields of type T, so it has the alignment of T and
+    // twice its size: this describes exactly the same allocation, whose first `len` numbers are
+    // initialized. The old vector no longer owns it.
+    unsafe { Vec::from_raw_parts(pointer.cast(), len / 2, capacity / 2) }
+}
+
+/// The parts of complex numbers one after the other, in the same memory.
+fn parted<T: Copy>(mut values: Vec<Complex<T>>) -> Vec<T> {
+    let (pointer, len, capacity) = (values.as_mut_ptr(), values.len(), values.capacity());
+    std::mem::forget(values);
+    // SAFETY: as in `joined`, this describes the same allocation, and every part is initialized.
+    // The numbers cannot overflow, because the allocation has fewer than `isize::MAX` bytes.
+    unsafe { Vec::from_raw_parts(pointer.cast(), len * 2, capacity * 2) }
+}
+
 /// Functions of `Storage::activation`.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Activation {
@@ -1366,7 +1700,7 @@ fn shared_sum_by<T: Arith>(left: &[T], right: &[T], term: impl Fn(T, T) -> T + C
         }
     }
     // One form of NaN, see `one_nan`.
-    sums[0].maximum(sums[0])
+    sums[0].with_one_nan()
 }
 
 /// The sum of `term(left[i], right[i])` for two slices of one length.
@@ -1617,7 +1951,7 @@ fn reduce_short<T: Arith>(
 /// Give every NaN the same form. The sign of the sum of two NaNs depends on their order in the
 /// compiled code, and so on the number of threads.
 fn one_nan<T: Arith>(values: &mut [T]) {
-    values.iter_mut().for_each(|x| *x = x.maximum(*x));
+    values.iter_mut().for_each(|x| *x = x.with_one_nan());
 }
 
 /// `reduce_rows` by several threads, with the same result.
@@ -2265,7 +2599,8 @@ mod accelerate {
 /// Whether `library_product` works for matrices of these sizes, so that `Storage::matmul` can read
 /// those that are stored column by column.
 pub(crate) fn reads_flipped(dtype: DType, (m, k, n): (usize, usize, usize)) -> bool {
-    matches!(dtype, DType::Float32 | DType::Float64)
+    use DType::*;
+    matches!(dtype, Float32 | Float64 | Complex64 | Complex128)
         && if cfg!(target_os = "macos") {
             // The limit of Accelerate.
             [m, k, n].iter().all(|&size| size <= i32::MAX as usize)
@@ -2609,6 +2944,8 @@ macro_rules! calculate {
             Storage::Cpu(CpuData::Int64($values)) => Storage::Cpu(CpuData::Int64($body)),
             Storage::Cpu(CpuData::Float32($values)) => Storage::Cpu(CpuData::Float32($body)),
             Storage::Cpu(CpuData::Float64($values)) => Storage::Cpu(CpuData::Float64($body)),
+            Storage::Cpu(CpuData::Complex64($values)) => Storage::Cpu(CpuData::Complex64($body)),
+            Storage::Cpu(CpuData::Complex128($values)) => Storage::Cpu(CpuData::Complex128($body)),
             _ => return Err(not_wide()),
         };
         match wide {
@@ -2651,8 +2988,8 @@ pub(super) fn reserve_zeroed<T: Element>(len: usize) -> Result<Vec<T>, TensorErr
         return Err(TensorError("Cannot allocate zeroed tensor storage".into()));
     }
     // SAFETY: the exact allocation layout matches len T elements. Element is
-    // implemented only for bool, integers and floats, whose all-zero bits are the
-    // valid values false, 0 and +0.0. Vec takes exclusive ownership using the
+    // implemented only for bool, integers, floats and pairs of floats, whose all-zero bits
+    // are the valid values false, 0 and +0.0. Vec takes exclusive ownership using the
     // global allocator. No uninitialized element is exposed and no pointer is reused.
     Ok(unsafe { Vec::from_raw_parts(pointer, len, len) })
 }
@@ -2678,6 +3015,9 @@ fn unary_values<T: Arith>(input: &[T], operation: UnaryOp) -> Result<Vec<T>, Ten
         UnaryOp::Neg => convert(input, CHEAP, T::neg),
         UnaryOp::Abs => convert(input, CHEAP, T::abs),
         UnaryOp::Square => convert(input, CHEAP, |value| value.mul(value)),
+        UnaryOp::Conj | UnaryOp::Sgn => Err(TensorError(
+            "internal error: only for complex numbers".into(),
+        )),
         UnaryOp::BitNot => convert(input, CHEAP, T::bitnot),
         UnaryOp::Exp => convert(input, COSTLY, T::exp),
         UnaryOp::Log => convert(input, COSTLY, T::ln),
@@ -3026,6 +3366,12 @@ macro_rules! same_dtype {
             (Storage::Cpu(CpuData::Float64($l)), Storage::Cpu(CpuData::Float64($r))) => {
                 Ok(Storage::Cpu(CpuData::Float64($body)))
             }
+            (Storage::Cpu(CpuData::Complex64($l)), Storage::Cpu(CpuData::Complex64($r))) => {
+                Ok(Storage::Cpu(CpuData::Complex64($body)))
+            }
+            (Storage::Cpu(CpuData::Complex128($l)), Storage::Cpu(CpuData::Complex128($r))) => {
+                Ok(Storage::Cpu(CpuData::Complex128($body)))
+            }
             _ => Err(TensorError("Binary operands must share a dtype".into())),
         }
     };
@@ -3161,8 +3507,87 @@ impl Storage {
         }
     }
 
-    /// Convert every element to `dtype`, always returning new storage.
+    /// Complex numbers as their parts, or the reverse, in the same memory.
+    fn retyped(self) -> Self {
+        let Self::Cpu(data) = self;
+        Self::Cpu(match data {
+            CpuData::Float16(values) => CpuData::Complex32(joined(values)),
+            CpuData::Float32(values) => CpuData::Complex64(joined(values)),
+            CpuData::Float64(values) => CpuData::Complex128(joined(values)),
+            CpuData::Complex32(values) => CpuData::Float16(parted(values)),
+            CpuData::Complex64(values) => CpuData::Float32(parted(values)),
+            CpuData::Complex128(values) => CpuData::Float64(parted(values)),
+            other => other,
+        })
+    }
+
+    /// The sizes of complex numbers.
+    fn sizes(&self) -> Result<Self, TensorError> {
+        Ok(Self::Cpu(match self {
+            Self::Cpu(CpuData::Complex64(z)) => CpuData::Float32(convert(z, COSTLY, |z| {
+                // In float64, which is faster than avoiding an overflow.
+                let (re, im) = (f64::from(z.re), f64::from(z.im));
+                let size = (re * re + im * im).sqrt();
+                if z.re.is_infinite() || z.im.is_infinite() {
+                    f32::INFINITY
+                } else {
+                    size as f32
+                }
+            })?),
+            Self::Cpu(CpuData::Complex128(z)) => {
+                CpuData::Float64(convert(z, COSTLY, Complex128::size)?)
+            }
+            _ => {
+                return self
+                    .cast(self.dtype().wide())?
+                    .sizes()?
+                    .cast(self.dtype().real());
+            }
+        }))
+    }
+
+    /// The angles of complex numbers.
+    pub fn angles(&self) -> Result<Self, TensorError> {
+        Ok(Self::Cpu(match self {
+            Self::Cpu(CpuData::Complex64(z)) => {
+                CpuData::Float32(convert(z, COSTLY, Complex64::angle)?)
+            }
+            Self::Cpu(CpuData::Complex128(z)) => {
+                CpuData::Float64(convert(z, COSTLY, Complex128::angle)?)
+            }
+            Self::Cpu(CpuData::Complex32(_)) => {
+                return self.cast(DType::Complex64)?.angles()?.cast(DType::Float16);
+            }
+            _ => return Err(TensorError("only complex numbers have an angle".into())),
+        }))
+    }
+
+    /// `function` of complex numbers, computed with parts of 64 bits.
+    pub fn map_complex(
+        &self,
+        function: impl Fn(Complex128) -> Complex128 + Copy + Sync,
+    ) -> Result<Self, TensorError> {
+        Ok(Self::Cpu(match self {
+            Self::Cpu(CpuData::Complex64(z)) => {
+                CpuData::Complex64(convert(z, COSTLY, |z| function(z.wide()).narrow())?)
+            }
+            Self::Cpu(CpuData::Complex128(z)) => CpuData::Complex128(convert(z, COSTLY, function)?),
+            _ => {
+                let wide = self.cast(DType::Complex64)?;
+                return wide.map_complex(function)?.cast(self.dtype());
+            }
+        }))
+    }
+
+    /// Convert every element to `dtype`, always returning new storage. Nothing may lose the
+    /// imaginary parts by accident, so that is an error, except for whether numbers are 0.
     pub fn cast(&self, dtype: DType) -> Result<Self, TensorError> {
+        if self.dtype().is_complex() && !dtype.is_complex() && dtype != DType::Bool {
+            return Err(TensorError(format!(
+                "this operation is not implemented for '{}': it would lose the imaginary part",
+                self.dtype().torch_name()
+            )));
+        }
         match self {
             Self::Cpu(data) => Ok(Self::Cpu(
                 each!(data, values => cast_values(values, dtype)?),
@@ -3173,8 +3598,36 @@ impl Storage {
     pub fn unary(&self, operation: UnaryOp) -> Result<Self, TensorError> {
         // Rounding changes no whole number, and is all that PyTorch has for the unsigned ones.
         let rounds = matches!(operation, UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round);
-        if rounds && !self.dtype().is_float() && self.dtype() != DType::Bool {
+        if rounds
+            && !(self.dtype().is_float()
+                || self.dtype().is_complex()
+                || self.dtype() == DType::Bool)
+        {
             return self.slice(0, self.len());
+        }
+        if self.dtype().is_complex() {
+            // The simple ones keep their type, which is faster.
+            return match (operation, self) {
+                (UnaryOp::Abs, _) => self.sizes(),
+                (UnaryOp::Conj, Self::Cpu(CpuData::Complex64(z))) => {
+                    Ok(Self::Cpu(CpuData::Complex64(convert(z, CHEAP, |z| {
+                        z.conj()
+                    })?)))
+                }
+                (UnaryOp::Neg | UnaryOp::Square, _) => {
+                    Ok(calculate!(self, input => unary_values(input, operation)?))
+                }
+                _ => {
+                    let function = complex::unary(operation).ok_or_else(|| {
+                        TensorError(format!(
+                            "\"{}\" not implemented for '{}'",
+                            format!("{operation:?}").to_lowercase(),
+                            self.dtype().torch_name()
+                        ))
+                    })?;
+                    self.map_complex(function)
+                }
+            };
         }
         Ok(calculate!(self, input => unary_values(input, operation)?))
     }
@@ -3350,6 +3803,14 @@ impl Storage {
             CpuData::Int64(input) => {
                 CpuData::Int64(compute(input, sizes, reverse, i64::wrapping_add, |x| x)?)
             }
+            CpuData::Complex64(input) => {
+                let add = |sum: Complex128, x: Complex64| sum.plus(x.wide());
+                let narrow = Complex128::narrow;
+                CpuData::Complex64(compute(input, sizes, reverse, add, narrow)?)
+            }
+            CpuData::Complex128(input) => {
+                CpuData::Complex128(compute(input, sizes, reverse, Complex128::plus, |x| x)?)
+            }
             _ => return Err(TensorError("cumsum needs numbers".into())),
         }))
     }
@@ -3430,6 +3891,8 @@ impl Storage {
             (CpuData::Int64(o), CpuData::Int64(v)) => add(o, (v, start), shape, strides),
             (CpuData::Float32(o), CpuData::Float32(v)) => add(o, (v, start), shape, strides),
             (CpuData::Float64(o), CpuData::Float64(v)) => add(o, (v, start), shape, strides),
+            (CpuData::Complex64(o), CpuData::Complex64(v)) => add(o, (v, start), shape, strides),
+            (CpuData::Complex128(o), CpuData::Complex128(v)) => add(o, (v, start), shape, strides),
             _ => return Err(TensorError("Added values must share a dtype".into())),
         }
         Ok(())
@@ -3730,6 +4193,8 @@ impl Storage {
         match (output, values) {
             (CpuData::Float32(o), CpuData::Float32(v)) => add(o, offsets, v),
             (CpuData::Float64(o), CpuData::Float64(v)) => add(o, offsets, v),
+            (CpuData::Complex64(o), CpuData::Complex64(v)) => add(o, offsets, v),
+            (CpuData::Complex128(o), CpuData::Complex128(v)) => add(o, offsets, v),
             _ => return Err(TensorError("Added values must share a float dtype".into())),
         }
         Ok(())
@@ -3739,11 +4204,12 @@ impl Storage {
     /// `inner` apart. Multiplies the products before and after it, so zeros are no problem.
     /// Like PyTorch's `cumprod`, float32 keeps the running products in float64.
     pub fn products_of_others(&self, len: usize, inner: usize) -> Result<Self, TensorError> {
-        fn products<T: Arith + Cast>(
+        fn products<T: Arith, W: Arith>(
             input: &[T],
             len: usize,
             inner: usize,
-            round: impl Fn(f64) -> T,
+            widen: impl Fn(T) -> W,
+            round: impl Fn(W) -> T,
         ) -> Result<Vec<T>, TensorError> {
             let mut output = reserve(input.len())?;
             output.resize(input.len(), T::ONE);
@@ -3754,15 +4220,15 @@ impl Storage {
             for (output, input) in output.chunks_mut(block).zip(input.chunks(block)) {
                 for start in 0..inner {
                     let positions = || (start..block).step_by(inner);
-                    let mut before = 1.0;
+                    let mut before = W::ONE;
                     for at in positions() {
                         output[at] = round(before);
-                        before *= input[at].to_f64();
+                        before = before.mul(widen(input[at]));
                     }
-                    let mut after = 1.0;
+                    let mut after = W::ONE;
                     for at in positions().rev() {
                         output[at] = output[at].mul(round(after));
-                        after *= input[at].to_f64();
+                        after = after.mul(widen(input[at]));
                     }
                 }
             }
@@ -3774,10 +4240,15 @@ impl Storage {
         let Self::Cpu(input) = self;
         Ok(Self::Cpu(match input {
             CpuData::Float32(input) => {
-                CpuData::Float32(products(input, len, inner, |value| value as f32)?)
+                CpuData::Float32(products(input, len, inner, f64::from, |x| x as f32)?)
             }
-            CpuData::Float64(input) => {
-                CpuData::Float64(products(input, len, inner, |value| value)?)
+            CpuData::Float64(input) => CpuData::Float64(products(input, len, inner, |x| x, |x| x)?),
+            CpuData::Complex64(input) => {
+                let round = |z: Complex128| Complex::new(z.re as f32, z.im as f32);
+                CpuData::Complex64(products(input, len, inner, Complex64::wide, round)?)
+            }
+            CpuData::Complex128(input) => {
+                CpuData::Complex128(products(input, len, inner, |x| x, |x| x)?)
             }
             _ => return Err(TensorError("products_of_others needs a float dtype".into())),
         }))
@@ -4058,7 +4529,7 @@ impl Storage {
                     g.div(s.precisely(|x| x * std::f64::consts::LN_10))
                 }),
                 UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Round => each(g, s, move |_, _| zero),
-                UnaryOp::Neg | UnaryOp::BitNot => Err(TensorError(
+                UnaryOp::Neg | UnaryOp::BitNot | UnaryOp::Conj | UnaryOp::Sgn => Err(TensorError(
                     "internal error: this operation saves no value".into(),
                 )),
             }
@@ -4647,7 +5118,10 @@ impl Storage {
             (CpuData::Float64(input), false) => {
                 compute(input, sizes, |a, b| a < b || (a.is_nan() && !b.is_nan()))
             }
-            _ => Err(TensorError("argmax does not support bool".into())),
+            _ => Err(TensorError(format!(
+                "argmax does not support {}",
+                self.dtype().name()
+            ))),
         }
     }
 
@@ -4876,6 +5350,12 @@ impl Storage {
                     compare_values(l, r, comparison, layout.as_ref())
                 }
                 (CpuData::Float64(l), CpuData::Float64(r)) => {
+                    compare_values(l, r, comparison, layout.as_ref())
+                }
+                (CpuData::Complex64(l), CpuData::Complex64(r)) => {
+                    compare_values(l, r, comparison, layout.as_ref())
+                }
+                (CpuData::Complex128(l), CpuData::Complex128(r)) => {
                     compare_values(l, r, comparison, layout.as_ref())
                 }
                 _ => Err(TensorError("Binary operands must share a dtype".into())),

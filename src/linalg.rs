@@ -6,6 +6,8 @@
 //! in float64 and rounded once at the end.
 
 use crate::backend::{Arith, Cast, reserve_zeroed};
+use crate::complex::{Complex, Complex64, Complex128, sqrt};
+use crate::eig::eig;
 use crate::threads::{for_matrices, for_rows, get_num_threads, no_output};
 use crate::{DType, Tensor, TensorError};
 use std::ops::{AddAssign, Div, DivAssign, Mul, Neg, Range, Sub, SubAssign};
@@ -27,7 +29,7 @@ pub enum MatrixOperation {
     Lu,
     /// The pivots of `Lu`, applied to the rows of a matrix; with `back` in the opposite order.
     Swap { back: bool },
-    /// The solution of `A x = b` from both results of `Lu`, for `A` or for its transpose.
+    /// The solution of `A x = b` from both results of `Lu`, for `A` or for its adjoint.
     LuSolve { transpose: bool },
     /// The solution of `T x = b` for a triangular matrix.
     Triangular { upper: bool, unit: bool },
@@ -35,22 +37,26 @@ pub enum MatrixOperation {
     Cholesky,
     /// Reflections below the diagonal of `R`, and their `min(m, n)` factors.
     Qr,
-    /// The product of `Q`, or its transpose, and a matrix, from both results of `Qr`.
+    /// The product of `Q`, or its adjoint, and a matrix, from both results of `Qr`.
     Reflect { transpose: bool },
-    /// Eigenvalues of a symmetric matrix from small to large, vectors as columns, an error code.
+    /// Eigenvalues of a symmetric or Hermitian matrix from small to large, vectors as columns, an error code.
     /// Only the lower triangle is read.
     Eigh { vectors: bool },
-    /// Singular values from large to small, then `U` and `V` transposed, and an error code.
+    /// Eigenvalues of any square matrix, vectors as columns, an error code. Only for complex dtypes,
+    /// but if all numbers are real, the results are exactly real or exactly pairs.
+    Eig { vectors: bool },
+    /// Singular values from large to small, then `U` and the adjoint of `V`, and an error code.
     /// `full` makes both matrices square.
     Svd { vectors: bool, full: bool },
-    /// `L` and `D` of a symmetric matrix in one, the pivots of LAPACK's `sytrf`, and the position
-    /// from 1 of a zero that `LdlSolve` would divide by.
-    Ldl,
+    /// `L` and `D` of a symmetric or a Hermitian matrix in one, the pivots of LAPACK's `sytrf` or
+    /// `hetrf`, and the position from 1 of a zero that `LdlSolve` would divide by.
+    Ldl { hermitian: bool },
     /// The solution of `A x = b` from both results of `Ldl`.
-    LdlSolve,
+    LdlSolve { hermitian: bool },
 }
 
-trait Real:
+/// A float or a complex number.
+pub(crate) trait Number:
     Arith
     + Cast
     + Neg<Output = Self>
@@ -62,35 +68,121 @@ trait Real:
     + SubAssign
     + DivAssign
 {
+    /// The same kind of number with 64 bits, or 64 for each part.
+    type Wide: Number;
     /// A large power of 2. Numbers below `1 / LARGE` can have few exact digits, but not times `LARGE`.
-    const LARGE: Self;
+    const LARGE: f64;
 
     fn rounded(value: f64) -> Self;
+    fn wide(self) -> Self::Wide;
+    fn narrow(value: Self::Wide) -> Self;
+    /// Only the sign of the imaginary part changes, so a float stays as it is.
+    fn conj(self) -> Self;
+    /// For comparisons: the size, or for a complex number the sum of the sizes of its parts.
+    fn size(self) -> f64;
+    /// The square of the size of `self * factor`.
+    fn square(self, factor: f64) -> f64;
+    fn scale(self, factor: f64) -> Self;
+    /// A square root, if there is one of the same type.
+    fn root(self) -> Option<Self>;
+    fn parts(self) -> Complex128;
+    /// Without the imaginary part for a float.
+    fn from_parts(value: Complex128) -> Self;
 }
 
-impl Real for f32 {
-    const LARGE: Self = (1u128 << 100) as f32;
+macro_rules! numbers {
+    ($($float:ident $complex:ident $large:expr;)*) => {$(
+        impl Number for $float {
+            type Wide = f64;
+            const LARGE: f64 = $large;
 
-    fn rounded(value: f64) -> Self {
-        value as f32
-    }
+            fn rounded(value: f64) -> Self {
+                value as $float
+            }
+            fn wide(self) -> f64 {
+                self.into()
+            }
+            fn narrow(value: f64) -> Self {
+                value as $float
+            }
+            #[inline(always)]
+            fn conj(self) -> Self {
+                self
+            }
+            #[inline(always)]
+            fn size(self) -> f64 {
+                f64::from(self).abs()
+            }
+            #[inline(always)]
+            fn square(self, factor: f64) -> f64 {
+                let value = f64::from(self) * factor;
+                value * value
+            }
+            #[inline(always)]
+            fn scale(self, factor: f64) -> Self {
+                self * factor as $float
+            }
+            fn root(self) -> Option<Self> {
+                (self >= 0.0).then(|| self.sqrt())
+            }
+            fn parts(self) -> Complex128 {
+                Complex::new(self.into(), 0.0)
+            }
+            fn from_parts(value: Complex128) -> Self {
+                value.re as $float
+            }
+        }
+
+        impl Number for $complex {
+            type Wide = Complex128;
+            const LARGE: f64 = $large;
+
+            fn rounded(value: f64) -> Self {
+                Complex::new(value as $float, 0.0)
+            }
+            fn wide(self) -> Complex128 {
+                Complex::new(self.re.into(), self.im.into())
+            }
+            fn narrow(value: Complex128) -> Self {
+                Complex::new(value.re as $float, value.im as $float)
+            }
+            #[inline(always)]
+            fn conj(self) -> Self {
+                $complex::conj(self)
+            }
+            #[inline(always)]
+            fn size(self) -> f64 {
+                self.re.size() + self.im.size()
+            }
+            #[inline(always)]
+            fn square(self, factor: f64) -> f64 {
+                self.re.square(factor) + self.im.square(factor)
+            }
+            #[inline(always)]
+            fn scale(self, factor: f64) -> Self {
+                self.scaled(factor as $float)
+            }
+            fn root(self) -> Option<Self> {
+                Some(Number::narrow(sqrt(self.parts())))
+            }
+            fn parts(self) -> Complex128 {
+                self.wide()
+            }
+            fn from_parts(value: Complex128) -> Self {
+                Number::narrow(value)
+            }
+        }
+    )*};
 }
 
-impl Real for f64 {
-    const LARGE: Self = f64::from_bits((1023 + 960) << 52);
-
-    fn rounded(value: f64) -> Self {
-        value
-    }
-}
-
-fn size<T: Real>(value: T) -> T {
-    if value < T::ZERO { -value } else { value }
-}
+numbers!(
+    f32 Complex64 (1u128 << 100) as f64;
+    f64 Complex128 f64::from_bits((1023 + 960) << 52);
+);
 
 /// Add `left @ right` to `output`, for an `m x k` and a `k x n` matrix. A flipped one is stored
 /// column by column.
-fn add_product<T: Real>(
+pub(crate) fn add_product<T: Number>(
     output: &mut [T],
     left: &[T],
     right: &[T],
@@ -121,44 +213,49 @@ fn add_product<T: Real>(
 }
 
 /// Add `factor * row` to `sums`.
-fn add_scaled<T: Real>(sums: &mut [T], factor: T, row: &[T]) {
+pub(crate) fn add_scaled<T: Number>(sums: &mut [T], factor: T, row: &[T]) {
     for (sum, &value) in sums.iter_mut().zip(row) {
         *sum += factor * value;
     }
 }
 
-/// The sum of the products, in eight parts that the CPU can compute at once.
-fn dot<T: Real>(left: &[T], right: &[T]) -> T {
+/// The sum of the products with `change(right)`, in eight parts that the CPU can compute at once.
+pub(crate) fn dot<T: Number>(left: &[T], right: &[T], change: impl Fn(T) -> T) -> T {
     let ((left, left_rest), (right, right_rest)) = (left.as_chunks::<8>(), right.as_chunks::<8>());
     let mut sums = [T::ZERO; 8];
     for (left, right) in left.iter().zip(right) {
         for ((sum, &x), &y) in sums.iter_mut().zip(left).zip(right) {
-            *sum += x * y;
+            *sum += x * change(y);
         }
     }
     let rest = left_rest.iter().zip(right_rest);
-    let rest = rest.fold(T::ZERO, |sum, (&x, &y)| sum + x * y);
+    let rest = rest.fold(T::ZERO, |sum, (&x, &y)| sum + x * change(y));
     sums.into_iter().fold(rest, |sum, part| sum + part)
 }
 
 /// The length of a vector, also if the squares would be too large or too small.
-fn length<T: Real>(values: impl Iterator<Item = T> + Clone) -> T {
-    let squares = values.clone().fold(0.0, |sum, x| {
-        let x = x.to_f64();
-        sum + x * x
-    });
+fn length<T: Number>(values: impl Iterator<Item = T> + Clone) -> T {
+    let squares: f64 = values.clone().map(|x| x.square(1.0)).sum();
     if (1e-280..1e300).contains(&squares) {
         return T::rounded(squares.sqrt());
     }
     let largest = values.clone().fold(0.0, |most: f64, x| {
-        let x = x.to_f64().abs();
+        let x = x.size();
         if x > most || x.is_nan() { x } else { most }
     });
     if largest == 0.0 || !largest.is_finite() {
         return T::rounded(largest);
     }
-    let sum: f64 = values.map(|x| (x.to_f64() / largest).powi(2)).sum();
+    // Only with 64 bits. In two steps, because the inverse of a tiny number is not finite.
+    let scale = 2f64.powi(if largest < 1.0 { 600 } else { -600 });
+    let rest = 1.0 / (largest * scale);
+    let sum: f64 = values.map(|x| x.scale(scale).square(rest)).sum();
     T::rounded(largest * sum.sqrt())
+}
+
+/// The number without its imaginary part.
+fn real<T: Number>(value: T) -> T {
+    T::rounded(value.wide().to_f64())
 }
 
 /// Two rows of a matrix with rows of `width` numbers; `first` is the earlier one.
@@ -180,7 +277,7 @@ fn swap_rows<T>(matrix: &mut [T], width: usize, first: usize, second: usize) {
 }
 
 /// A copy of a part of a matrix, with `change` applied to each number.
-fn part<T: Real>(
+fn part<T: Number>(
     matrix: &[T],
     width: usize,
     rows: Range<usize>,
@@ -202,7 +299,7 @@ fn part<T: Real>(
 }
 
 /// Call `change(row of a part of a matrix, row of values)` for all rows of `values`.
-fn each_row<T: Real>(
+fn each_row<T: Number>(
     matrix: &mut [T],
     width: usize,
     first_row: usize,
@@ -219,7 +316,7 @@ fn each_row<T: Real>(
 }
 
 /// Subtract `left @ right` from the part of a matrix that begins at `first_row`.
-fn subtract_product<T: Real>(
+fn subtract_product<T: Number>(
     matrix: &mut [T],
     width: usize,
     first_row: usize,
@@ -251,7 +348,7 @@ fn subtract_product<T: Real>(
 
 /// Solve `T x = b` for the given rows and columns of a triangular `n x n` matrix. `x` starts as
 /// `b` and has `k` columns.
-fn solve_triangular<T: Real>(
+fn solve_triangular<T: Number>(
     matrix: &[T],
     n: usize,
     range: Range<usize>,
@@ -302,7 +399,7 @@ fn solve_triangular<T: Real>(
 
 /// Decompose the given columns of an `m x n` matrix, from the row of the first column on. Swaps
 /// whole rows.
-fn lu<T: Real>(
+fn lu<T: Number>(
     matrix: &mut [T],
     n: usize,
     columns: Range<usize>,
@@ -319,23 +416,23 @@ fn lu<T: Real>(
     }
     for column in columns {
         let mut pivot = column;
-        let mut largest = size(matrix[column * n + column]);
+        let mut largest = matrix[column * n + column].size();
         for row in column + 1..m {
-            let value = size(matrix[row * n + column]);
+            let value = matrix[row * n + column].size();
             if value > largest {
                 (pivot, largest) = (row, value);
             }
         }
-        if largest == T::ZERO {
+        if largest == 0.0 {
             // A number that is not one is not larger than 0, but must not get lost.
-            let lost = |&row: &usize| matrix[row * n + column].to_f64().is_nan();
+            let lost = |&row: &usize| matrix[row * n + column].size().is_nan();
             if let Some(row) = (column..m).find(lost) {
-                (pivot, largest) = (row, matrix[row * n + column]);
+                (pivot, largest) = (row, f64::NAN);
             }
         }
         pivots[column] = T::rounded((pivot + 1) as f64);
         swap_rows(matrix, n, column, pivot);
-        if largest == T::ZERO {
+        if largest == 0.0 {
             if *info == 0 {
                 *info = column + 1;
             }
@@ -357,7 +454,7 @@ fn lu<T: Real>(
 }
 
 /// Use the finished columns `done` of `lu` for the columns `rest`.
-fn eliminate<T: Real>(
+fn eliminate<T: Number>(
     matrix: &mut [T],
     n: usize,
     done: Range<usize>,
@@ -381,9 +478,9 @@ fn eliminate<T: Real>(
     subtract_product(matrix, n, done.end, rest, (&left, &right), k, [false; 2])
 }
 
-/// Decompose a part of a symmetric matrix, of which only the lower triangle is read. False if
+/// Decompose a part of a symmetric (or Hermitian) matrix, of which only the lower triangle is read. False if
 /// this is impossible.
-fn cholesky<T: Real>(
+fn cholesky<T: Number>(
     matrix: &mut [T],
     n: usize,
     range: Range<usize>,
@@ -399,11 +496,11 @@ fn cholesky<T: Real>(
                 } else {
                     &above[column * n..][first..column]
                 };
-                let rest = below[column] - dot(&below[first..column], known);
+                let rest = below[column] - dot(&below[first..column], known, T::conj);
                 if row > column {
                     below[column] = rest / above[column * n + column];
-                } else if rest > T::ZERO {
-                    below[column] = rest.sqrt();
+                } else if rest.to_f64() > 0.0 {
+                    below[column] = T::rounded(rest.to_f64().sqrt());
                 } else {
                     *info = column + 1;
                     return Ok(false);
@@ -418,20 +515,21 @@ fn cholesky<T: Real>(
     }
     let (k, rows) = (middle - first, last - middle);
     let triangle = part(matrix, n, first..middle, first..middle, |x| x)?;
-    // The new rows, as columns.
+    // The new rows, as conjugated columns.
     let mut columns = reserve_zeroed::<T>(k * rows)?;
     for row in 0..rows {
         for column in 0..k {
-            columns[column * rows + row] = matrix[(middle + row) * n + first + column];
+            columns[column * rows + row] = matrix[(middle + row) * n + first + column].conj();
         }
     }
     solve_triangular(&triangle, k, 0..k, &mut columns, rows, (false, false))?;
     for row in 0..rows {
         for column in 0..k {
-            matrix[(middle + row) * n + first + column] = columns[column * rows + row];
+            matrix[(middle + row) * n + first + column] = columns[column * rows + row].conj();
         }
     }
-    let both = (&columns[..], &columns[..]);
+    let left = part(&columns, rows, 0..k, 0..rows, T::conj)?;
+    let both = (&left[..], &columns[..]);
     subtract_product(matrix, n, middle, middle..last, both, k, [true, false])?;
     cholesky(matrix, n, middle..last, info)
 }
@@ -439,26 +537,33 @@ fn cholesky<T: Real>(
 /// Turn `[first, rest...]` into `[beta, 0...]` with a reflection, as LAPACK's `larfg`. Returns
 /// `beta`, the factor of the reflection, and by what to multiply and then divide `rest` to get its
 /// vector.
-fn reflection<T: Real>(first: T, rest: impl Iterator<Item = T> + Clone) -> (T, T, [T; 2]) {
+pub(crate) fn reflection<T: Number>(
+    first: T,
+    rest: impl Iterator<Item = T> + Clone,
+) -> (T, T, [T; 2]) {
     let mut rest_length = length(rest.clone());
-    if rest_length == T::ZERO {
+    if rest_length == T::ZERO && first.conj() == first {
         return (first, T::ZERO, [T::ONE; 2]);
     }
-    let (mut first, mut scale) = (first, T::ONE);
+    let (mut first, mut scale) = (first, 1.0);
     let mut whole = length([first, rest_length].into_iter());
-    if whole < T::ONE / T::LARGE {
+    if whole.to_f64() < 1.0 / T::LARGE {
         // What rounding leaves of a matrix without full rank can be so small.
         scale = T::LARGE;
-        first = first * scale;
-        rest_length = length(rest.map(|x| x * scale));
+        first = first.scale(scale);
+        rest_length = length(rest.map(|x| x.scale(scale)));
         whole = length([first, rest_length].into_iter());
     }
-    let beta = if first < T::ZERO { whole } else { -whole };
-    (beta / scale, (beta - first) / beta, [scale, first - beta])
+    let beta = if first.to_f64() < 0.0 { whole } else { -whole };
+    (
+        beta.scale(1.0 / scale),
+        (beta - first) / beta,
+        [T::rounded(scale), first - beta],
+    )
 }
 
 /// Decompose an `m x n` matrix into reflections and `R`.
-fn qr<T: Real>(matrix: &mut [T], n: usize, factors: &mut [T]) -> Result<(), TensorError> {
+fn qr<T: Number>(matrix: &mut [T], n: usize, factors: &mut [T]) -> Result<(), TensorError> {
     let m = matrix.len() / n;
     let mut sums = reserve_zeroed::<T>(BLOCK)?;
     for first in (0..factors.len()).step_by(BLOCK) {
@@ -478,11 +583,12 @@ fn qr<T: Real>(matrix: &mut [T], n: usize, factors: &mut [T]) -> Result<(), Tens
             sums.copy_from_slice(&row[1..]);
             for other in below.chunks_exact_mut(n) {
                 other[column] = other[column] * scale / divisor;
-                add_scaled(sums, other[column], &other[column + 1..last]);
+                add_scaled(sums, other[column].conj(), &other[column + 1..last]);
             }
-            add_scaled(&mut row[1..], -factor, sums);
+            let factor = -factor.conj();
+            add_scaled(&mut row[1..], factor, sums);
             for other in below.chunks_exact_mut(n) {
-                let scale = -factor * other[column];
+                let scale = factor * other[column];
                 add_scaled(&mut other[column + 1..last], scale, sums);
             }
         }
@@ -499,10 +605,10 @@ fn qr<T: Real>(matrix: &mut [T], n: usize, factors: &mut [T]) -> Result<(), Tens
     Ok(())
 }
 
-/// Multiply a matrix with `columns` columns by the `Q`, or its transpose, of the first `factors.len()`
+/// Multiply a matrix with `columns` columns by the `Q`, or its adjoint, of the first `factors.len()`
 /// reflections. Their vectors are the columns of `vectors`, which is `width` wide. They are 1 on
 /// the diagonal and 0 above, whatever is stored there.
-fn reflect<T: Real>(
+fn reflect<T: Number>(
     vectors: &[T],
     width: usize,
     factors: &[T],
@@ -526,11 +632,12 @@ fn reflect<T: Real>(
             vectors[row * k + row + 1..(row + 1) * k].fill(T::ZERO);
         }
         let rows = m - first;
-        // The block is `1 - vectors @ triangle @ vectors.T`.
+        // The block is `1 - vectors @ triangle @ adjoint(vectors)`.
+        let flipped = part(&vectors, k, 0..rows, 0..k, T::conj)?;
         let mut squares = reserve_zeroed::<T>(k * k)?;
         add_product(
             &mut squares,
-            &vectors,
+            &flipped,
             &vectors,
             (k, rows, k),
             [true, false],
@@ -545,11 +652,14 @@ fn reflect<T: Real>(
                 triangle[row * k + column] = -factors[column] * sum;
             }
         }
+        if transpose {
+            triangle.iter_mut().for_each(|x| *x = x.conj());
+        }
         let matrix = &mut matrix[first * columns..];
         let mut shares = reserve_zeroed::<T>(k * columns)?;
         add_product(
             &mut shares,
-            &vectors,
+            &flipped,
             matrix,
             (k, rows, columns),
             [true, false],
@@ -568,30 +678,35 @@ fn reflect<T: Real>(
     Ok(())
 }
 
-/// Decompose a symmetric matrix, of which only the lower triangle is read, with the pivots of
-/// Bunch and Kaufman.
-fn ldl<T: Real>(a: &mut [T], n: usize, pivots: &mut [T]) {
+/// Decompose a symmetric or a Hermitian matrix, of which only the lower triangle is read, with the
+/// pivots of Bunch and Kaufman.
+fn ldl<T: Number>(a: &mut [T], n: usize, pivots: &mut [T], hermitian: bool) {
+    let mirrored = |x: T| if hermitian { x.conj() } else { x };
+    let on_diagonal = |x: T| if hermitian { real(x) } else { x };
+    a.iter_mut()
+        .step_by(n + 1)
+        .for_each(|x| *x = on_diagonal(*x));
     let at = |row: usize, column: usize| row * n + column;
-    let limit = T::rounded((1.0 + 17f64.sqrt()) / 8.0);
+    let limit = (1.0 + 17f64.sqrt()) / 8.0;
     let mut k = 0;
     while k < n {
         // The position and the size of the largest of some elements.
         let largest = |a: &[T], places: &mut dyn Iterator<Item = (usize, usize)>| {
-            places.fold((k, T::ZERO), |best, (index, place)| {
-                let value = size(a[place]);
+            places.fold((k, 0.0), |best, (index, place)| {
+                let value = a[place].size();
                 if value > best.1 { (index, value) } else { best }
             })
         };
-        let diagonal = size(a[at(k, k)]);
+        let diagonal = a[at(k, k)].size();
         let (row, in_column) = largest(a, &mut (k + 1..n).map(|i| (i, at(i, k))));
         let (mut pivot, mut step) = (k, 1);
-        if in_column > T::ZERO && diagonal < limit * in_column {
+        if in_column > 0.0 && diagonal < limit * in_column {
             let before = (k..row).map(|j| (j, at(row, j)));
             let after = (row + 1..n).map(|i| (i, at(i, row)));
             let (_, in_row) = largest(a, &mut before.chain(after));
             if diagonal < limit * in_column * (in_column / in_row) {
                 pivot = row;
-                if size(a[at(row, row)]) < limit * in_row {
+                if a[at(row, row)].size() < limit * in_row {
                     step = 2;
                 }
             }
@@ -602,8 +717,10 @@ fn ldl<T: Real>(a: &mut [T], n: usize, pivots: &mut [T]) {
                 a.swap(at(i, last), at(i, pivot));
             }
             for i in last + 1..pivot {
-                a.swap(at(i, last), at(pivot, i));
+                let (one, other) = (a[at(i, last)], a[at(pivot, i)]);
+                (a[at(i, last)], a[at(pivot, i)]) = (mirrored(other), mirrored(one));
             }
+            a[at(pivot, last)] = mirrored(a[at(pivot, last)]);
             a.swap(at(last, last), at(pivot, pivot));
             if step == 2 {
                 a.swap(at(last, k), at(pivot, k));
@@ -616,24 +733,26 @@ fn ldl<T: Real>(a: &mut [T], n: usize, pivots: &mut [T]) {
                 for j in k + 1..n {
                     let factor = a[at(j, k)] / a[at(k, k)];
                     for i in j..n {
-                        let change = a[at(i, k)] * factor;
+                        let change = a[at(i, k)] * mirrored(factor);
                         a[at(i, j)] -= change;
                     }
+                    a[at(j, j)] = on_diagonal(a[at(j, j)]);
                     a[at(j, k)] = factor;
                 }
             }
         } else {
             (pivots[k], pivots[k + 1]) = (-number, -number);
             let corner = a[at(k + 1, k)];
-            let (low, high) = (a[at(k + 1, k + 1)] / corner, a[at(k, k)] / corner);
-            let scale = T::ONE / (low * high - T::ONE) / corner;
+            let (low, high) = (a[at(k + 1, k + 1)] / mirrored(corner), a[at(k, k)] / corner);
+            let scale = low * high - T::ONE;
             for j in k + 2..n {
-                let first = scale * (low * a[at(j, k)] - a[at(j, k + 1)]);
-                let second = scale * (high * a[at(j, k + 1)] - a[at(j, k)]);
+                let (one, two) = (a[at(j, k)] / corner, a[at(j, k + 1)] / mirrored(corner));
+                let (first, second) = ((low * one - two) / scale, (high * two - one) / scale);
                 for i in j..n {
-                    let change = a[at(i, k)] * first + a[at(i, k + 1)] * second;
+                    let change = a[at(i, k)] * mirrored(first) + a[at(i, k + 1)] * mirrored(second);
                     a[at(i, j)] -= change;
                 }
+                a[at(j, j)] = on_diagonal(a[at(j, j)]);
                 (a[at(j, k)], a[at(j, k + 1)]) = (first, second);
             }
         }
@@ -642,16 +761,24 @@ fn ldl<T: Real>(a: &mut [T], n: usize, pivots: &mut [T]) {
 }
 
 /// Solve `A x = b` with the results of `ldl`. `x` starts as `b` and has `columns` columns.
-fn ldl_solve<T: Real>(a: &[T], n: usize, pivots: &[T], x: &mut [T], columns: usize) {
+fn ldl_solve<T: Number>(
+    a: &[T],
+    n: usize,
+    pivots: &[T],
+    x: &mut [T],
+    columns: usize,
+    hermitian: bool,
+) {
+    let mirrored = |x: T| if hermitian { x.conj() } else { x };
     if columns == 0 {
         return;
     }
     let at = |row: usize, column: usize| row * n + column;
-    let row_of = |k: usize| (size(pivots[k]).to_f64() as usize).clamp(1, n) - 1;
+    let row_of = |k: usize| (pivots[k].size() as usize).clamp(1, n) - 1;
     let mut blocks = Vec::new();
     let mut k = 0;
     while k < n {
-        let step = if pivots[k] < T::ZERO && k + 1 < n {
+        let step = if pivots[k].to_f64() < 0.0 && k + 1 < n {
             2
         } else {
             1
@@ -671,13 +798,13 @@ fn ldl_solve<T: Real>(a: &[T], n: usize, pivots: &[T], x: &mut [T], columns: usi
             }
         } else {
             let corner = a[at(k + 1, k)];
-            let (high, low) = (a[at(k, k)] / corner, a[at(k + 1, k + 1)] / corner);
+            let (high, low) = (a[at(k, k)] / corner, a[at(k + 1, k + 1)] / mirrored(corner));
             let scale = high * low - T::ONE;
             let (first, second) = two_rows(x, columns, k, k + 1);
             for (first, second) in first.iter_mut().zip(second) {
-                let (one, two) = (*first / corner, *second / corner);
-                *first = (low * one - two) / scale;
-                *second = (high * two - one) / scale;
+                let (one, two, other) = (*first, *second, mirrored(corner));
+                *first = (low * (one / corner) - two / corner) / scale;
+                *second = (high * (two / other) - one / other) / scale;
             }
         }
         k += step;
@@ -686,7 +813,7 @@ fn ldl_solve<T: Real>(a: &[T], n: usize, pivots: &[T], x: &mut [T], columns: usi
         for column in k..k + step {
             for row in k + step..n {
                 let (rest, known) = two_rows(x, columns, column, row);
-                add_scaled(rest, -a[at(row, column)], known);
+                add_scaled(rest, -mirrored(a[at(row, column)]), known);
             }
         }
         swap_rows(x, columns, k + step - 1, row_of(k));
@@ -705,16 +832,16 @@ struct Turn {
 
 /// A square matrix whose columns are turned many times. The turns wait until there are enough of
 /// them, and each thread then applies all of them to some of the rows.
-struct Turned {
+struct Turned<T> {
     n: usize,
     /// Blocks of `WIDTH` rows, stored column by column.
-    values: Vec<f64>,
+    values: Vec<T>,
     waiting: Vec<Turn>,
 }
 
-impl Turned {
-    fn new(matrix: &[f64], n: usize) -> Result<Self, TensorError> {
-        let mut values = reserve_zeroed::<f64>(n.div_ceil(WIDTH) * WIDTH * n)?;
+impl<T: Number> Turned<T> {
+    fn new(matrix: &[T], n: usize) -> Result<Self, TensorError> {
+        let mut values = reserve_zeroed::<T>(n.div_ceil(WIDTH) * WIDTH * n)?;
         for row in 0..n {
             let block = &mut values[row / WIDTH * WIDTH * n..];
             for column in 0..n {
@@ -761,7 +888,10 @@ impl Turned {
                             unreachable!("the range has two columns")
                         };
                         for (x, y) in first.iter_mut().zip(second) {
-                            (*x, *y) = (cosine * *x + sine * *y, cosine * *y - sine * *x);
+                            (*x, *y) = (
+                                x.scale(cosine) + y.scale(sine),
+                                y.scale(cosine) - x.scale(sine),
+                            );
                         }
                     }
                 }
@@ -771,14 +901,14 @@ impl Turned {
     }
 
     /// The columns in the given order, times these factors.
-    fn finish(mut self, order: &[usize], factors: &[f64]) -> Result<Vec<f64>, TensorError> {
+    fn finish(mut self, order: &[usize], factors: &[f64]) -> Result<Vec<T>, TensorError> {
         self.apply();
         let n = self.n;
-        let mut result = reserve_zeroed::<f64>(n * n)?;
+        let mut result = reserve_zeroed::<T>(n * n)?;
         for row in 0..n {
             let block = &self.values[row / WIDTH * WIDTH * n..];
             for (result, &column) in result[row * n..].iter_mut().zip(order) {
-                *result = factors[column] * block[column * WIDTH + row % WIDTH];
+                *result = block[column * WIDTH + row % WIDTH].scale(factors[column]);
             }
         }
         Ok(result)
@@ -787,30 +917,35 @@ impl Turned {
 
 /// Divide by a power of 2 so that the largest number is about 1, and return it. None if there is
 /// a number that is not finite.
-fn normalize(matrix: &mut [f64]) -> Option<f64> {
+pub(crate) fn normalize<T: Number>(matrix: &mut [T]) -> Option<f64> {
     let mut largest = 0f64;
     for x in &*matrix {
-        if !x.is_finite() {
+        let size = x.size();
+        if !size.is_finite() {
             return None;
         }
-        largest = largest.max(x.abs());
+        largest = largest.max(size);
     }
     if largest == 0.0 {
         return Some(1.0);
     }
     let scale = 2f64.powi((largest.log2().floor() as i32).clamp(-1000, 1000));
-    matrix.iter_mut().for_each(|x| *x /= scale);
+    matrix.iter_mut().for_each(|x| *x = x.scale(1.0 / scale));
     Some(scale)
 }
 
 /// The square matrix with a 1 in the first place and the `Q` of these reflections after it.
-fn shifted_q(vectors: &[f64], factors: &[f64], n: usize) -> Result<Vec<f64>, TensorError> {
+pub(crate) fn shifted_q<T: Number>(
+    vectors: &[T],
+    factors: &[T],
+    n: usize,
+) -> Result<Vec<T>, TensorError> {
     let inner = n - 1;
-    let mut q = reserve_zeroed::<f64>(inner * inner)?;
-    q.iter_mut().step_by(inner + 1).for_each(|x| *x = 1.0);
+    let mut q = reserve_zeroed::<T>(inner * inner)?;
+    q.iter_mut().step_by(inner + 1).for_each(|x| *x = T::ONE);
     reflect(vectors, inner, factors, &mut q, inner, false)?;
-    let mut result = reserve_zeroed::<f64>(n * n)?;
-    result[0] = 1.0;
+    let mut result = reserve_zeroed::<T>(n * n)?;
+    result[0] = T::ONE;
     each_row(&mut result, n, 1, 1..n, &q, |row, values| {
         row.copy_from_slice(values);
     });
@@ -818,18 +953,18 @@ fn shifted_q(vectors: &[f64], factors: &[f64], n: usize) -> Result<Vec<f64>, Ten
 }
 
 /// How many numbers of the rows are worth a thread, for loops over a part of a matrix.
-fn row_grain() -> usize {
+pub(crate) fn row_grain() -> usize {
     SHARED / 4
 }
 
-/// The eigenvalues of a symmetric matrix from small to large, and the vectors as columns. None if
+/// The eigenvalues of a symmetric or Hermitian matrix from small to large, and the vectors as columns. None if
 /// the matrix has numbers that are not finite, or if the method does not converge.
 #[allow(clippy::type_complexity)]
-fn eigh(
-    mut a: Vec<f64>,
+fn eigh<T: Number>(
+    mut a: Vec<T>,
     n: usize,
     vectors: bool,
-) -> Result<Option<(Vec<f64>, Option<Vec<f64>>)>, TensorError> {
+) -> Result<Option<(Vec<f64>, Option<Vec<T>>)>, TensorError> {
     let Some(scale) = normalize(&mut a) else {
         return Ok(None);
     };
@@ -837,28 +972,29 @@ fn eigh(
         return Ok(Some((Vec::new(), vectors.then(Vec::new))));
     }
     // First to a matrix with numbers only on the diagonal `d` and next to it, in `e`. The change
-    // `a -= v w^T + w v^T` of one step waits for the next one, so that each reads `a` once.
+    // `a -= v w^H + w v^H` of one step waits for the next one, so that each reads `a` once.
     let inner = n - 1;
     let (mut d, mut e) = (reserve_zeroed::<f64>(n)?, reserve_zeroed::<f64>(n)?);
-    let mut reflections = reserve_zeroed::<f64>(inner * inner)?;
-    let mut factors = reserve_zeroed::<f64>(inner)?;
-    let [mut v, mut w, mut next, mut products] = [(); 4].map(|()| vec![0.0; n]);
+    let mut reflections = reserve_zeroed::<T>(inner * inner)?;
+    let mut factors = reserve_zeroed::<T>(inner)?;
+    let [mut v, mut w, mut next, mut products] = [(); 4].map(|()| vec![T::ZERO; n]);
     for k in 0..n {
         let row = &mut a[k * n..][..n];
         let (v_k, w_k) = (v[k], w[k]);
         for (column, x) in row.iter_mut().enumerate().skip(k) {
-            *x -= v_k * w[column] + w_k * v[column];
+            *x -= v_k * w[column].conj() + w_k * v[column].conj();
         }
-        d[k] = row[k];
+        d[k] = row[k].to_f64();
         if k == inner {
             break;
         }
-        let (beta, factor, [scale, divisor]) = reflection(row[k + 1], row[k + 2..].iter().copied());
-        (e[k], factors[k]) = (beta, factor);
-        next[..=k].fill(0.0);
-        next[k + 1] = 1.0;
+        let rest = row[k + 2..].iter().map(|x| x.conj());
+        let (beta, factor, [scale, divisor]) = reflection(row[k + 1].conj(), rest);
+        (e[k], factors[k]) = (beta.to_f64(), factor);
+        next[..=k].fill(T::ZERO);
+        next[k + 1] = T::ONE;
         for column in k + 2..n {
-            next[column] = row[column] * scale / divisor;
+            next[column] = row[column].conj() * scale / divisor;
             reflections[(column - 1) * inner + k] = next[column];
         }
         let rows = &mut a[(k + 1) * n..];
@@ -873,13 +1009,13 @@ fn eigh(
                     let (v_i, w_i) = (v[place], w[place]);
                     let row = &mut row[k + 1..];
                     for ((x, &v), &w) in row.iter_mut().zip(&v[k + 1..]).zip(&w[k + 1..]) {
-                        *x -= v_i * w + w_i * v;
+                        *x -= v_i * w.conj() + w_i * v.conj();
                     }
-                    *product = dot(row, &next[k + 1..]);
+                    *product = dot(row, &next[k + 1..], |x| x);
                 }
             },
         );
-        let half = factor / 2.0 * dot(products, &next[k + 1..]);
+        let half = factor.conj().scale(0.5) * dot(products, &next[k + 1..], T::conj);
         for ((w, &product), &v) in w[k + 1..].iter_mut().zip(&*products).zip(&next[k + 1..]) {
             *w = factor * (product - half * v);
         }
@@ -980,13 +1116,17 @@ fn smaller_value(f: f64, g: f64, h: f64) -> f64 {
 }
 
 /// Singular values, and the vectors as the columns of two matrices.
-struct Singular {
+struct Singular<T> {
     values: Vec<f64>,
-    vectors: Option<[Vec<f64>; 2]>,
+    vectors: Option<[Vec<T>; 2]>,
 }
 
 /// The singular values of a square matrix from large to small. None in the cases of `eigh`.
-fn square_svd(mut a: Vec<f64>, n: usize, vectors: bool) -> Result<Option<Singular>, TensorError> {
+fn square_svd<T: Number>(
+    mut a: Vec<T>,
+    n: usize,
+    vectors: bool,
+) -> Result<Option<Singular<T>>, TensorError> {
     let Some(scale) = normalize(&mut a) else {
         return Ok(None);
     };
@@ -1000,15 +1140,15 @@ fn square_svd(mut a: Vec<f64>, n: usize, vectors: bool) -> Result<Option<Singula
     // First to a matrix with numbers only on the diagonal `d` and to the right of it, in `e`.
     let inner = n - 1;
     let (mut d, mut e) = (reserve_zeroed::<f64>(n)?, reserve_zeroed::<f64>(n)?);
-    let mut left = reserve_zeroed::<f64>(n * n)?;
-    let mut right = reserve_zeroed::<f64>(inner * inner)?;
-    let (mut left_factors, mut right_factors) = (vec![0.0; n], vec![0.0; inner]);
-    let [mut v, mut w, mut u, mut z] = [(); 4].map(|()| vec![0.0; n]);
+    let mut left = reserve_zeroed::<T>(n * n)?;
+    let mut right = reserve_zeroed::<T>(inner * inner)?;
+    let (mut left_factors, mut right_factors) = (vec![T::ZERO; n], vec![T::ZERO; inner]);
+    let [mut v, mut w, mut u, mut z] = [(); 4].map(|()| vec![T::ZERO; n]);
     for k in 0..n {
         let column = a.iter().skip((k + 1) * n + k).step_by(n);
         let (beta, factor, [scale, divisor]) = reflection(a[k * n + k], column.copied());
-        (d[k], left_factors[k]) = (beta, factor);
-        v[k] = 1.0;
+        (d[k], left_factors[k]) = (beta.to_f64(), factor);
+        v[k] = T::ONE;
         for row in k + 1..n {
             v[row] = a[row * n + k] * scale / divisor;
             left[row * n + k] = v[row];
@@ -1023,24 +1163,25 @@ fn square_svd(mut a: Vec<f64>, n: usize, vectors: bool) -> Result<Option<Singula
             no_output(),
             grain,
             |first, sums, _| {
-                sums.fill(0.0);
+                sums.fill(T::ZERO);
                 for row in k..n {
                     let columns = k + 1 + first..k + 1 + first + sums.len();
-                    add_scaled(sums, factor * v[row], &a[row * n..][columns]);
+                    add_scaled(sums, (factor * v[row]).conj(), &a[row * n..][columns]);
                 }
             },
         );
         let row = &mut a[k * n..][..n];
-        add_scaled(&mut row[k + 1..], -1.0, &w[k + 1..]);
-        let (beta, factor, [scale, divisor]) = reflection(row[k + 1], row[k + 2..].iter().copied());
-        (e[k], right_factors[k]) = (beta, factor);
-        u[k + 1] = 1.0;
+        add_scaled(&mut row[k + 1..], -T::ONE, &w[k + 1..]);
+        let rest = row[k + 2..].iter().map(|x| x.conj());
+        let (beta, factor, [scale, divisor]) = reflection(row[k + 1].conj(), rest);
+        (e[k], right_factors[k]) = (beta.to_f64(), factor);
+        u[k + 1] = T::ONE;
         for column in k + 2..n {
-            u[column] = row[column] * scale / divisor;
+            u[column] = row[column].conj() * scale / divisor;
             right[(column - 1) * inner + k] = u[column];
         }
         let (w, u) = (&w[k + 1..], &u[k + 1..]);
-        let both = dot(w, u);
+        let both = dot(w, u, |x| x);
         let rows = &mut a[(k + 1) * n..];
         for_rows(
             (rows, n),
@@ -1049,9 +1190,9 @@ fn square_svd(mut a: Vec<f64>, n: usize, vectors: bool) -> Result<Option<Singula
             |first, rows, z| {
                 for (index, (row, z)) in rows.chunks_exact_mut(n).zip(z).enumerate() {
                     let (row, v) = (&mut row[k + 1..], v[k + 1 + first + index]);
-                    *z = factor * (dot(row, u) - v * both);
+                    *z = factor * (dot(row, u, |x| x) - v * both);
                     for ((x, &w), &u) in row.iter_mut().zip(w).zip(u) {
-                        *x -= v * w + *z * u;
+                        *x -= v * w + *z * u.conj();
                     }
                 }
             },
@@ -1059,8 +1200,8 @@ fn square_svd(mut a: Vec<f64>, n: usize, vectors: bool) -> Result<Option<Singula
     }
     let mut turned = None;
     if vectors {
-        let mut q = reserve_zeroed::<f64>(n * n)?;
-        q.iter_mut().step_by(n + 1).for_each(|x| *x = 1.0);
+        let mut q = reserve_zeroed::<T>(n * n)?;
+        q.iter_mut().step_by(n + 1).for_each(|x| *x = T::ONE);
         reflect(&left, n, &left_factors, &mut q, n, false)?;
         let other = shifted_q(&right, &right_factors, n)?;
         turned = Some([Turned::new(&q, n)?, Turned::new(&other, n)?]);
@@ -1087,7 +1228,11 @@ fn square_svd(mut a: Vec<f64>, n: usize, vectors: bool) -> Result<Option<Singula
 /// Make `e` zero with turns, which also go to the vectors: the QR method with implicit shifts of
 /// Golub and Kahan, and without a shift where this is more exact, as Demmel and Kahan do. False if
 /// that takes too long.
-fn diagonalize(d: &mut [f64], e: &mut [f64], vectors: &mut Option<[Turned; 2]>) -> bool {
+fn diagonalize<T: Number>(
+    d: &mut [f64],
+    e: &mut [f64],
+    vectors: &mut Option<[Turned<T>; 2]>,
+) -> bool {
     let mut last = d.len() - 1;
     let mut steps = 100 * d.len();
     let largest = d
@@ -1165,39 +1310,39 @@ fn diagonalize(d: &mut [f64], e: &mut [f64], vectors: &mut Option<[Turned; 2]>) 
 }
 
 /// `square_svd` for an `m x n` matrix with `m >= n`. `U` gets `wide` columns.
-fn tall_svd(
-    a: Vec<f64>,
+fn tall_svd<T: Number>(
+    a: Vec<T>,
     (m, n): (usize, usize),
     vectors: bool,
     wide: usize,
-) -> Result<Option<Singular>, TensorError> {
-    if m == n || a.iter().any(|x| !x.is_finite()) || n == 0 {
+) -> Result<Option<Singular<T>>, TensorError> {
+    if m == n || a.iter().any(|x| !x.size().is_finite()) || n == 0 {
         let mut result = square_svd(a, n, vectors)?;
         if let Some([u, _]) = result.as_mut().and_then(|result| result.vectors.as_mut())
             && n == 0
         {
-            *u = reserve_zeroed::<f64>(m * wide)?;
-            u.iter_mut().step_by(wide + 1).for_each(|x| *x = 1.0);
+            *u = reserve_zeroed::<T>(m * wide)?;
+            u.iter_mut().step_by(wide + 1).for_each(|x| *x = T::ONE);
         }
         return Ok(result);
     }
-    let (mut a, mut factors) = (a, reserve_zeroed::<f64>(n)?);
+    let (mut a, mut factors) = (a, reserve_zeroed::<T>(n)?);
     let Some(scale) = normalize(&mut a) else {
         return Ok(None);
     };
     qr(&mut a, n, &mut factors)?;
     let mut square = part(&a, n, 0..n, 0..n, |x| x)?;
     for row in 1..n {
-        square[row * n..][..row].fill(0.0);
+        square[row * n..][..row].fill(T::ZERO);
     }
     let Some(mut result) = square_svd(square, n, vectors)? else {
         return Ok(None);
     };
     result.values.iter_mut().for_each(|x| *x *= scale);
     if let Some([u, _]) = &mut result.vectors {
-        let mut whole = reserve_zeroed::<f64>(m * wide)?;
+        let mut whole = reserve_zeroed::<T>(m * wide)?;
         let diagonal = whole.iter_mut().step_by(wide + 1).take(wide);
-        diagonal.for_each(|x| *x = 1.0);
+        diagonal.for_each(|x| *x = T::ONE);
         each_row(&mut whole, wide, 0, 0..n, u, |row, values| {
             row.copy_from_slice(values);
         });
@@ -1207,27 +1352,32 @@ fn tall_svd(
     Ok(Some(result))
 }
 
-fn transposed<T: Real>(matrix: &[T], (m, n): (usize, usize)) -> Result<Vec<T>, TensorError> {
+/// The transposed matrix with conjugated numbers.
+fn adjoint<T: Number>(matrix: &[T], (m, n): (usize, usize)) -> Result<Vec<T>, TensorError> {
     let mut result = reserve_zeroed::<T>(m * n)?;
     for row in 0..m {
         for column in 0..n {
-            result[column * m + row] = matrix[row * n + column];
+            result[column * m + row] = matrix[row * n + column].conj();
         }
     }
     Ok(result)
 }
 
 /// Write rounded numbers to the start of `output` and return the rest.
-fn write<'a, T: Real>(output: &'a mut [T], values: &[f64]) -> &'a mut [T] {
+fn write<'a, T: Number, V: Copy>(
+    output: &'a mut [T],
+    values: &[V],
+    round: impl Fn(V) -> T,
+) -> &'a mut [T] {
     let (output, rest) = output.split_at_mut(values.len());
     for (output, &value) in output.iter_mut().zip(values) {
-        *output = T::rounded(value);
+        *output = round(value);
     }
     rest
 }
 
 /// Run an operation for one matrix. `sizes` are the rows and columns of the inputs.
-fn run<T: Real>(
+fn run<T: Number>(
     operation: MatrixOperation,
     inputs: &[&[T]],
     sizes: &[(usize, usize)],
@@ -1236,9 +1386,9 @@ fn run<T: Real>(
     let (first, (m, n)) = (inputs[0], sizes[0]);
     let least = m.min(n);
     let doubles = || {
-        let mut values = reserve_zeroed::<f64>(first.len())?;
+        let mut values = reserve_zeroed::<T::Wide>(first.len())?;
         for (value, x) in values.iter_mut().zip(first) {
-            *value = x.to_f64();
+            *value = x.wide();
         }
         Ok::<_, TensorError>(values)
     };
@@ -1266,7 +1416,7 @@ fn run<T: Real>(
             output.copy_from_slice(inputs[2]);
             let row_of = |k: usize| (pivots[k].to_f64() as usize).clamp(1, n) - 1;
             if transpose {
-                let matrix = transposed(first, (n, n))?;
+                let matrix = adjoint(first, (n, n))?;
                 solve_triangular(&matrix, n, 0..n, output, columns, (false, false))?;
                 solve_triangular(&matrix, n, 0..n, output, columns, (true, true))?;
                 for k in (0..n).rev() {
@@ -1321,14 +1471,30 @@ fn run<T: Real>(
         MatrixOperation::Eigh { vectors } => {
             let mut matrix = doubles()?;
             for row in 0..n {
+                matrix[row * n + row] = real(matrix[row * n + row]);
                 for column in 0..row {
-                    matrix[column * n + row] = matrix[row * n + column];
+                    matrix[column * n + row] = matrix[row * n + column].conj();
                 }
             }
             match eigh(matrix, n, vectors)? {
                 Some((values, vectors)) => {
-                    let rest = write(output, &values);
-                    write(rest, &vectors.unwrap_or_default())[0] = T::ZERO;
+                    let rest = write(output, &values, T::rounded);
+                    write(rest, &vectors.unwrap_or_default(), T::narrow)[0] = T::ZERO;
+                }
+                None => failed(output),
+            }
+        }
+        MatrixOperation::Eig { vectors } => {
+            let mut matrix = reserve_zeroed::<Complex128>(n * n)?;
+            let numbers = matrix.iter_mut().zip(first);
+            numbers.for_each(|(to, x)| *to = x.parts());
+            match eig(matrix, n, vectors)? {
+                Some((values, rows)) => {
+                    let rest = write(output, &values, T::from_parts);
+                    for (place, &x) in rows.iter().enumerate() {
+                        rest[place % n * n + place / n] = T::from_parts(x);
+                    }
+                    rest[rows.len()] = T::ZERO;
                 }
                 None => failed(output),
             }
@@ -1337,7 +1503,7 @@ fn run<T: Real>(
             let wide = if full { m.max(n) } else { least };
             let mut matrix = doubles()?;
             if m < n {
-                matrix = transposed(&matrix, (m, n))?;
+                matrix = adjoint(&matrix, (m, n))?;
             }
             let Some(Singular { values, vectors }) =
                 tall_svd(matrix, (m.max(n), least), vectors, wide)?
@@ -1345,33 +1511,33 @@ fn run<T: Real>(
                 failed(output);
                 return Ok(());
             };
-            let mut rest = write(output, &values);
+            let mut rest = write(output, &values, T::rounded);
             if let Some([tall, square]) = vectors {
                 // `U` as columns and `V` as rows; `tall` belongs to the longer side.
                 if m >= n {
-                    rest = write(rest, &tall);
-                    rest = write(rest, &transposed(&square, (n, n))?);
+                    rest = write(rest, &tall, T::narrow);
+                    rest = write(rest, &adjoint(&square, (n, n))?, T::narrow);
                 } else {
-                    rest = write(rest, &square);
-                    rest = write(rest, &transposed(&tall, (n, wide))?);
+                    rest = write(rest, &square, T::narrow);
+                    rest = write(rest, &adjoint(&tall, (n, wide))?, T::narrow);
                 }
             }
             rest[0] = T::ZERO;
         }
-        MatrixOperation::Ldl => {
+        MatrixOperation::Ldl { hermitian } => {
             let (matrix, rest) = output.split_at_mut(n * n);
             let (pivots, info) = rest.split_at_mut(n);
             matrix.copy_from_slice(first);
-            ldl(matrix, n, pivots);
-            let zero = (0..n).find(|&k| pivots[k] > T::ZERO && matrix[k * n + k] == T::ZERO);
+            ldl(matrix, n, pivots, hermitian);
+            let zero = (0..n).find(|&k| pivots[k].to_f64() > 0.0 && matrix[k * n + k] == T::ZERO);
             info[0] = T::rounded(zero.map_or(0, |k| k + 1) as f64);
             for row in 0..n {
                 matrix[row * n + row + 1..(row + 1) * n].fill(T::ZERO);
             }
         }
-        MatrixOperation::LdlSolve => {
+        MatrixOperation::LdlSolve { hermitian } => {
             output.copy_from_slice(inputs[2]);
-            ldl_solve(first, n, inputs[1], output, sizes[2].1);
+            ldl_solve(first, n, inputs[1], output, sizes[2].1, hermitian);
         }
     }
     Ok(())
@@ -1386,9 +1552,11 @@ impl MatrixOperation {
             (Self::Lu, [_]) => m * n + least + 1,
             (Self::Qr, [_]) => m * n + least,
             (Self::Cholesky, [_]) if square => n * n + 1,
-            (Self::Ldl, [_]) if square => n * n + n + 1,
+            (Self::Ldl { .. }, [_]) if square => n * n + n + 1,
             (Self::Swap { .. }, [(1, pivots), (rows, columns)]) if pivots <= rows => rows * columns,
-            (Self::Eigh { vectors }, [_]) if square => n + if vectors { n * n } else { 0 } + 1,
+            (Self::Eigh { vectors } | Self::Eig { vectors }, [_]) if square => {
+                n + if vectors { n * n } else { 0 } + 1
+            }
             (Self::Svd { vectors, full }, [_]) => {
                 let (rows, columns) = if full { (m, n) } else { (least, least) };
                 least + if vectors { m * rows + columns * n } else { 0 } + 1
@@ -1396,7 +1564,7 @@ impl MatrixOperation {
             (Self::Triangular { .. }, [_, (rows, columns)]) if square && *rows == n => {
                 rows * columns
             }
-            (Self::LuSolve { .. } | Self::LdlSolve, [_, (1, pivots), (rows, columns)])
+            (Self::LuSolve { .. } | Self::LdlSolve { .. }, [_, (1, pivots), (rows, columns)])
                 if square && *pivots == n && *rows == n =>
             {
                 rows * columns
@@ -1414,7 +1582,7 @@ impl MatrixOperation {
 impl Tensor {
     /// Run `operation` for matrices in the last two dimensions of `inputs`; those before have to
     /// be the same for all. Pivots and factors are matrices with one row. The results of each
-    /// matrix are one row of the last dimension. For float32 and float64 only.
+    /// matrix are one row of the last dimension. For float32, float64, complex64 and complex128 only.
     pub fn matrix_operation(
         operation: MatrixOperation,
         inputs: &[&Self],
@@ -1439,15 +1607,21 @@ impl Tensor {
         let len = operation.output_len(&sizes).ok_or_else(wrong)?;
         let mut shape = first.shape[..first.ndim() - 2].to_vec();
         shape.push(len);
+        let complex = matches!(first.dtype(), DType::Complex64 | DType::Complex128);
+        if matches!(operation, MatrixOperation::Eig { .. }) && !complex {
+            return Err(wrong());
+        }
         match first.dtype() {
             DType::Float32 => run_all::<f32>(operation, inputs, &sizes, shape),
             DType::Float64 => run_all::<f64>(operation, inputs, &sizes, shape),
+            DType::Complex64 => run_all::<Complex64>(operation, inputs, &sizes, shape),
+            DType::Complex128 => run_all::<Complex128>(operation, inputs, &sizes, shape),
             _ => Err(wrong()),
         }
     }
 }
 
-fn run_all<T: Real>(
+fn run_all<T: Number>(
     operation: MatrixOperation,
     inputs: &[&Tensor],
     sizes: &[(usize, usize)],
@@ -1537,12 +1711,12 @@ mod tests {
         assert_eq!(info, [0.0], "{what}");
         assert!(s.is_sorted_by(|a, b| a >= b) && s.iter().all(|&x| x >= 0.0));
         close(
-            &product(&transposed(u, (m, m)).unwrap(), u, (m, m, m)),
+            &product(&adjoint(u, (m, m)).unwrap(), u, (m, m, m)),
             &identity(m),
             what,
         );
         close(
-            &product(v, &transposed(v, (n, n)).unwrap(), (n, n, n)),
+            &product(v, &adjoint(v, (n, n)).unwrap(), (n, n, n)),
             &identity(n),
             what,
         );
@@ -1597,7 +1771,7 @@ mod tests {
         let (vectors, factors) = output.split_at(n * n);
         reflect(vectors, n, factors, &mut q, n, false).unwrap();
         let q: Vec<f64> = q.iter().map(|&x| f64::from(x)).collect();
-        let square = product(&transposed(&q, (n, n)).unwrap(), &q, (n, n, n));
+        let square = product(&adjoint(&q, (n, n)).unwrap(), &q, (n, n, n));
         let errors = square.iter().zip(identity(n)).map(|(x, y)| (x - y).abs());
         assert!(errors.fold(0.0, f64::max) < 1e-5);
         let n = 30;
@@ -1623,19 +1797,19 @@ mod tests {
         }
         for n in [1, 2, 3, 40, 130, 300] {
             let half = numbers(n * n, 11);
-            let other = transposed(&half, (n, n)).unwrap();
+            let other = adjoint(&half, (n, n)).unwrap();
             let random: Vec<f64> = half.iter().zip(&other).map(|(x, y)| x + y).collect();
             // Of rank 2 at most: all other values are 0, but rounding makes them something else.
             let bits: Vec<f64> = half[..2.min(n) * n]
                 .iter()
                 .map(|&x| f64::from(u8::from(x > 0.0)))
                 .collect();
-            let columns = transposed(&bits, (2.min(n), n)).unwrap();
+            let columns = adjoint(&bits, (2.min(n), n)).unwrap();
             let low = product(&columns, &bits, (n, 2.min(n), n));
             for a in [random, low, identity(n), vec![1.0; n * n], vec![0.0; n * n]] {
                 let (values, vectors) = eigh(a.clone(), n, true).unwrap().unwrap();
                 let vectors = vectors.unwrap();
-                let flipped = transposed(&vectors, (n, n)).unwrap();
+                let flipped = adjoint(&vectors, (n, n)).unwrap();
                 assert!(values.is_sorted());
                 close(
                     &product(&flipped, &vectors, (n, n, n)),
@@ -1655,6 +1829,104 @@ mod tests {
         }
         assert!(eigh(vec![f64::NAN], 1, true).unwrap().is_none());
         assert!(square_svd(vec![f64::INFINITY], 1, true).unwrap().is_none());
+    }
+
+    /// The same checks for complex numbers, where the adjoint takes the place of the transpose.
+    #[test]
+    fn complex_decompositions_give_the_matrix_back() {
+        type C = Complex128;
+        let product = |left: &[C], right: &[C], (m, k, n): (usize, usize, usize)| {
+            let mut result = vec![C::ZERO; m * n];
+            add_product(&mut result, left, right, (m, k, n), [false; 2]).unwrap();
+            result
+        };
+        let close = |result: &[C], expected: &[C], what: &str| {
+            assert_eq!(result.len(), expected.len());
+            for (&x, &y) in result.iter().zip(expected) {
+                assert!((x - y).size() < 1e-10, "{what}: {x:?} instead of {y:?}");
+            }
+        };
+        let compute = |operation: MatrixOperation, inputs: &[&[C]], sizes: &[(usize, usize)]| {
+            let mut output = vec![C::ZERO; operation.output_len(sizes).unwrap()];
+            run(operation, inputs, sizes, &mut output).unwrap();
+            output
+        };
+        for (m, n) in [(1, 1), (2, 2), (3, 5), (5, 3), (40, 40), (70, 33), (33, 70)] {
+            let parts = (numbers(m * n, 3), numbers(m * n, 8));
+            let a = parts.0.iter().zip(&parts.1);
+            let a: Vec<C> = a.map(|(&re, &im)| Complex::new(re, im)).collect();
+            let least = m.min(n);
+            let one = |n: usize| -> Vec<C> { identity(n).into_iter().map(C::rounded).collect() };
+
+            let (vectors, full) = (true, true);
+            let output = compute(MatrixOperation::Svd { vectors, full }, &[&a], &[(m, n)]);
+            let (u, v) = (&output[least..][..m * m], &output[least + m * m..][..n * n]);
+            let mut middle = vec![C::ZERO; m * n];
+            (0..least).for_each(|i| middle[i * n + i] = output[i]);
+            close(
+                &product(&product(u, &middle, (m, m, n)), v, (m, n, n)),
+                &a,
+                "svd",
+            );
+            close(
+                &product(&adjoint(u, (m, m)).unwrap(), u, (m, m, m)),
+                &one(m),
+                "U",
+            );
+
+            let output = compute(MatrixOperation::Qr, &[&a], &[(m, n)]);
+            let (vectors, factors) = output.split_at(m * n);
+            let mut r = vectors.to_vec();
+            (0..m).for_each(|row| r[row * n..][..row.min(n)].fill(C::ZERO));
+            for transpose in [false, true] {
+                let (start, end) = if transpose { (&a, &r) } else { (&r, &a) };
+                let inputs = [vectors, factors, start];
+                let sizes = [(m, n), (1, least), (m, n)];
+                let output = compute(MatrixOperation::Reflect { transpose }, &inputs, &sizes);
+                close(&output, end, "qr");
+            }
+            if m != n {
+                continue;
+            }
+
+            let flipped = adjoint(&a, (n, n)).unwrap();
+            let lu = compute(MatrixOperation::Lu, &[&a], &[(n, n)]);
+            let (matrix, pivots) = lu[..n * n + n].split_at(n * n);
+            for (transpose, a) in [(false, &a), (true, &flipped)] {
+                let sizes = [(n, n), (1, n), (n, n)];
+                let inputs = [matrix, pivots, &one(n)];
+                let x = compute(MatrixOperation::LuSolve { transpose }, &inputs, &sizes);
+                close(&product(a, &x, (n, n, n)), &one(n), "lu");
+            }
+            let square = product(&a, &flipped, (n, n, n));
+            let output = compute(MatrixOperation::Cholesky, &[&square], &[(n, n)]);
+            let lower = &output[..n * n];
+            let upper = adjoint(lower, (n, n)).unwrap();
+            close(&product(lower, &upper, (n, n, n)), &square, "cholesky");
+
+            let turned = (0..n * n).map(|i| a[i % n * n + i / n]);
+            let symmetric: Vec<C> = a.iter().zip(turned).map(|(&x, y)| x + y).collect();
+            let sums = a.iter().zip(&flipped).map(|(&x, &y)| x + y);
+            let sums: Vec<C> = sums.collect();
+            for (hermitian, a) in [(false, &symmetric), (true, &sums)] {
+                let ldl = compute(MatrixOperation::Ldl { hermitian }, &[a], &[(n, n)]);
+                let (matrix, pivots) = ldl[..n * n + n].split_at(n * n);
+                let sizes = [(n, n), (1, n), (n, n)];
+                let inputs = [matrix, pivots, &one(n)];
+                let x = compute(MatrixOperation::LdlSolve { hermitian }, &inputs, &sizes);
+                close(&product(a, &x, (n, n, n)), &one(n), "ldl");
+            }
+            let output = compute(MatrixOperation::Eigh { vectors: true }, &[&sums], &[(n, n)]);
+            let (values, vectors) = output[..n + n * n].split_at(n);
+            let mut scaled = vectors.to_vec();
+            scaled
+                .iter_mut()
+                .zip(values.iter().cycle())
+                .for_each(|(x, &y)| *x *= y);
+            close(&product(&sums, vectors, (n, n, n)), &scaled, "eigh");
+            let turned = adjoint(vectors, (n, n)).unwrap();
+            close(&product(&turned, vectors, (n, n, n)), &one(n), "vectors");
+        }
     }
 
     #[test]
@@ -1693,7 +1965,7 @@ mod tests {
         }
         for n in [1, 4, 50, 90] {
             let (a, b) = (numbers(n * n, 2), numbers(n * 3, 4));
-            let flipped = transposed(&a, (n, n)).unwrap();
+            let flipped = adjoint(&a, (n, n)).unwrap();
             let mut lu = vec![0.0; n * n + n + 1];
             run(MatrixOperation::Lu, &[&a], &[(n, n)], &mut lu).unwrap();
             for transpose in [false, true] {
@@ -1725,7 +1997,7 @@ mod tests {
             )
             .unwrap();
             let lower = &output[..n * n];
-            let upper = transposed(lower, (n, n)).unwrap();
+            let upper = adjoint(lower, (n, n)).unwrap();
             close(&product(lower, &upper, (n, n, n)), &square, "cholesky");
             assert_eq!(output[n * n], 0.0);
             square[n * n - 1] = -1.0;
@@ -1740,12 +2012,18 @@ mod tests {
 
             let symmetric: Vec<f64> = a.iter().zip(&flipped).map(|(x, y)| x + y).collect();
             let mut output = vec![0.0; n * n + n + 1];
-            run(MatrixOperation::Ldl, &[&symmetric], &[(n, n)], &mut output).unwrap();
+            run(
+                MatrixOperation::Ldl { hermitian: false },
+                &[&symmetric],
+                &[(n, n)],
+                &mut output,
+            )
+            .unwrap();
             let (matrix, pivots) = output[..n * n + n].split_at(n * n);
             let mut x = vec![0.0; n * 3];
             let sizes = [(n, n), (1, n), (n, 3)];
             run(
-                MatrixOperation::LdlSolve,
+                MatrixOperation::LdlSolve { hermitian: false },
                 &[matrix, pivots, &b],
                 &sizes,
                 &mut x,

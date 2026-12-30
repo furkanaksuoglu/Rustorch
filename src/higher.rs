@@ -54,7 +54,7 @@ fn squared(input: &Tensor) -> Result<Tensor, TensorError> {
 }
 
 /// The slope of a function at the saved `value`, which is its result for some functions.
-fn slope(operation: UnaryOp, value: &Tensor) -> Result<Tensor, TensorError> {
+pub(crate) fn slope(operation: UnaryOp, value: &Tensor) -> Result<Tensor, TensorError> {
     let one_more = |x: Tensor| x.add_scalar(1.0);
     match operation {
         UnaryOp::Abs => {
@@ -84,6 +84,8 @@ fn slope(operation: UnaryOp, value: &Tensor) -> Result<Tensor, TensorError> {
         | UnaryOp::Ceil
         | UnaryOp::Round
         | UnaryOp::Neg
+        | UnaryOp::Conj
+        | UnaryOp::Sgn
         | UnaryOp::BitNot => Err(TensorError(
             "internal error: this function has no slope".into(),
         )),
@@ -190,6 +192,17 @@ impl Node {
             | Rule::Pow(_)
             | Rule::Matmul(_)
             | Rule::Neg
+            | Rule::Conj
+            | Rule::Size(_)
+            | Rule::Sgn(_)
+            | Rule::Angle(_)
+            | Rule::RealPart(_)
+            | Rule::AsReal
+            | Rule::AsComplex
+            | Rule::Fourier { .. }
+            | Rule::RealFourier { .. }
+            | Rule::HalfFourier { .. }
+            | Rule::Parts
             | Rule::Reciprocal(_)
             | Rule::Softmax { .. }
             | Rule::Sum(_)

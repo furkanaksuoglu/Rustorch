@@ -18,6 +18,7 @@ nn = rt.nn
 STORAGES = {
     "FloatStorage": "float32", "DoubleStorage": "float64", "LongStorage": "int64", "BoolStorage": "bool", "ByteStorage": "uint8", "CharStorage": "int8",
     "ShortStorage": "int16", "IntStorage": "int32", "HalfStorage": "float16", "BFloat16Storage": "bfloat16",
+    "ComplexFloatStorage": "complex64", "ComplexDoubleStorage": "complex128",
 }
 UNTYPED = "bytes"  # PyTorch has no storage types for the other dtypes, and names the dtype of each tensor.
 
@@ -314,7 +315,7 @@ class Reader(pickle._Unpickler):
         known = self.storages.get((key, dtype))
         if known is None:
             known = self.storages[key, dtype] = Tensor._from_bytes(self.read_storage(key), dtype, 0, [count], None)
-        return self.rebuild(known, offset, shape, strides, requires_grad, hooks)
+        return self.rebuild(known, offset, shape, strides, requires_grad, hooks, metadata)
 
     def rebuild(self, storage, offset, shape, strides, requires_grad, hooks, metadata=None):
         """A part of a storage. As in PyTorch, tensors that were saved with one storage share it again."""
@@ -329,6 +330,12 @@ class Reader(pickle._Unpickler):
         if any(repeated):
             self.count(math.prod(shape))
             result = result.expand(*shape)
+        # PyTorch saves the numbers of a conjugate or negative view as they are, with a note.
+        notes = {name for name, value in (metadata or {}).items() if value}
+        if notes - {"conj", "neg"}:
+            raise pickle.UnpicklingError(f"the file has a tensor with the unknown property {', '.join(map(str, notes))}")
+        result = result.conj() if "conj" in notes else result
+        result = -result if "neg" in notes else result
         return result.requires_grad_() if requires_grad else result
 
 

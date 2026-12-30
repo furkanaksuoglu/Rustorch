@@ -10,7 +10,7 @@ from collections import namedtuple
 
 import rustorch._native as rt
 from rustorch._helpers import functional_call
-from rustorch._tensors import Tensor, enable_grad, forward, is_grad_enabled, no_grad, submodule
+from rustorch._tensors import Tensor, enable_grad, forward, inexact, is_grad_enabled, no_grad, submodule
 
 # Tuples, lists and dicts of tensors
 
@@ -653,8 +653,8 @@ def make_dual(tensor, tangent, *, level=None):
     if levels.duals is None:
         raise RuntimeError("Trying to create a dual Tensor for forward AD but no level exists, make sure to enter_dual_level() first.")
     for name, value in (("primal", tensor), ("tangent", tangent)):
-        if not value.is_floating_point():
-            raise ValueError(f"Expected {name} to be floating point, but got: {value.dtype}")
+        if not inexact(value):
+            raise ValueError(f"Expected {name} to be floating point or complex, but got: {value.dtype}")
     if tensor.shape != tangent.shape:
         raise RuntimeError(
             "Trying to set a forward gradient that has a different size than that of the original Tensor, this is not supported. Tensor is of size "
@@ -712,7 +712,20 @@ def numerical_columns(func, inputs, wanted, eps):
 
 
 def tensors_of(result):
-    return [value for value in flat(result)[0] if isinstance(value, Tensor) and value.is_floating_point()]
+    return [value for value in flat(result)[0] if isinstance(value, Tensor) and inexact(value)]
+
+
+def in_parts(func, inputs):
+    """The same function from the real and imaginary parts of the inputs to those of the results, which has usual derivatives."""
+    values, rebuild = flat(inputs)
+    split = [isinstance(value, Tensor) and value.is_complex() and value.requires_grad for value in values]
+
+    def on_parts(*parts):
+        with enable_grad():  # Also under `no_grad`, the function sees which inputs require gradients.
+            parts = [part.view_as_complex() if joined else part for part, joined in zip(flat(parts)[0], split)]
+        return [value.view_as_real() if value.is_complex() else value for value in tensors_of(func(*rebuild(parts)))]
+
+    return on_parts, rebuild([value.detach().view_as_real().requires_grad_() if joined else value for value, joined in zip(values, split)])
 
 
 def gradcheck(
@@ -743,8 +756,10 @@ def compare_gradients(func, inputs, eps, atol, rtol, nondet_tol, forward, revers
     if not wanted:
         raise ValueError("gradcheck expects at least one input tensor to require gradient, but none of the them have requires_grad=True.")
     for place, value in enumerate(wanted):
-        if value.dtype != rt.float64:
+        if value.dtype not in (rt.float64, rt.complex128):
             warnings.warn(f"Input #{place} requires gradient and is not a double precision floating point. This check will likely fail if all the inputs are not of double precision.", stacklevel=4)
+    func, inputs = in_parts(func, inputs)
+    wanted = [value for value in flat(inputs)[0] if isinstance(value, Tensor) and value.requires_grad]
     outputs = tensors_of(func(*inputs))
     numbers = numerical_columns(func, inputs, wanted, eps)
 

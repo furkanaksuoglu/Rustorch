@@ -15,7 +15,7 @@ from rustorch._layers import hardtanh as usual_hardtanh
 from rustorch._layers import pad as constant_pad
 from rustorch._layers import reduced, several
 from rustorch._operations import derived, tracked, update
-from rustorch._tensors import Tensor, full, in_single, tensor
+from rustorch._tensors import Tensor, full, in_single, inexact, real_only, tensor
 
 nn = rt.nn
 F = nn.functional
@@ -234,7 +234,7 @@ def avg_pool(dims):
             ends = [min(start + width, size + around) for start in starts]
             counted = [end - start if count_include_pad else min(end, size) - max(start, 0) for start, end in zip(starts, ends)]
             shares = shares * tensor(counted, dtype="float64").reshape(-1, *(1,) * (dims - axis - 1))
-        whole = not input.is_floating_point()
+        whole = not inexact(input)
         x = constant_pad(input.double() if whole else input, border)
         outer = tuple(x.shape[:-dims])
         for axis in range(dims):
@@ -463,6 +463,7 @@ def reflected(places, low, high):
 @in_single
 def grid_sample(input, grid, mode="bilinear", padding_mode="zeros", align_corners=None):
     """The colors of the image at the places in `grid`, where -1 and 1 are its borders."""
+    real_only("grid_sample", input, grid)
     if mode not in ("bilinear", "nearest", "bicubic"):
         raise ValueError(f"nn.functional.grid_sample(): expected mode to be 'bilinear', 'nearest' or 'bicubic', but got: '{mode}'")
     if padding_mode not in ("zeros", "border", "reflection"):
@@ -547,6 +548,7 @@ def instance_norm(input, running_mean=None, running_var=None, weight=None, bias=
 @in_single
 def local_response_norm(input, size, alpha=1e-4, beta=0.75, k=1.0):
     """Divides each number by the size of its neighbours in the channels."""
+    real_only("local_response_norm", input)
     if input.ndim < 3:
         raise ValueError(f"Expected 3D or higher dimensionality input (got {input.ndim} dimensions)")
     if not input.numel():
@@ -725,6 +727,7 @@ def bilinear(input1, input2, weight, bias=None):
 @in_single
 def pdist(input, p=2.0):
     """The distances between all rows."""
+    real_only("pdist", input)
     if input.ndim != 2:
         raise RuntimeError(f"pdist only supports 2D tensors, got: {input.ndim}D")
     if p < 0:

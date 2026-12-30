@@ -75,16 +75,29 @@ class dtype(str):
 
     @property
     def is_complex(self):
-        return False
+        return self.startswith("complex")
+
+    def to_real(self):
+        """The dtype of the parts of complex numbers."""
+        return DTYPES[PARTS.get(self, self)]
+
+    def to_complex(self):
+        """The dtype of complex numbers with these parts."""
+        for name, part in PARTS.items():
+            if self in (name, part):
+                return DTYPES[name]
+        return DTYPES["complex64"]
 
     @property
     def itemsize(self):
         return 1 if self == "bool" else int(self.lstrip("abcdefghijklmnopqrstuvwxyz")) // 8
 
 
-NAMES = "bool uint8 int8 int16 int32 int64 uint16 uint32 uint64 float16 bfloat16 float32 float64"
+NAMES = "bool uint8 int8 int16 int32 int64 uint16 uint32 uint64 float16 bfloat16 float32 float64 complex32 complex64 complex128"
 DTYPES = {name: dtype(name) for name in NAMES.split()}
 SHORT_NAMES = {"short": "int16", "int": "int32", "long": "int64", "half": "float16", "float": "float32", "double": "float64"}
+SHORT_NAMES.update(chalf="complex32", cfloat="complex64", cdouble="complex128")
+PARTS = {"complex32": "float16", "complex64": "float32", "complex128": "float64"}
 DEVICES = ("cpu", "cuda", "mps", "xpu", "xla", "hpu", "mtia", "meta")
 
 
@@ -112,7 +125,7 @@ class device(str):
 CPU = device("cpu")
 
 
-PYTHON_DTYPES = {float: "float64", int: "int64", bool: "bool"}
+PYTHON_DTYPES = {float: "float64", int: "int64", bool: "bool", complex: "complex128"}
 
 
 def as_dtype(value):
@@ -120,9 +133,24 @@ def as_dtype(value):
     return PYTHON_DTYPES.get(value, value) if isinstance(value, type) else value
 
 
+def inexact(tensor):
+    """Whether the tensor has floats or complex numbers."""
+    return tensor.is_floating_point() or tensor.is_complex()
+
+
+def real_only(name, *inputs):
+    """An error for complex numbers, for which the operation has no meaning."""
+    for value in inputs:
+        if isinstance(value, Tensor) and value.is_complex():
+            raise NotImplementedError(f"{name} is not implemented for complex numbers, but got {value.dtype}")
+
+
 def floating(tensor):
-    """The tensor itself if it has floats, or else its numbers in the default dtype."""
-    return tensor if tensor.is_floating_point() else tensor.to(rt.get_default_dtype())
+    """The tensor itself if it has floats or complex numbers, or else its numbers in the default dtype."""
+    return tensor if inexact(tensor) else tensor.to(rt.get_default_dtype())
+
+
+HALVES = {"float16": "float32", "bfloat16": "float32", "complex32": "complex64"}
 
 
 def in_single(function):
@@ -132,16 +160,17 @@ def in_single(function):
     def call(*args, **options):
         input = args[0] if args else next(iter(options.values()), None)
         dtype = input.dtype if isinstance(input, Tensor) else None
-        if dtype not in ("float16", "bfloat16") or options.get("dtype") is not None:
+        if dtype not in HALVES or options.get("dtype") is not None:
             return function(*args, **options)
-        tensors = [value for value in (*args, *options.values()) if isinstance(value, Tensor) and value.is_floating_point()]
+        tensors = [value for value in (*args, *options.values()) if isinstance(value, Tensor) and inexact(value)]
         if any(value.dtype != dtype for value in tensors):
             return function(*args, **options)
         convert = lambda value, before, after: value.to(after) if isinstance(value, Tensor) and value.dtype == before else value  # noqa: E731
-        args = [convert(value, dtype, "float32") for value in args]
+        single = HALVES[dtype]
+        args = [convert(value, dtype, single) for value in args]
         # `out` gets the finished result, so it has to stay the same tensor.
-        result = function(*args, **{name: value if name == "out" else convert(value, dtype, "float32") for name, value in options.items()})
-        return convert(result, "float32", dtype)
+        result = function(*args, **{name: value if name == "out" else convert(value, dtype, single) for name, value in options.items()})
+        return convert(result, "float32", "float16") if dtype == "complex32" and not result.is_complex() else convert(result, single, dtype)
 
     return call
 
@@ -215,7 +244,7 @@ def leaves(data, shape, depth, found, dtypes, typed=False):
             raise ValueError("expected sequences of equal length: the data is ragged")
         found.append(data)
         if not typed:
-            dtypes.add("bool" if isinstance(data, bool) else "int64" if isinstance(data, numbers.Integral) else "default")
+            dtypes.add("bool" if isinstance(data, bool) else "int64" if isinstance(data, numbers.Integral) else "default" if isinstance(data, numbers.Real) else "complex")
         return
     if depth == 64:
         raise ValueError("too many dimensions")
@@ -254,15 +283,16 @@ def tensor(data, *, dtype=None, device=None, requires_grad=False, pin_memory=Fal
         shape, found, dtypes = [], [], set()
         leaves(data, shape, 0, found, dtypes)
         for value in found:
-            if not isinstance(value, (numbers.Real, bool)) and not hasattr(value, "__float__"):
+            if not isinstance(value, (numbers.Number, bool)) and not hasattr(value, "__float__"):
                 raise TypeError(f"new(): invalid data type '{type(value).__name__}'")
         if dtype is None:
-            names = {rt.get_default_dtype() if name not in DTYPES else name for name in dtypes}
+            default = rt.get_default_dtype()
+            names = {name if name in DTYPES else default.to_complex() if name == "complex" else default for name in dtypes}
             dtype = functools.reduce(rt.promote_types, sorted(names)) if found else rt.get_default_dtype()
         # PyTorch wraps negative numbers in the unsigned dtypes, but only ints, and not in uint64.
         if dtype.startswith("uint") and any(value < 0 and (dtype == "uint64" or not isinstance(value, numbers.Integral)) for value in found):
             raise RuntimeError(f"value cannot be converted to type {dtype} without overflow")
-        convert = bool if dtype == "bool" else float if "float" in dtype else int
+        convert = bool if dtype == "bool" else complex if "complex" in dtype else float if "float" in dtype else int
         result = Tensor([convert(value) for value in found], shape, dtype)
     return finish(result, device, requires_grad)
 
@@ -308,7 +338,12 @@ def eye(n, m=None, *, dtype=None, device=None, requires_grad=False):
 def linspace(start, end, steps, *, dtype=None, device=None, requires_grad=False):
     if steps < 0:
         raise RuntimeError("number of steps must be non-negative")
-    dtype = as_dtype(dtype) or rt.get_default_dtype()
+    some_complex = any(isinstance(value, complex) or isinstance(value, Tensor) and value.is_complex() for value in (start, end))
+    dtype = as_dtype(dtype) or (rt.get_default_dtype().to_complex() if some_complex else rt.get_default_dtype())
+    if DTYPES[dtype].is_complex:
+        start, end = complex(start), complex(end)
+        parts = [linspace(*ends, steps, dtype="float64") for ends in ((start.real, end.real), (start.imag, end.imag))]
+        return finish(rt.complex(*parts).to(dtype), device, requires_grad)
     whole = not DTYPES[dtype].is_floating_point
     if whole:
         start, end = int(start), int(end)
@@ -376,6 +411,8 @@ def to_numpy(self, *, force=False):
     """A copy: unlike in PyTorch, later changes to the array do not reach the tensor."""
     if self.requires_grad and not force:
         raise RuntimeError("Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead.")
+    if self.dtype == "complex32":
+        raise TypeError("NumPy has no complex32. Convert the tensor first, for example with tensor.cfloat()")
     if self.dtype == "bfloat16":
         raise TypeError("NumPy has no bfloat16. Convert the tensor first, for example with tensor.float()")
     return self.detach().__array__()
@@ -447,13 +484,23 @@ def tensor_any(self, dim=None, keepdim=False):
     return flags(self, (self != 0).to("int64").amax(dim, keepdim) != 0)
 
 
+def kind_of_norm(name, input, dtype):
+    """`dtype`, or an error if only one of it and the input is complex."""
+    dtype = as_dtype(dtype)
+    if dtype.is_complex != input.is_complex():
+        kinds = "complex for complex" if input.is_complex() else "real for real"
+        raise RuntimeError(f"{name}: dtype should be {kinds} inputs, but got {dtype}")
+    return dtype
+
+
 @in_single
 def norm(self, p=2, dim=None, keepdim=False, *, dtype=None):
-    if not self.is_floating_point():
+    if not inexact(self):
         raise RuntimeError(f"linalg.vector_norm: Expected a floating point or complex tensor as input. Got {self.dtype}")
-    x = self if dtype is None else self.to(dtype)
+    x = self if dtype is None else self.to(kind_of_norm("linalg.vector_norm", self, dtype))
     if p == "nuc":
         return rt.linalg.matrix_norm(x, p, tuple(range(x.ndim)) if dim is None else dim, keepdim)
+    x = x.abs() if x.is_complex() else x
     p = 2 if p in (None, "fro") else p
     if p in (math.inf, -math.inf):
         return x.abs().amax(dim, keepdim) if p > 0 else x.abs().amin(dim, keepdim)
@@ -526,6 +573,9 @@ def random_fill(create, normal):
             raise RuntimeError(f"normal expects std >= 0.0, but found std {second}")
         if not normal and first > second:
             raise RuntimeError(f"uniform_ expects to return a [from, to) range, but found from={first} > to={second}")
+        if self.is_complex():
+            fill(self.view_as_real(), first, second / math.sqrt(2) if normal else second, generator)
+            return self
         # PyTorch computes a few normal numbers in float64, whatever the dtype.
         few = normal and self.numel() < 16
         numbers = create(tuple(self.shape), dtype="float64" if few else self.dtype, generator=generator)
@@ -578,8 +628,8 @@ def install():
         "cpu": lambda self, memory_format=None: self, "cuda": not_available, "max": extremum("max"), "min": extremum("min"), "var": spread(False),
         "std": spread(True), "sort": tensor_sort, "argsort": lambda self, dim=-1, descending=False, stable=False: self._sort(dim, descending)[1],
         "topk": topk, "all": tensor_all, "any": tensor_any, "isnan": lambda self: self != self, "norm": norm,
-        "isinf": lambda self: self.abs() == math.inf if self.is_floating_point() else rt.zeros_like(self, dtype="bool"),
-        "isfinite": lambda self: self.abs() < math.inf if self.is_floating_point() else rt.ones_like(self, dtype="bool"),
+        "isinf": lambda self: self.abs() == math.inf if inexact(self) else rt.zeros_like(self, dtype="bool"),
+        "isfinite": lambda self: self.real.isfinite() & self.imag.isfinite() if self.is_complex() else self.abs() < math.inf if self.is_floating_point() else rt.ones_like(self, dtype="bool"),
         "logical_not": lambda self: self == 0, "logical_and": lambda self, other: (self != 0) & (other != 0),
         "logical_or": lambda self, other: (self != 0) | (other != 0), "expand_as": lambda self, other: self.expand(other.shape),
         "view_as": lambda self, other: self.view(other.shape), "reshape_as": lambda self, other: self.reshape(other.shape),
@@ -587,6 +637,7 @@ def install():
         "reciprocal": lambda self: 1 / self, "add_": add_, "sub_": sub_, "mul_": mul_, "div_": div_, "fill_": fill_, "copy_": copy_,
         "zero_": lambda self: fill_(self, 0), "clamp_": clamp_, "normal_": random_fill(rt.randn, True), "uniform_": random_fill(rt.rand, False),
         "split": split, "chunk": chunk, "is_floating_point": lambda self: self.dtype.is_floating_point,
+        "is_complex": lambda self: self.dtype.is_complex,
         "new_tensor": lambda self, data, **options: tensor(data, **{"dtype": self.dtype, **options}),
         "new_zeros": lambda self, *size, **options: rt.zeros(*size, **{"dtype": self.dtype, **options}),
         "new_ones": lambda self, *size, **options: rt.ones(*size, **{"dtype": self.dtype, **options}),
@@ -624,7 +675,7 @@ def isclose(input, other, rtol=1e-5, atol=1e-8, equal_nan=False):
         raise RuntimeError("rtol and atol must be greater than or equal to zero")
     if input.dtype == "bool":
         return input == other
-    if not input.is_floating_point():
+    if not inexact(input):
         input, other = input.long(), other.long()  # The difference may not fit in the dtype.
     close = (input == other) | (((input - other).abs() <= atol + (rtol * other).abs()) & other.isfinite())
     return close | (input.isnan() & other.isnan()) if equal_nan else close

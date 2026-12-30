@@ -369,8 +369,9 @@ def test_numpy():
         with pytest.raises(RuntimeError, match="detach"):
             tensor.numpy()
         assert tensor.detach().cpu().numpy().sum() == 2
-    with pytest.raises(TypeError, match="complex64.*astype"):
-        rustorch.from_numpy(numpy.zeros(2, "complex64"))
+        assert lib.from_numpy(numpy.array([1j, 2], "complex64")).tolist() == [1j, 2]
+    with pytest.raises(TypeError, match="datetime64"):
+        rustorch.from_numpy(numpy.zeros(2, "datetime64[s]"))
 
 
 class Numbers:
@@ -446,8 +447,8 @@ def test_files_cannot_run_code(tmp_path):
     torch.save({"a": print}, path)
     with pytest.raises(Exception, match="not allowed"):
         rustorch.load(path)
-    torch.save(torch.ones(2, dtype=torch.complex64), path)
-    with pytest.raises(TypeError, match="ComplexFloatStorage"):
+    torch.save(torch.quantize_per_tensor(torch.ones(2), 0.1, 0, torch.qint8), path)
+    with pytest.raises(Exception, match="not allowed|QInt8Storage"):
         rustorch.load(path)
     path.write_bytes(b"something else")
     with pytest.raises(RuntimeError, match="not a file"):

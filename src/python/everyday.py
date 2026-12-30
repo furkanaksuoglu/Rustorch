@@ -3,10 +3,9 @@
 import math
 import sys
 import types
-import warnings
 
 import rustorch._native as rt
-from rustorch import _blocks, _checkpoint, _data, _derivatives, _distributions, _functional, _functions, _gradients, _helpers, _layers, _linalg, _special, _modules, _operations, _optim, _sequences, _spectral, _tensors
+from rustorch import _blocks, _checkpoint, _data, _derivatives, _dispatch, _distributions, _functional, _functions, _gradients, _helpers, _layers, _linalg, _special, _modules, _operations, _optim, _sequences, _sparse, _spectral, _tensors, _testing
 from rustorch._files import load, save
 from rustorch._tensors import no_grad, submodule
 
@@ -56,56 +55,6 @@ def set_default_dtype(d):
     rt._set_default_dtype(d)
 
 
-class Autocast(_tensors.GradMode):
-    """Only the switched off form, which changes nothing."""
-
-    def __init__(self, device_type="cuda", dtype=None, enabled=True, cache_enabled=None):
-        if enabled and device_type != "cpu":
-            warnings.warn(f"User provided device_type of '{device_type}', but CUDA is not available. Disabling", stacklevel=2)
-        elif enabled:
-            raise NotImplementedError("autocast on the CPU is not supported. Convert the model and its input with .bfloat16(), or use enabled=False")
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *error):
-        pass
-
-    def __call__(self, function):
-        return function
-
-
-class GradScaler:
-    """Without a GPU, PyTorch also switches the scaling off."""
-
-    def __init__(self, device="cuda", **options):
-        pass
-
-    def scale(self, outputs):
-        return outputs
-
-    def unscale_(self, optimizer):
-        pass
-
-    def step(self, optimizer, *args, **options):
-        return optimizer.step(*args, **options)
-
-    def update(self, new_scale=None):
-        pass
-
-    def is_enabled(self):
-        return False
-
-    def get_scale(self):
-        return 1.0
-
-    def state_dict(self):
-        return {}
-
-    def load_state_dict(self, state_dict):
-        pass
-
-
 def install():
     for name, value in {**{name: name for name in _tensors.DTYPES}, **_tensors.SHORT_NAMES}.items():
         setattr(rt, name, _tensors.DTYPES[value])
@@ -139,7 +88,7 @@ def install():
 
     for name in ("SGD", "Adam", "AdamW"):
         getattr(_optim, name).native = getattr(rt.optim, name)
-    add(rt.optim, "Optimizer SGD Adam AdamW RMSprop Adagrad Adadelta Adamax NAdam RAdam ASGD Rprop Adafactor Muon LBFGS", vars(_optim))
+    add(rt.optim, "Optimizer SGD Adam AdamW RMSprop Adagrad Adadelta Adamax NAdam RAdam ASGD Rprop Adafactor Muon LBFGS SparseAdam", vars(_optim))
     schedules = "LRScheduler LambdaLR StepLR MultiStepLR ExponentialLR LinearLR CosineAnnealingLR OneCycleLR ReduceLROnPlateau"
     schedules += " ConstantLR PolynomialLR MultiplicativeLR CosineAnnealingWarmRestarts SequentialLR ChainedScheduler CyclicLR"
     add(submodule("optim.lr_scheduler"), schedules, vars(_optim))
@@ -158,15 +107,19 @@ def install():
     submodule("backends")
     submodule("backends.mps", **never)
     submodule("backends.cudnn", **never, benchmark=False, deterministic=False, enabled=False)
-    amp = submodule("amp", autocast=Autocast, GradScaler=GradScaler)
-    submodule("cuda.amp", autocast=lambda enabled=True, **options: Autocast("cuda", enabled=enabled), GradScaler=GradScaler)
+    _dispatch.install()
     rt.cuda.synchronize, rt.cuda.memory_allocated, rt.cuda.max_memory_allocated = lambda device=None: None, lambda device=None: 0, lambda device=None: 0
-    rt.autocast = amp.autocast
     submodule("version", cuda=None)
     modules = submodule("nn.modules", **{name: value for name, value in vars(rt.nn).items() if isinstance(value, type)})
     for name in "conv batchnorm linear loss pooling activation container dropout normalization module padding sparse rnn transformer".split():
         setattr(modules, name, modules)
         sys.modules[f"rustorch.nn.modules.{name}"] = modules
+    for name in ("parameter", "buffer", "module"):
+        setattr(modules, f"register_module_{name}_registration_hook", _layers.for_all_plain(name))
+    modules.register_module_forward_pre_hook, modules.register_module_forward_hook = _layers.for_all_plain("before"), _layers.for_all("after")
+    modules.register_module_full_backward_pre_hook = _layers.for_all_plain("before_backward")
+    modules.register_module_full_backward_hook = _layers.for_all_plain("backward", "old_backward")
+    modules.register_module_backward_hook = _layers.for_all_plain("old_backward", "backward")
     modules._BatchNorm, modules._ConvNd = _layers.BatchNorm, (rt.nn.Conv2d, rt.nn.ConvTranspose2d)
     rt.optim.lr_scheduler._LRScheduler = rt.optim.lr_scheduler.LRScheduler
     rt.__version__ = "0.1.0"
@@ -185,15 +138,18 @@ def install():
     for dtype, name in _operations.TYPES.items():
         if "Complex" not in name:
             setattr(rt, name, tensor_type(name, dtype))
-    rt.strided, rt.contiguous_format, rt.preserve_format, rt.channels_last = "torch.strided", "contiguous", "preserve", "channels_last"
+    rt.contiguous_format, rt.preserve_format, rt.channels_last = "contiguous", "preserve", "channels_last"
     _derivatives.install()
     _functions.install()
     _linalg.install()
     _special.install()
     _spectral.install()
     _distributions.install()
+    _sparse.install()
+    _testing.install()
     _modules.refuse_uninitialized()
     name_functions()
+    _dispatch.replace_functions()
     # `rustorch.nothing` then says where to look.
     rt.__getattr__ = missing("rustorch")
     rt.nn.__getattr__, rt.nn.functional.__getattr__ = missing("rustorch.nn"), missing("rustorch.nn.functional")

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — Sparse tensors and mixed precision
+
+- Sparse tensors in all layouts of PyTorch: `sparse_coo_tensor`, `sparse_csr_tensor`, `sparse_csc_tensor`, `sparse_bsr_tensor`, `sparse_bsc_tensor`, `to_sparse`, `to_dense`, `coalesce` and `sparse_mask`; arithmetic, products with dense and sparse matrices, sums, `cat`, `stack`, indexing and other functions; `rustorch.sparse` with `mm`, `sum`, `softmax`, `addmm`, `sampled_addmm` and `spdiags`. They have gradients, and can be saved in `.pt` files. A function that cannot work with them raises an error.
+- `Embedding` and `embedding_bag` with `sparse=True`, and `gather` with `sparse_grad=True`, give sparse gradients. `optim.SparseAdam`, `SGD` and `Adagrad` use them, and only touch the rows that have a gradient.
+- `amp.autocast` on the CPU with `bfloat16` and `float16`, also as a decorator, with PyTorch's choice of the type for each function, and `amp.GradScaler`. `utils.checkpoint` keeps the settings.
+- Hooks for all modules at once: `nn.modules.module.register_module_forward_hook`, `register_module_forward_pre_hook`, `register_module_full_backward_hook` and the others.
+- `rustorch.testing` with `assert_close`, `assert_allclose` and `make_tensor`.
+- **Changed:** `Embedding(sparse=True)` gave a normal gradient before, and now gives a sparse one.
+- Fixed: `Conv3d` starts with the same weights as in PyTorch for the same `manual_seed`. `isclose` of `bool` tensors ignored `rtol` and `atol`.
+- Different from PyTorch 2.9.1: positions outside of a sparse tensor are always an error, not only with `check_invariants=True`. Some functions also work with layouts where PyTorch raises an error. The gradient of `sparse.softmax` for a negative `dim` is the right one. A product of two sparse matrices also works for `csr` without Intel's MKL.
+- Also different: the gradient of a sparse tensor that is not coalesced is a copy, so changing it in place is an error; set `x.grad = ...` instead. A gradient with positions that its sparse tensor does not have is an error, too. `autocast` is off inside of `backward`, also in your own hooks and functions there.
+- After a program has made its first sparse tensor or used `autocast`, each function call takes about half a microsecond longer.
+- Missing: `sparse.spsolve`, semi-structured sparse tensors, and `testing.FileCheck`.
+
 ## Unreleased — Complex numbers and Fourier transforms
 
 - Tensors can be `complex64` and `complex128`, with PyTorch's rules for mixed types, and gradients. Nearly all functions that have a meaning for complex numbers take them; the others, such as `max` and `sort`, raise an error. `complex32` works, too, but is rounded much more.
@@ -27,7 +41,7 @@
 - Also different: `no_grad` inside of `func.jvp`, `jacfwd`, `hessian`, `linearize` or a `dual_level` is an error, because the tangents need the graph here. PyTorch still computes them. Dual tensors have `requires_grad=True`. `mark_dirty` is an error for a tensor whose memory another tensor shares.
 - Fixed: a tensor keeps its hooks, and its graph still reaches it, after `x.data = y` with the same shape and type. `x.grad = None` also works for a result after `retain_grad`.
 - `vmap` is a loop here, so it is not faster than one. `jacrev`, `jacfwd` and `hessian` run once for each number of the result, and forward mode uses two backward runs. The results are the same, but large ones take longer than in PyTorch. `vmap` cannot run over 0 parts.
-- Missing: hooks for all modules at once (`register_module_forward_hook` and similar) and selective checkpoints.
+- Missing: selective checkpoints.
 
 ## Unreleased — Distributions and special functions
 

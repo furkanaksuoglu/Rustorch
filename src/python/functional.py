@@ -614,14 +614,33 @@ def gumbel_softmax(logits, tau=1, hard=False, eps=1e-10, dim=-1):
 
 
 def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False):
-    """The rows of `weight`. The row `padding_idx` gets no gradient. `sparse` is accepted, but the gradient is a normal tensor."""
+    """The rows of `weight`. The row `padding_idx` gets no gradient. With `sparse`, the gradient only has the rows that were used."""
     if max_norm is not None:
         embedding_renorm_(weight, input, max_norm, norm_type)
+    if sparse and tracked(weight):
+        return sparse_embedding(input, weight, padding_idx, scale_grad_by_freq)
     if not scale_grad_by_freq:
         return plain_embedding(input, weight, padding_idx)
     result = plain_embedding(input, weight, padding_idx)
     counts = input.reshape(-1).bincount(minlength=weight.shape[0])[input].unsqueeze(-1).to(weight.dtype)
     return result.detach()._with_gradient_of(result / counts)
+
+
+def sparse_embedding(input, weight, padding_idx, scale_grad_by_freq):
+    shape, kept = tuple(weight.shape), rt._keep(input)
+    result = plain_embedding(input, weight.detach(), padding_idx)
+
+    def backward(gradient):
+        if scale_grad_by_freq:
+            raise RuntimeError("embedding: scale_grad_by_freq is not supported with sparse gradients")
+        rows = kept().reshape(-1).to("int64")
+        values = gradient.reshape(rows.shape[0], *shape[1:])
+        if padding_idx is not None:
+            used = rows != padding_idx % shape[0]
+            rows, values = rows[used], values[used]
+        return [rt.sparse_coo_tensor(rows[None], values, shape)]
+
+    return result._with_backward([weight], backward, "EmbeddingBackward0")
 
 
 def embedding_renorm_(weight, indices, max_norm, norm_type):
@@ -636,7 +655,7 @@ def embedding_bag(
     include_last_offset=False, padding_idx=None,
 ):
     """The sum, the average or the largest of several rows of `weight`."""
-    return bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mode, per_sample_weights, include_last_offset, padding_idx)[0]
+    return bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mode, per_sample_weights, include_last_offset, padding_idx, sparse)[0]
 
 
 def top_embedding_bag(
@@ -645,10 +664,10 @@ def top_embedding_bag(
     """`rustorch.embedding_bag`, which also returns the bag of each row, the sizes of the bags and the rows with the largest numbers."""
     padding_idx = None if padding_idx == -1 else padding_idx
     mode = ("sum", "mean", "max")[mode]
-    return bags_of(indices, weight, offsets, None, 2, scale_grad_by_freq, mode, per_sample_weights, include_last_offset, padding_idx)
+    return bags_of(indices, weight, offsets, None, 2, scale_grad_by_freq, mode, per_sample_weights, include_last_offset, padding_idx, sparse)
 
 
-def bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mode, per_sample_weights, include_last_offset, padding_idx):
+def bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mode, per_sample_weights, include_last_offset, padding_idx, sparse):
     if mode not in ("sum", "mean", "max"):
         raise ValueError("mode has to be one of sum, mean or max")
     if weight.dtype == "int64" and input.is_floating_point():
@@ -657,6 +676,8 @@ def bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mod
         raise NotImplementedError(f"embedding_bag: per_sample_weights was not None. per_sample_weights is only supported for mode='sum' (got mode='{mode}').")
     if per_sample_weights is not None and per_sample_weights.shape != input.shape:
         raise ValueError(f"embedding_bag: If per_sample_weights ({list(per_sample_weights.shape)}) is not None, then it must have the same shape as the input ({list(input.shape)})")
+    if mode == "max" and sparse:
+        raise ValueError("max mode does not support sparse weights")
     if mode == "max" and scale_grad_by_freq:
         raise RuntimeError("embedding_bag: scaling gradients by the frequency is not supported with mode='max'")
     if input.ndim == 2:
@@ -686,7 +707,7 @@ def bags_of(input, weight, offsets, max_norm, norm_type, scale_grad_by_freq, mod
         kept = input != padding_idx % weight.shape[0]
         input, owners = input[kept], owners[kept]
         per_sample_weights = None if per_sample_weights is None else per_sample_weights[kept]
-    rows, dtype = embedding(input, weight, None, max_norm, norm_type, scale_grad_by_freq), weight.dtype
+    rows, dtype = embedding(input, weight, None, max_norm, norm_type, scale_grad_by_freq, sparse), weight.dtype
     if dtype in ("float16", "bfloat16"):
         # Only the results round.
         rows, weight = rows.float(), weight.float()

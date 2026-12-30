@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) mod autograd;
 mod nn;
+mod sparse;
 
 /// How the errors for missing derivatives start.
 const MISSING: &str = "the derivative for ";
@@ -1124,7 +1125,8 @@ impl Tensor {
                 "only the data of a leaf can be replaced, not that of a result",
             ));
         }
-        if tensor.shape == target.shape && tensor.dtype() == target.dtype() {
+        let sparse = tensor.is_sparse() || target.is_sparse();
+        if tensor.shape == target.shape && tensor.dtype() == target.dtype() && !sparse {
             // The same leaf, with its gradient and hooks.
             tensor.node = target.node.clone();
             if let Some(node) = &tensor.node {
@@ -1137,6 +1139,7 @@ impl Tensor {
         tensor.set_requires_grad(target.requires_grad())?;
         if let Some(gradient) = gradient
             && gradient.shape == tensor.shape
+            && !sparse
         {
             tensor.keep_grad(gradient.to(tensor.dtype())?)?;
         }
@@ -2843,6 +2846,14 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_set_generator_state, module)?)?;
     module.add_class::<autograd::GradNode>()?;
     module.add_function(wrap_pyfunction!(autograd::_node, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_sparse, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_layout, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_parts, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_set_parts, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_coordinates, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_sum_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_sparse_matmul, module)?)?;
+    module.add_function(wrap_pyfunction!(sparse::_add_to_rows, module)?)?;
     module.add_function(wrap_pyfunction!(autograd::_run_backward, module)?)?;
     module.add_function(wrap_pyfunction!(autograd::_join_results, module)?)?;
     module.add_function(wrap_pyfunction!(autograd::_keep, module)?)?;
@@ -2857,6 +2868,7 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodules(module)?;
     module.add_class::<PyGenerator>()?;
     module.add_function(wrap_pyfunction!(nn::_size_pair, module)?)?;
+    module.add_function(wrap_pyfunction!(nn::_use_hooks_for_all, module)?)?;
     module.add_function(wrap_pyfunction!(nn::_random_parameters, module)?)?;
     // Names that only combine the ones above. They import the module that is being made.
     let py = module.py();
@@ -2880,6 +2892,9 @@ fn rustorch(module: &Bound<'_, PyModule>) -> PyResult<()> {
         ("modules", include_str!("python/modules.py")),
         ("helpers", include_str!("python/helpers.py")),
         ("derivatives", include_str!("python/derivatives.py")),
+        ("dispatch", include_str!("python/dispatch.py")),
+        ("sparse", include_str!("python/sparse.py")),
+        ("testing", include_str!("python/testing.py")),
         ("checkpoint", include_str!("python/checkpoint.py")),
         ("optim", include_str!("python/optim.py")),
         ("data", include_str!("python/data.py")),

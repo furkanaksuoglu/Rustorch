@@ -77,6 +77,8 @@ class Optimizer:
     # Whether the tensors that it remembers have the shape of the parameter.
     same_shapes = True
     complex = True
+    # Whether `update` can use sparse gradients.
+    sparse = False
 
     register_step_pre_hook, register_step_post_hook = hook_adder("before"), hook_adder("after")
     register_state_dict_pre_hook, register_state_dict_post_hook = hook_adder("save"), hook_adder("saved")
@@ -225,6 +227,8 @@ class Optimizer:
                     for param in group["params"]:
                         if param.grad is None:
                             continue
+                        if param.grad.layout != rt.strided and not self.sparse:
+                            raise RuntimeError(f"{type(self).__name__} does not support sparse gradients")
                         if param.is_complex():
                             self.update_parts(param, self.state[param], options)
                         else:
@@ -419,6 +423,8 @@ class RMSprop(Optimizer):
 
 
 class Adagrad(Optimizer):
+    sparse = True
+
     def __init__(
         self, params, lr=1e-2, lr_decay=0, weight_decay=0, initial_accumulator_value=0, eps=1e-10, foreach=None, *, maximize=False,
         differentiable=False, fused=None,
@@ -432,9 +438,65 @@ class Adagrad(Optimizer):
 
     def update(self, param, grad, state, group):
         step = count(state, param, "sum")
+        if grad.layout != rt.strided:
+            return self.update_rows(param, grad, state, group, group["lr"] / (1 + (step - 1) * group["lr_decay"]))
         grad = decayed(param, grad, group)
         state["sum"].add_(grad * grad)
         param.sub_(grad / (state["sum"].sqrt() + group["eps"]), alpha=group["lr"] / (1 + (step - 1) * group["lr_decay"]))
+
+
+    def update_rows(self, param, grad, state, group, rate):
+        if group["weight_decay"]:
+            raise RuntimeError("weight_decay option is not compatible with sparse gradients")
+        grad = (-grad if group["maximize"] else grad).coalesce()
+        state["sum"].add_(grad.pow(2))
+        param.add_(with_values(grad, grad.values() / (values_at(state["sum"], grad).sqrt() + group["eps"])), alpha=-rate)
+
+
+def with_values(grad, values):
+    """The same positions as in the coalesced `grad` with other values."""
+    return rt.sparse_coo_tensor(grad.indices(), values, grad.shape, is_coalesced=True)
+
+
+def values_at(tensor, grad):
+    return tensor.sparse_mask(grad)._values()
+
+
+class SparseAdam(Optimizer):
+    """Adam for sparse gradients. It only changes the averages and the parameters where a gradient has a value."""
+
+    sparse = True
+
+    def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, maximize=False):
+        if isinstance(lr, Tensor) and lr.numel() != 1:
+            raise ValueError("Tensor lr must be 1-element")
+        for name, value in (("learning rate", lr), ("epsilon value", eps)):
+            if not 0.0 < value:
+                raise ValueError(f"Invalid {name}: {value}")
+        super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "maximize": maximize})
+        for wrong, message in (
+            (lambda param: param.layout != rt.strided, "Sparse params at indices {}: SparseAdam requires dense parameter tensors"),
+            (Tensor.is_complex, "Complex params at indices {}: SparseAdam does not support complex parameters"),
+        ):
+            places = [[index, place] for index, group in enumerate(self.param_groups) for place, param in enumerate(group["params"]) if wrong(param)]
+            if places:
+                raise ValueError(message.format(places))
+
+    def update(self, param, grad, state, group):
+        if not grad.is_sparse:
+            raise RuntimeError("SparseAdam does not support dense gradients, please consider Adam instead")
+        if not state:
+            state.update(step=0, exp_avg=rt.zeros_like(param), exp_avg_sq=rt.zeros_like(param))
+        state["step"] += 1
+        grad, (first, second) = (-grad if group["maximize"] else grad).coalesce(), group["betas"]
+        values, averages = grad.values(), []
+        for name, new, keep in (("exp_avg", values, first), ("exp_avg_sq", values * values, second)):
+            old = values_at(state[name], grad)
+            change = (new - old) * (1 - keep)
+            state[name].add_(with_values(grad, change))
+            averages.append(old + change)
+        rate = group["lr"] * math.sqrt(1 - second ** state["step"]) / (1 - first ** state["step"])
+        param.add_(with_values(grad, averages[0] / (averages[1].sqrt() + group["eps"])), alpha=-rate)
 
 
 class Adadelta(Optimizer):

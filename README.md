@@ -102,10 +102,10 @@ cargo run --release --example edits
 
 | | Works | Missing |
 |---|---|---|
-| Layers | the layers, losses and functions of `torch.nn`: for example `Linear`, convolutions, pooling and padding in 1 to 3 dimensions, all normalizations, `Embedding`, `LSTM`, `GRU`, `RNN` with packed sequences, `MultiheadAttention`, `Transformer`, lazy layers, `CTCLoss`; `nn.init`; `nn.utils` with pruning and parametrizations; your own `Module` classes with hooks, also for gradients | hooks for all modules at once |
-| Training | gradients, also of gradients; your own `autograd.Function`; hooks of tensors; `func` with `grad`, `vmap`, `jacrev`, `hessian` and others; `gradcheck`; `utils.checkpoint`; all optimizers of `torch.optim` except one, such as `SGD`, `AdamW`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping | `amp.autocast`, `SparseAdam` |
+| Layers | the layers, losses and functions of `torch.nn`: for example `Linear`, convolutions, pooling and padding in 1 to 3 dimensions, all normalizations, `Embedding`, `LSTM`, `GRU`, `RNN` with packed sequences, `MultiheadAttention`, `Transformer`, lazy layers, `CTCLoss`; `nn.init`; `nn.utils` with pruning and parametrizations; your own `Module` classes with hooks, also for gradients and for all modules at once | |
+| Training | gradients, also of gradients; your own `autograd.Function`; hooks of tensors; `func` with `grad`, `vmap`, `jacrev`, `hessian` and others; `gradcheck`; `utils.checkpoint`; `amp.autocast` and `GradScaler` on the CPU; all optimizers of `torch.optim`, such as `SGD`, `AdamW`, `SparseAdam`, `LBFGS` and `Muon`, all learning rate schedules, averages of models (`swa_utils`), gradient clipping; `rustorch.testing` | training on several computers |
 | Data | `Dataset`, `DataLoader`, samplers, `random_split`, NumPy arrays | `torchvision`; `num_workers` is accepted, but the samples are loaded in one process |
-| Tensors | all number types of PyTorch except the quantized ones: `bool`, `int8` to `int64`, `uint8` to `uint64`, `float16`, `bfloat16`, `float32`, `float64`, `complex32`, `complex64`, `complex128`; more than 560 functions, most of them also as methods and in place; all of `linalg`, `fft`, `special` and `distributions`; `stft` | sparse and quantized tensors |
+| Tensors | all number types of PyTorch except the quantized ones: `bool`, `int8` to `int64`, `uint8` to `uint64`, `float16`, `bfloat16`, `float32`, `float64`, `complex32`, `complex64`, `complex128`; more than 560 functions, most of them also as methods and in place; all of `linalg`, `fft`, `special` and `distributions`; `stft`; sparse tensors in the layouts `coo`, `csr`, `csc`, `bsr` and `bsc` | quantized tensors; semi-structured sparse tensors |
 | Files | `rustorch.save` and `rustorch.load` in PyTorch's `.pt` format, for tensors and `state_dict`s; `safetensors` | whole pickled models, `jit`, `onnx` |
 | Devices | CPU, with several threads | GPU |
 
@@ -125,6 +125,7 @@ Something that is missing raises an error; it is not left out silently. These th
 - `as_strided` makes a copy if its elements overlap.
 - `func.vmap` calls the function once for each part, so it is as fast as a loop.
 - A hook of a tensor that uses this tensor itself, or the model that it belongs to, keeps it in memory until the hook is removed.
+- Positions outside of a sparse tensor are always an error. `pow` and division by 0 treat the elements that a sparse tensor leaves out as 0, as in PyTorch.
 - `no_grad` inside of a function for `func.jvp`, `jacfwd` or `hessian` is an error.
 
 The [changelog](https://github.com/furkanaksuoglu/Rustorch/blob/main/CHANGELOG.md) lists smaller differences.

@@ -235,6 +235,8 @@ pub(crate) enum Rule {
     Assign(Region),
     /// Index tensors: the position of each result element in a contiguous input.
     Elements(Mutex<Option<Arc<Vec<usize>>>>),
+    /// `sum_rows`: the row of the result that each row of the input is added to.
+    SumRows(Mutex<Option<Arc<Vec<usize>>>>),
     /// `accumulate`: the position in the result that each added element belongs to.
     Accumulate(Mutex<Option<Arc<Vec<usize>>>>),
     /// `where`, `clamp`, `maximum` and `minimum`: each result element comes from one input.
@@ -275,6 +277,10 @@ impl Rule {
 
     pub(crate) fn rows(rows: Vec<usize>) -> Self {
         Self::Rows(Mutex::new(Some(Arc::new(rows))))
+    }
+
+    pub(crate) fn sum_rows(rows: Vec<usize>) -> Self {
+        Self::SumRows(Mutex::new(Some(Arc::new(rows))))
     }
 
     pub(crate) fn accumulate(offsets: Vec<usize>) -> Self {
@@ -912,6 +918,11 @@ impl Node {
         retain_graph: bool,
     ) -> Result<Vec<Option<Tensor>>, TensorError> {
         let recording = recording();
+        // Only `Embedding` and a few others make sparse gradients, which go to a leaf as they are.
+        let gradient = match gradient.is_sparse() {
+            true => gradient.to_dense()?,
+            false => gradient,
+        };
         // The rules below only combine recorded operations if these values are linked.
         let take = |saved: &Saved| take(saved, retain_graph);
         let take_inputs = |saved: &Saved| {
@@ -1204,6 +1215,11 @@ impl Node {
                     .write(|output| output.scatter_add(&offsets, &values))?;
                 vec![Some(result)]
             }
+            Rule::SumRows(rows) => {
+                let rows = take_saved(rows, retain_graph, Arc::clone)?;
+                let count = [rows.len()];
+                vec![Some(gradient.take_rows(rows.to_vec(), &count)?)]
+            }
             Rule::Accumulate(offsets) => {
                 let offsets = take_saved(offsets, retain_graph, Arc::clone)?;
                 let shape = &self.inputs[1].shape;
@@ -1392,6 +1408,9 @@ impl Node {
 impl Tensor {
     /// Whether operations on this tensor are recorded for `backward`.
     pub fn requires_grad(&self) -> bool {
+        if let Some(parts) = self.storage.parts() {
+            return lock(parts).values.requires_grad();
+        }
         self.node
             .as_ref()
             .is_some_and(|node| node.requires_grad.load(Ordering::Relaxed))
@@ -1399,6 +1418,9 @@ impl Tensor {
 
     /// Whether the tensor was created by the user rather than by a recorded operation.
     pub fn is_leaf(&self) -> bool {
+        if let Some(parts) = self.storage.parts() {
+            return lock(parts).values.is_leaf();
+        }
         self.node
             .as_ref()
             .is_none_or(|node| matches!(node.rule, Rule::Leaf(_)))
@@ -1406,6 +1428,9 @@ impl Tensor {
 
     /// Start or stop recording operations on this tensor, like `torch.Tensor.requires_grad_`.
     pub fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), TensorError> {
+        if let Some(parts) = self.storage.parts() {
+            return lock(parts).values.set_requires_grad(requires_grad);
+        }
         if !self.is_leaf() {
             if requires_grad {
                 return Ok(());
@@ -1439,6 +1464,10 @@ impl Tensor {
     /// The gradient that `backward` collected in this leaf. It shares the leaf's memory of
     /// it, so later `backward` calls and writes are visible.
     pub fn grad(&self) -> Option<Self> {
+        if let Some(parts) = self.parts() {
+            let gradient = parts.values.grad()?;
+            return self.gradient_from(&parts, gradient).ok();
+        }
         let node = self.node.as_ref()?;
         match &node.rule {
             Rule::Leaf(gradient) => lock(gradient).as_ref().map(Self::alias),
@@ -1454,6 +1483,9 @@ impl Tensor {
 
     /// Forget the collected gradient, like `t.grad = None`.
     pub fn clear_grad(&self) {
+        if let Some(parts) = self.parts() {
+            return parts.values.clear_grad();
+        }
         let Some(node) = &self.node else {
             return;
         };
@@ -1508,6 +1540,9 @@ impl Tensor {
 
     /// The same data without gradient recording; writes are visible in both tensors.
     pub fn detach(&self) -> Self {
+        if let Some(Ok(result)) = self.with_values(|values| Ok(values.detach())) {
+            return result;
+        }
         self.view_of(self.offset, self.shape.clone(), self.strides.clone())
     }
 
@@ -1767,7 +1802,9 @@ fn arrive(
         }
     };
     *place = Some(match place.take() {
-        Some(earlier) if recording() => earlier.add(&gradient)?,
+        Some(earlier) if recording() || earlier.is_sparse() || gradient.is_sparse() => {
+            earlier.joined(&gradient)?
+        }
         Some(earlier) => add_up(earlier, &gradient)?,
         None => gradient,
     });
@@ -2014,7 +2051,7 @@ fn collect_recorded(leaves: &[(Arc<Node>, Tensor)]) -> Result<(), TensorError> {
         {
             let earlier = lock(collected).as_ref().map(Tensor::alias);
             let total = match earlier {
-                Some(earlier) => earlier.add(gradient)?,
+                Some(earlier) => earlier.joined(gradient)?,
                 None => gradient.clone(),
             };
             totals.push((collected, total));
@@ -2046,9 +2083,12 @@ fn collect(leaves: &[(Arc<Node>, Tensor)]) -> Result<(), TensorError> {
                     gradient.shape, earlier.shape
                 )));
             }
+            Some(earlier) if earlier.is_sparse() => earlier.joined(gradient)?,
             // Added in place below, where nothing can fail any more.
-            Some(earlier) if earlier.owns_all(gradient.dtype()) => gradient.easy_to_add()?,
-            Some(earlier) => earlier.add(gradient)?,
+            Some(earlier) if earlier.owns_all(gradient.dtype()) => {
+                gradient.to_dense()?.easy_to_add()?
+            }
+            Some(earlier) => earlier.joined(gradient)?,
             None => gradient.snapshot()?,
         };
         updates.push((collected, total));
@@ -2057,8 +2097,8 @@ fn collect(leaves: &[(Arc<Node>, Tensor)]) -> Result<(), TensorError> {
         match &*collected {
             // Write into the tensor that `grad` returned before, as PyTorch does.
             Some(earlier) if earlier.owns_all(total.dtype()) => earlier.add_in_place(&total)?,
-            Some(earlier) => earlier.overwrite(total)?,
-            None => *collected = Some(total),
+            Some(earlier) if !earlier.is_sparse() => earlier.overwrite(total)?,
+            _ => *collected = Some(total),
         }
     }
     Ok(())
@@ -2182,7 +2222,7 @@ impl Node {
             .map(|x| x.as_ref().map(Tensor::alias));
         if let Some(earlier) = retained {
             let total = match earlier {
-                Some(earlier) => earlier.add(&gradient)?,
+                Some(earlier) => earlier.joined(&gradient)?,
                 None if recording() => gradient.alias(),
                 None => gradient.detach().clone(),
             };
@@ -2289,6 +2329,7 @@ impl Node {
             Rule::Averages(..) => "AvgPool2D",
             Rule::Assign(_) => return "CopySlices".into(),
             Rule::Elements(_) => "Index",
+            Rule::SumRows(_) => "IndexAdd",
             Rule::Accumulate(_) => "ScatterAdd",
             Rule::Select(_) => "Where",
             Rule::Join { new_dim: true, .. } => "Stack",

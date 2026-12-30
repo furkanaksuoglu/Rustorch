@@ -213,6 +213,7 @@ impl Node {
             | Rule::Missing(_)
             | Rule::Flat
             | Rule::Select(_)
+            | Rule::SumRows(_)
             | Rule::Join { .. } => return Ok(None),
             #[cfg(feature = "python")]
             Rule::Function(..) | Rule::Joint(..) | Rule::Part(_) | Rule::Bent => return Ok(None),

@@ -4,6 +4,7 @@ use crate::TensorError;
 use crate::complex::{self, Complex, Complex32, Complex64, Complex128};
 use crate::half::{Bf16, F16};
 use crate::products;
+use crate::sparse::Parts;
 use crate::threads::{
     Slots, collect, collect_rows, for_matrices, for_rows, get_num_threads, no_output, parts_of,
 };
@@ -663,9 +664,23 @@ pub(super) struct SharedStorage {
     // Writes never change these, so reading them needs no lock.
     dtype: DType,
     len: usize,
+    /// What a sparse tensor has in the place of elements.
+    parts: Option<Arc<Mutex<Parts>>>,
 }
 
 impl SharedStorage {
+    /// The memory of a sparse tensor, whose own `storage` is empty.
+    pub fn sparse(storage: Storage, parts: Mutex<Parts>) -> Self {
+        Self {
+            parts: Some(Arc::new(parts)),
+            ..storage.into()
+        }
+    }
+
+    pub fn parts(&self) -> Option<&Mutex<Parts>> {
+        self.parts.as_deref()
+    }
+
     pub fn dtype(&self) -> DType {
         self.dtype
     }
@@ -693,6 +708,7 @@ impl SharedStorage {
             data: Arc::clone(&self.data),
             dtype,
             len,
+            parts: self.parts.clone(),
         })
     }
 
@@ -700,7 +716,9 @@ impl SharedStorage {
     pub fn is_whole(&self, count: usize) -> bool {
         let parts = |dtype: DType, len: usize| if dtype.is_complex() { 2 * len } else { len };
         let data = self.data.read().unwrap_or_else(PoisonError::into_inner);
-        count == self.len && parts(self.dtype, count) == parts(data.dtype(), data.len())
+        self.parts.is_none()
+            && count == self.len
+            && parts(self.dtype, count) == parts(data.dtype(), data.len())
     }
 
     /// Gives the memory the type of this tensor.
@@ -725,6 +743,7 @@ impl SharedStorage {
                 data: data.upgrade()?,
                 dtype,
                 len,
+                parts: None,
             })
         }
     }
@@ -771,6 +790,7 @@ impl From<Arc<Storage>> for SharedStorage {
             dtype: storage.dtype(),
             len: storage.len(),
             data: Arc::new(RwLock::new(storage)),
+            parts: None,
         }
     }
 }
@@ -2935,6 +2955,54 @@ macro_rules! keep_dtype {
     };
 }
 
+/// Adds each row of `values` to the row of `output` that `rows` names.
+fn add_each_row<T: Arith>(output: &mut [T], values: &[T], rows: &[usize], width: usize) {
+    for (index, &row) in rows.iter().enumerate() {
+        let sums = output[row * width..(row + 1) * width].iter_mut();
+        for (sum, &value) in sums.zip(&values[index * width..(index + 1) * width]) {
+            *sum = Arith::add(*sum, value);
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+/// A sparse matrix by rows: the values of row `i` are at `starts[i]..starts[i + 1]`.
+pub(super) struct SparseRows {
+    pub starts: Vec<usize>,
+    /// The column of each value, and where it is in memory.
+    pub places: Vec<(usize, usize)>,
+}
+
+/// The product of a sparse matrix and a dense one with `width` columns.
+#[cfg(feature = "python")]
+fn sparse_products<T: Arith>(
+    rows: &SparseRows,
+    values: &[T],
+    dense: &[T],
+    width: usize,
+) -> Result<Vec<T>, TensorError> {
+    let height = rows.starts.len() - 1;
+    let mut output = reserve_zeroed::<T>(height * width)?;
+    let grain = PRODUCTS.saturating_mul(height) / rows.places.len().max(1);
+    for_rows(
+        (&mut output, width),
+        no_output(),
+        grain.max(1),
+        |first, output, _| {
+            for (row, output) in output.chunks_mut(width).enumerate() {
+                let places = rows.starts[first + row]..rows.starts[first + row + 1];
+                for &(column, place) in &rows.places[places] {
+                    let (value, line) = (values[place], &dense[column * width..][..width]);
+                    for (sum, &other) in output.iter_mut().zip(line) {
+                        *sum = Arith::add(*sum, Arith::mul(value, other));
+                    }
+                }
+            }
+        },
+    );
+    Ok(output)
+}
+
 /// `keep_dtype` for kernels that calculate, in `DType::wide`.
 macro_rules! calculate {
     ($storage:expr, $values:ident => $body:expr) => {{
@@ -5060,14 +5128,58 @@ impl Storage {
     pub fn add_rows(&self, rows: &[usize], width: usize, len: usize) -> Result<Self, TensorError> {
         Ok(calculate!(self, values => {
             let mut output = reserve_zeroed(len)?;
-            for (index, &row) in rows.iter().enumerate() {
-                let sums = output[row * width..(row + 1) * width].iter_mut();
-                for (sum, &value) in sums.zip(&values[index * width..(index + 1) * width]) {
-                    *sum = Arith::add(*sum, value);
-                }
-            }
+            add_each_row(&mut output, values, rows, width);
             output
         }))
+    }
+
+    /// The product of the sparse matrix with these values and a dense one of the same dtype, which
+    /// has `width` numbers for each column of the sparse one.
+    #[cfg(feature = "python")]
+    pub fn sparse_matmul(
+        &self,
+        rows: &SparseRows,
+        dense: &Self,
+        width: usize,
+    ) -> Result<Self, TensorError> {
+        let wide = dense.widened()?;
+        let Self::Cpu(dense) = wide.as_ref().unwrap_or(dense);
+        fn same<T: Element>(data: &CpuData) -> Result<&[T], TensorError> {
+            T::view(data).ok_or_else(not_wide)
+        }
+        Ok(calculate!(self, values => sparse_products(rows, values, same(dense)?, width)?))
+    }
+
+    /// `add_rows` to this storage, which must have the wide dtype of `values`.
+    pub fn add_to_rows(
+        &mut self,
+        values: &Self,
+        rows: &[usize],
+        width: usize,
+    ) -> Result<(), TensorError> {
+        let (Self::Cpu(output), Self::Cpu(values)) = (self, values);
+        match (output, values) {
+            (CpuData::Bool(output), CpuData::Bool(values)) => {
+                add_each_row(output, values, rows, width);
+            }
+            (CpuData::Int64(output), CpuData::Int64(values)) => {
+                add_each_row(output, values, rows, width);
+            }
+            (CpuData::Float32(output), CpuData::Float32(values)) => {
+                add_each_row(output, values, rows, width);
+            }
+            (CpuData::Float64(output), CpuData::Float64(values)) => {
+                add_each_row(output, values, rows, width);
+            }
+            (CpuData::Complex64(output), CpuData::Complex64(values)) => {
+                add_each_row(output, values, rows, width);
+            }
+            (CpuData::Complex128(output), CpuData::Complex128(values)) => {
+                add_each_row(output, values, rows, width);
+            }
+            _ => return Err(not_wide()),
+        }
+        Ok(())
     }
 
     /// For groups of `len` elements that are `inner` apart, the position of the largest (or

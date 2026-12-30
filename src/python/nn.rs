@@ -12,6 +12,7 @@ use pyo3::types::{PyDict, PyIterator, PyList, PyMapping, PySlice, PyString, PyTu
 use pyo3::{PyTraverseError, PyVisit, ffi};
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How many modules may be inside each other in a call, `train` or `repr`. Python's own limit
 /// does not stop native calls before they overflow the stack, which ends the process.
@@ -79,6 +80,14 @@ pub(super) fn parameter(py: Python<'_>, tensor: Tensor) -> PyResult<Bound<'_, Pa
     Bound::new(py, (Parameter, tensor))
 }
 
+/// Whether there was ever a hook for all modules. Without one, they cost nothing.
+static HOOKS_FOR_ALL: AtomicBool = AtomicBool::new(false);
+
+#[pyfunction]
+pub(super) fn _use_hooks_for_all() {
+    HOOKS_FOR_ALL.store(true, Ordering::Relaxed);
+}
+
 /// The base of all layers and models. Python subclasses define `forward`.
 #[pyclass(module = "rustorch.nn", subclass)]
 pub(super) struct Module {
@@ -115,6 +124,23 @@ impl Module {
             others: PyDict::new(members.py()).unbind(),
             members: members.unbind(),
         }
+    }
+
+    /// Sets a member, after the hooks that watch all modules get their `kind` of members.
+    fn set_member<'py>(
+        slf: &Bound<'py, Self>,
+        kind: &str,
+        name: impl IntoPyObjectExt<'py>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (py, members) = (slf.py(), Self::members(slf));
+        let name = name.into_bound_py_any(py)?;
+        if !HOOKS_FOR_ALL.load(Ordering::Relaxed) {
+            return members.set_item(name, value);
+        }
+        let hooks = py.import("rustorch._layers")?;
+        let value = hooks.call_method1("registered", (kind, slf, &name, value))?;
+        members.set_item(name, value)
     }
 
     fn members<'py>(slf: &Bound<'py, Self>) -> Bound<'py, PyDict> {
@@ -215,7 +241,7 @@ impl Module {
                 "attribute '{name}' already exists"
             )));
         }
-        members.set_item(name, module)
+        Self::set_member(slf, "module", name, module)
     }
 
     fn layer<'py>(slf: &Bound<'py, Self>, index: isize) -> PyResult<(String, Bound<'py, PyAny>)> {
@@ -352,9 +378,9 @@ impl Module {
         }
     }
 
-    fn __setattr__(
-        slf: &Bound<'_, Self>,
-        name: &Bound<'_, PyString>,
+    fn __setattr__<'py>(
+        slf: &Bound<'py, Self>,
+        name: &Bound<'py, PyString>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let members = Self::members(slf);
@@ -375,12 +401,22 @@ impl Module {
                     "attribute '{name}' already exists"
                 )));
             }
-            return members.set_item(name, value);
+            let kind = match value.is_instance_of::<Parameter>() {
+                true => "parameter",
+                false => "module",
+            };
+            return Self::set_member(slf, kind, name, value);
         }
-        if members.contains(name)? {
+        if let Some(member) = members.get_item(name)? {
             let is_buffer = slf.borrow().buffers.contains(&*name.to_cow()?);
-            if value.is_none() || is_buffer && value.is_instance_of::<Tensor>() {
-                return members.set_item(name, value);
+            if is_buffer && (value.is_none() || value.is_instance_of::<Tensor>()) {
+                return Self::set_member(slf, "buffer", name, value);
+            }
+            if value.is_none() {
+                return match member.is_instance_of::<Self>() {
+                    true => Self::set_member(slf, "module", name, value),
+                    false => members.set_item(name, value),
+                };
             }
             // Otherwise the parameter would silently stop being trained.
             return Err(PyTypeError::new_err(format!(
@@ -438,7 +474,7 @@ impl Module {
                 type_name(slf)
             )));
         }
-        if slf.borrow()._hooks.is_some() {
+        if HOOKS_FOR_ALL.load(Ordering::Relaxed) || slf.borrow()._hooks.is_some() {
             let call = slf.py().import("rustorch._layers")?;
             return call.call_method1("call_with_hooks", (slf, args, kwargs));
         }
@@ -486,7 +522,6 @@ impl Module {
                 "buffer name can't be empty or contain \".\", got: \"{name}\""
             )));
         }
-        let members = Self::members(slf);
         if !slf.borrow().buffers.contains(name) && slf.hasattr(name)? {
             return Err(PyKeyError::new_err(format!(
                 "attribute '{name}' already exists"
@@ -500,7 +535,11 @@ impl Module {
             module.unsaved.insert(name.into());
         }
         drop(module);
-        members.set_item(name, tensor)
+        let tensor = tensor.map_or_else(
+            || slf.py().None().into_bound(slf.py()),
+            |x| x.clone().into_any(),
+        );
+        Self::set_member(slf, "buffer", name, &tensor)
     }
 
     fn register_parameter(
@@ -662,6 +701,10 @@ impl Module {
         }
         crate::no_grad(|| -> PyResult<()> {
             for (parameter, value) in copies {
+                if parameter.borrow().is_sparse() || value.borrow().is_sparse() {
+                    parameter.call_method1("copy_", (value,))?;
+                    continue;
+                }
                 let value = value.borrow().snapshot()?;
                 let parameter = parameter.borrow();
                 parameter.overwrite(value.to(parameter.dtype())?)?;
